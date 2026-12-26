@@ -536,9 +536,9 @@ def run_svae_integration_benchmark(
     cleanup_gpu(synchronize=True)
 
     # Stage breakdown on Fresnel/Grandmaster PatchSVAE shape (2048 x 256 x 16)
-    # Directly compares eager PyTorch gram_eigh vs fused triton_gram_fwd and isolates cuSOLVER eigh time.
+    # Directly compares eager PyTorch gram_eigh, fused triton_gram_fwd + eigh, and zero-cuSOLVER jacobi16!
     from ..autograd import gram_eigh_svd_raw
-    from ..kernels import HAS_TRITON_GRAM_FWD, triton_medium_svd_bwd
+    from ..kernels import HAS_TRITON_GRAM_FWD, HAS_TRITON_JACOBI16, triton_jacobi16_svd_fwd, triton_medium_svd_bwd
 
     stage_rows: List[Dict[str, Any]] = []
     for dt_name in dtypes:
@@ -557,7 +557,6 @@ def run_svae_integration_benchmark(
             warmup=warmup,
             iters=iters,
         )
-        # Isolate pure cuSOLVER eigh(G) on (2048, 16, 16) in compute_dtype
         G_gm = torch.bmm(A_gm.to(torch_dt).transpose(1, 2), A_gm.to(torch_dt))
         t_eigh_only = _sync_time(
             lambda: torch.linalg.eigh(G_gm),
@@ -565,6 +564,28 @@ def run_svae_integration_benchmark(
             iters=iters,
         )
         U_gm, S_gm, Vh_gm = gram_eigh_svd_raw(A_gm, compute_dtype=torch_dt, use_triton=True)
+
+        # Zero-cuSOLVER single-kernel Circle-Tournament Jacobi-16 benchmark + parity check
+        t_jacobi16 = 0.0
+        j16_s_err = 0.0
+        j16_rec_err = 0.0
+        j16_ok = False
+        if HAS_TRITON_JACOBI16 and device.type == "cuda":
+            res_j = triton_jacobi16_svd_fwd(A_gm, compute_dtype=torch_dt)
+            if res_j is not None:
+                Uj, Sj, Vhj = res_j
+                j16_ok = bool(torch.isfinite(Uj).all() and torch.isfinite(Sj).all() and torch.isfinite(Vhj).all())
+                j16_s_err = float((Sj.double() - S_gm.double()).abs().max().item())
+                with ieee_fp32_matmul(True):
+                    j16_rec_err = float(
+                        (torch.bmm(Uj.double() * Sj.double().unsqueeze(1), Vhj.double()) - A_gm.double()).abs().max().item()
+                    )
+                t_jacobi16 = _sync_time(
+                    lambda: triton_jacobi16_svd_fwd(A_gm, compute_dtype=torch_dt),
+                    warmup=warmup,
+                    iters=iters,
+                )
+
         dU_gm = torch.randn_like(U_gm)
         dS_gm = torch.randn_like(S_gm)
         dVh_gm = torch.randn_like(Vh_gm)
@@ -588,10 +609,11 @@ def run_svae_integration_benchmark(
             "triton_gram_active": bool(HAS_TRITON_GRAM_FWD and device.type == "cuda"),
             "eager_fwd_ms": t_eager_fwd,
             "triton_fwd_ms": t_triton_fwd,
-            "fwd_speedup": t_eager_fwd / max(t_triton_fwd, 1e-9),
             "eigh_only_ms": t_eigh_only,
-            "non_eigh_fwd_ms": max(t_triton_fwd - t_eigh_only, 0.0),
-            "eigh_pct_of_fwd": 100.0 * t_eigh_only / max(t_triton_fwd, 1e-9),
+            "jacobi16_fwd_ms": t_jacobi16,
+            "j16_vs_gram": (t_triton_fwd / max(t_jacobi16, 1e-9)) if j16_ok else 0.0,
+            "j16_rec_err": j16_rec_err,
+            "j16_s_err": j16_s_err,
             "triton_bwd_ms": t_bwd_only,
         })
         cleanup_gpu(synchronize=True)
@@ -894,8 +916,52 @@ def run_fast_whitening_benchmark(
         )
         cos_pe5_d12 = _cos(out_pe5_d12, ref)
 
-        # 6) Reference Polar Express k=5, k=6 & Muon NS_5 / NS_8 timings on same bucket
+        # 5b) Scale-invariant fp16-TC Chebyshev (312 TFLOPS, 2x HBM cut, fp32 register elementwise math)
         dt_pe = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        cheb_h = torch.float16 if device.type == "cuda" else torch.float32
+        out_pe5_fp16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h,
+        ).float()
+        t_pe5_fp16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_fp16 = _cos(out_pe5_fp16, ref)
+
+        out_pe6_fp16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h,
+        ).float()
+        t_pe6_fp16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe6_fp16 = _cos(out_pe6_fp16, ref)
+
+        out_pe6_d12_fp16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=3e-4, poly_deg=12,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h,
+        ).float()
+        t_pe6_d12_fp16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=3e-4, poly_deg=12,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe6_d12_fp16 = _cos(out_pe6_d12_fp16, ref)
+
+        # 6) Reference Polar Express k=5, k=6 & Muon NS_5 / NS_8 timings on same bucket
         t_pe5 = _sync_time(
             lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True),
             warmup=warmup,
@@ -920,17 +986,16 @@ def run_fast_whitening_benchmark(
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
+            "pe5_fp16_ms": t_pe5_fp16,
+            "pe5_fp16_cos": cos_pe5_fp16,
+            "pe6_fp16_ms": t_pe6_fp16,
+            "pe6_fp16_cos": cos_pe6_fp16,
+            "d12_fp16_ms": t_pe6_d12_fp16,
+            "d12_fp16_cos": cos_pe6_d12_fp16,
             "pe5_d8_ms": t_pe5_d8,
-            "pe5_d8_cos": cos_pe5_d8,
-            "pe5_d12_ms": t_pe5_d12,
-            "pe5_d12_cos": cos_pe5_d12,
             "hyb_ms": t_hyb,
             "hyb_x": t_eigh / max(t_hyb, 1e-9),
             "hyb_cos": cos_hyb,
-            "tf32_ms": t_tf32,
-            "tf32_cos": cos_tf32,
-            "d12_ms": t_d12,
-            "d12_cos": cos_d12,
             "pe5_bf16": t_pe5,
             "pe6_bf16": t_pe6,
             "ns5_bf16": t_ns5,

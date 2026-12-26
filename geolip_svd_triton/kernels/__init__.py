@@ -34,6 +34,11 @@ from .triton_gram_fwd import (
     triton_gram_eigh_polar_fwd,
     triton_gram_eigh_svd_fwd,
 )
+from .triton_jacobi_eigh import (
+    HAS_TRITON_JACOBI16,
+    triton_jacobi16_polar_fwd,
+    triton_jacobi16_svd_fwd,
+)
 
 __all__ = [
     "DEFAULT_SMALL_JACOBI_ITERS",
@@ -43,6 +48,7 @@ __all__ = [
     "HAS_TRITON_MEDIUM_BWD",
     "HAS_TRITON_CHEB",
     "HAS_TRITON_GRAM_FWD",
+    "HAS_TRITON_JACOBI16",
     "dtype_tolerances",
     "triton_small_svd_fwd",
     "triton_small_polar_fwd",
@@ -60,4 +66,6 @@ __all__ = [
     "triton_cheb12_eval",
     "triton_gram_eigh_svd_fwd",
     "triton_gram_eigh_polar_fwd",
+    "triton_jacobi16_svd_fwd",
+    "triton_jacobi16_polar_fwd",
 ]

@@ -123,8 +123,10 @@ def batched_polar(
     from .hardware import ieee_fp32_matmul
     from .kernels import (
         HAS_TRITON_BLOCK,
+        HAS_TRITON_JACOBI16,
         HAS_TRITON_SMALL,
         triton_block_jacobi_polar,
+        triton_jacobi16_polar_fwd,
         triton_small_polar_fwd,
     )
 
@@ -132,6 +134,11 @@ def batched_polar(
     transposed = M < N
     A_work = A.transpose(-2, -1).contiguous() if transposed else A
     n_work = A_work.shape[2]
+
+    if method == "jacobi16" and A_work.is_cuda and HAS_TRITON_JACOBI16 and 2 <= n_work <= 16:
+        Q_w = triton_jacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     use_fused_small = (
         A_work.is_cuda
@@ -153,29 +160,18 @@ def batched_polar(
         A_work.is_cuda
         and HAS_TRITON_BLOCK
         and 9 <= n_work <= 64
-        and (
-            method in ("block_jacobi", "triton")
-            or (
-                method == "auto"
-                and B >= 8
-                and ((dt == torch.float32 and n_work <= 16) or (dt == torch.float64 and n_work <= 12))
-            )
-        )
+        and method in ("block_jacobi", "triton")
     )
     if use_block_polar:
         Q_w = triton_block_jacobi_polar(A_work, compute_dtype=dt, jacobi_iters=jacobi_iters)
         return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     use_gram_polar = (
-        method == "gram_eigh"
+        method in ("gram_eigh", "jacobi16")
         or (
             method == "auto"
             and A_work.is_cuda
-            and (
-                (B < 8 and n_work >= 9)
-                or (dt == torch.float32 and n_work >= 17)
-                or (dt == torch.float64 and n_work >= 13)
-            )
+            and n_work >= 9
         )
     )
     if use_gram_polar:
@@ -426,15 +422,15 @@ def spectral_express_polar(
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = True,
     use_triton_cheb: bool = True,
+    cheb_dtype: Optional[torch.dtype] = None,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
     1. Computes Polar factor Q ~= U V^T via Schatten-8 Polar Express (`steps` quintic steps) in `compute_dtype`
        (bf16 for peak 312 TFLOPS Tensor Cores, or fp32/TF32 for tighter tail alignment).
     2. Always evaluates the small (N x N) Hermitian factor H = 0.5*(Q^T X + X^T Q) and Lawson-minimax
-       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 (never bf16, eliminating degree-8/12 bf16
-       cancellation instability at small lower_bound). On CUDA with Triton (`poly_deg` in {8, 12}), uses
-       fused Triton Chebyshev kernels + in-place `baddbmm_` epilogue fusion cutting post-PE HBM traffic >8x!
+       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 (or scale-invariant `cheb_dtype=torch.float16`
+       for 312 TFLOPS FP16 Tensor Cores with 10-bit mantissa parity to TF32 and 2x HBM savings).
     3. `gamma_blend` in [0, 1] blends `(1 - blend)*I + blend*p(H_n)` directly in polynomial coefficients
        at zero extra compute (skipping the polynomial completely when `gamma_blend <= 1e-4`).
     """
@@ -454,6 +450,7 @@ def spectral_express_polar(
         torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
     )
     poly_dt = torch.float64 if dt == torch.float64 else torch.float32
+    triton_cheb_dt = torch.float32 if cheb_dtype is None else cheb_dtype
     X_pe = X3.to(dt)
     Q_pe = polar_express_polar(
         X_pe,
@@ -487,6 +484,7 @@ def spectral_express_polar(
                 poly_lo=float(poly_lo),
                 safety=float(safety),
                 out_dtype=dt,
+                cheb_dtype=triton_cheb_dt,
             )
             out = torch.bmm(Q_pe, P_dt)
         else:

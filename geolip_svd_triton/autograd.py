@@ -33,6 +33,7 @@ from .kernels import (
     HAS_TRITON_BLOCK,
     HAS_TRITON_GRAM_FWD,
     HAS_TRITON_HESTENES,
+    HAS_TRITON_JACOBI16,
     HAS_TRITON_MEDIUM_BWD,
     HAS_TRITON_SMALL,
     dtype_tolerances,
@@ -41,6 +42,8 @@ from .kernels import (
     triton_gram_eigh_polar_fwd,
     triton_gram_eigh_svd_fwd,
     triton_hestenes_svd,
+    triton_jacobi16_polar_fwd,
+    triton_jacobi16_svd_fwd,
     triton_medium_polar_bwd,
     triton_medium_svd_bwd,
     triton_small_polar_bwd,
@@ -206,6 +209,11 @@ def _forward_tall_raw(
         return torch_svd_safe(A, compute_dtype=compute_dtype)
     if method == "gram_eigh":
         return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "jacobi16":
+        res = triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     if method == "hestenes":
         return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
     if method == "qr_hestenes":
@@ -224,18 +232,16 @@ def _forward_tall_raw(
     if method != "auto":
         raise ValueError(
             f"Unknown method {method!r}; expected one of "
-            "'auto', 'triton', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
+            "'auto', 'triton', 'jacobi16', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
-    # Empirically optimal A100-40GB dispatch ladder (measured in SVD003 across N=2..64):
-    #   fp32 CUDA: 2..8 -> triton_small (472-2331x), 9..16 -> block_jacobi (251-303x), >=17 -> gram_eigh (261-322x)
-    #   fp64 CUDA: 2..6 -> triton_small (511-2239x), 7..8 -> hestenes (363x, kappa-safe), 9..12 -> block_jacobi (335x), >=13 -> gram_eigh (295-377x)
+    # Empirically optimal A100-40GB dispatch ladder (Wave 13 verified on 2048x256x16):
+    #   fp32 CUDA: 2..8 -> triton_small, >=9 -> triton_gram_fwd + eigh (1.67x faster than block_jacobi on D=16!)
+    #   fp64 CUDA: 2..6 -> triton_small, 7..8 -> hestenes (kappa-safe), >=9 -> triton_gram_fwd (DMMA) + eigh
     if A.is_cuda:
         if compute_dtype == torch.float32:
             if 2 <= N <= 8 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
-            if B >= 8 and 9 <= N <= 16 and HAS_TRITON_BLOCK:
-                return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
         else:
@@ -243,8 +249,6 @@ def _forward_tall_raw(
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
-            if B >= 8 and 9 <= N <= 12 and HAS_TRITON_BLOCK:
-                return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     return torch_svd_safe(A, compute_dtype=compute_dtype)

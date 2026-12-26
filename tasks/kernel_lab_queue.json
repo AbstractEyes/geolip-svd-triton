@@ -526,6 +526,36 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "50_wave14_svae_and_jacobi16_stage_bench",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "51_wave14_grandmaster_v30_7engine_jacobi16_parity",
+      "type": "grandmaster_audit",
+      "params": {
+        "n_images": 32,
+        "bench_batch_size": 32,
+        "parity_speed_only": true
+      }
+    },
+    {
+      "task_id": "52_wave14_fast_whitening_v5_fp16cheb_pe5",
+      "type": "bench_fast_whitening",
+      "params": {
+        "spectral_gamma": -0.1,
+        "warmup": 4,
+        "iters": 15
+      }
     }
   ]
 }
