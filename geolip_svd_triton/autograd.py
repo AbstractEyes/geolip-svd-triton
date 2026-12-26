@@ -28,6 +28,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from .hardware import ieee_fp32_matmul
 from .kernels import (
     HAS_TRITON_BLOCK,
     HAS_TRITON_HESTENES,
@@ -70,7 +71,7 @@ def gram_eigh_svd_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> 
     """Thin SVD via Gram matrix G = A^T A + torch.linalg.eigh (tall A: B, M, N)."""
     orig_dtype = A.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype)
         G = torch.bmm(A_c.transpose(1, 2), A_c)
         evals, V = torch.linalg.eigh(G)
@@ -148,7 +149,7 @@ def svd_backward_pytorch(
     _, s_min, default_gap = dtype_tolerances(compute_dtype)
     eff_gap = default_gap if gap_eps is None else float(gap_eps)
 
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         U_c = U.to(compute_dtype)
         S_c = S.to(compute_dtype)
         V_c = Vh.to(compute_dtype).transpose(-2, -1)  # (B, N, N)
@@ -205,7 +206,7 @@ def polar_backward_pytorch(
     orig_dtype = U.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
 
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         U_c = U.to(compute_dtype)
         S_c = S.to(compute_dtype)
         Vt_c = Vh.to(compute_dtype)
@@ -359,7 +360,7 @@ class PolarFactorFunction(torch.autograd.Function):
             jacobi_iters=jacobi_iters,
         )
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
             Q_w = torch.bmm(U_w.to(compute_dtype), Vh_w.to(compute_dtype)).to(A.dtype)
 
         ctx.save_for_backward(U_w, S_w, Vh_w)

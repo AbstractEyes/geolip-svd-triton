@@ -216,12 +216,16 @@ def triton_block_jacobi_svd(
     iters = jacobi_iters if jacobi_iters is not None else default_block_jacobi_iters(N, compute_dtype)
     block_n = triton.next_power_of_2(N)
 
-    with torch.amp.autocast("cuda", enabled=False):
+    from ..hardware import ieee_fp32_matmul
+
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype).contiguous()
         G = torch.bmm(A_c.transpose(1, 2), A_c).contiguous()
         S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
         Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
 
+        # num_warps=1 guarantees strict lockstep intra-warp memory ordering up to N=64
+        # and maximizes SM occupancy across batched small matrices.
         _block_jacobi_eigh_kernel[(B,)](
             G,
             S,
@@ -231,6 +235,7 @@ def triton_block_jacobi_svd(
             JACOBI_ITERS=iters,
             DTYPE=tl_dtype,
             EPS=eps,
+            num_warps=1,
         )
 
         inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))

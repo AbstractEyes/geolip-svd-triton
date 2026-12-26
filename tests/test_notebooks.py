@@ -32,5 +32,7 @@ def test_colab_notebooks_valid_json_and_python_syntax():
         joined = "\n".join(all_code)
         assert "detect_gpu_profile" in joined, f"Missing GPU profile detection in {path}"
         assert "cleanup_gpu" in joined, f"Missing GPU cleanup hygiene in {path}"
+        assert "run_task_queue" in joined, f"Missing continual task feeder in {path}"
+        assert "drive.mount" not in joined, f"Unexpected Google Drive mount found in {path}"
         assert "git" in joined and "pip" in joined, f"Missing non-restarting setup cell in {path}"
         assert "triton_small" not in joined, f"Stale invalid method name found in {path}"

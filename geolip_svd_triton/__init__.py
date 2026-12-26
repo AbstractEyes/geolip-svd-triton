@@ -22,7 +22,14 @@ from .dispatch import (
     polar,
     svd,
 )
-from .hardware import GPUProfile, cleanup_gpu, configure_runtime_env, detect_gpu_profile, get_amp_dtype
+from .hardware import (
+    GPUProfile,
+    cleanup_gpu,
+    configure_runtime_env,
+    detect_gpu_profile,
+    get_amp_dtype,
+    ieee_fp32_matmul,
+)
 from .optim import (
     SVDTextOptimizer,
     VALID_MODES,
@@ -34,6 +41,7 @@ from .optim import (
     partition_text_model_params,
 )
 from .ortho import CayleyLinear, OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
+from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
 __version__ = "0.1.0"
 
@@ -71,6 +79,12 @@ __all__ = [
     "GPUProfile",
     "detect_gpu_profile",
     "get_amp_dtype",
+    "ieee_fp32_matmul",
     "cleanup_gpu",
     "configure_runtime_env",
+    # Continual fault-isolated task feeder
+    "load_task_queue",
+    "run_task",
+    "run_task_queue",
+    "pull_and_reload",
 ]

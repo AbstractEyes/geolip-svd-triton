@@ -39,10 +39,11 @@ This repository isolates experimental Triton SVD backward kernels, extended-widt
   - **Step-1 RMS update-norm parity calibration** (`parity.py`) to eliminate hidden effective-LR confounds across modes.
   - Telemetry tracks exact byte-level `val_bpb`, throughput (`tok/s`), `readout_spectral_norm`, `last_block_erank`, and `last_block_pc1_share`.
 
-### 4. Reusable GPU-Preserving Colab Notebooks (`notebooks/`)
-Designed so a single live Colab GPU survives an entire multi-arm sweep without restarting the runtime:
-- [`notebooks/01_svd_triton_kernel_lab.ipynb`](notebooks/01_svd_triton_kernel_lab.ipynb): GPU parity gates (`fp64` `gradcheck`, degenerate Polar check), throughput sweep (`N = 2..32`), conditioning stress test ($\kappa \in [10^1, 10^6]$), and Polar vs `NS_5` LM-shape benchmarks.
-- [`notebooks/02_svd_text_optimizer_crucible.ipynb`](notebooks/02_svd_text_optimizer_crucible.ipynb): One-time byte-level `memmap` cache (WikiText-103 / WikiText-2 / local file / synthetic), step-1 RMS parity table, and resumable multi-arm sweep with full VRAM teardown (`cleanup_gpu()`) between arms.
+### 4. Drive-Free, Continual Task-Feeder Colab Notebooks (`notebooks/` & `tasks/`)
+Designed so a single live Colab GPU stays alive across endless experiments without Google Drive mounts or runtime restarts:
+- **Zero-implosion task queue (`task_runner.py`)**: Feed tasks inline (`INLINE_TASKS = [...]`), as a JSON string, or via repo-backed queues ([`tasks/kernel_lab_queue.json`](tasks/kernel_lab_queue.json), [`tasks/text_crucible_queue.json`](tasks/text_crucible_queue.json)). Every task runs in an isolated `try/except/finally` sandbox with `cleanup_gpu()`, so a failing gate or OOM records its error receipt and never crashes the notebook.
+- [`notebooks/01_svd_triton_kernel_lab.ipynb`](notebooks/01_svd_triton_kernel_lab.ipynb): Live IEEE `fp32`/`fp64` parity gates (`N = 2..32`), throughput sweeps, conditioning stress test ($\kappa \in [10^1, 10^6]$), and Polar vs `NS_5` LM-shape benchmarks.
+- [`notebooks/02_svd_text_optimizer_crucible.ipynb`](notebooks/02_svd_text_optimizer_crucible.ipynb): Local NVMe byte-level `memmap` cache (WikiText-103 / WikiText-2 / local file / synthetic), step-1 RMS parity table, and resumable multi-arm sweep with full VRAM teardown between arms.
 
 | Colab GPU Tier | Architecture | VRAM | Auto LM Preset | Micro-Batch × Grad-Accum | Effective Batch | AMP |
 |---|---|---|---|---|---|---|

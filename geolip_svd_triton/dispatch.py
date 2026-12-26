@@ -106,7 +106,9 @@ def batched_polar(
         jacobi_iters=jacobi_iters,
         differentiable=False,
     )
-    with torch.amp.autocast("cuda", enabled=False):
+    from .hardware import ieee_fp32_matmul
+
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
         return torch.bmm(U.to(dt), Vh.to(dt)).to(A.dtype)
 
 
@@ -200,6 +202,8 @@ def batched_procrustes(
     Fits R = argmin_R ||X R - Y||_F on centered (optionally whitened) pairs using thin SVD.
     Never evaluates fit-set scores as generalization claims; returns explicit R and diagnostics.
     """
+    from .hardware import ieee_fp32_matmul
+
     unbatched = source.ndim == 2
     if unbatched:
         source = source.unsqueeze(0)
@@ -209,7 +213,7 @@ def batched_procrustes(
     dt = resolve_compute_dtype(compute_dtype)
     orig_dtype = source.dtype
 
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
         src_c = source.to(dt)
         tgt_c = target.to(dt)
         src_mean = src_c.mean(dim=1, keepdim=True)

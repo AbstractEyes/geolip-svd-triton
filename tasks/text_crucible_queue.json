@@ -1,0 +1,36 @@
+{
+  "description": "Default SVD text-model optimizer crucible queue for Colab A100-40G / A100-80G / G4 (32,768 tok/step matched).",
+  "tasks": [
+    {
+      "task_id": "01_wikitext103_parity_probe",
+      "type": "text_parity",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "auto",
+        "base_svd_lr": 0.003,
+        "adamw_lr": 0.0006,
+        "seeds": [42]
+      }
+    },
+    {
+      "task_id": "02_wikitext103_crucible_400steps",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "auto",
+        "steps": 400,
+        "warmup_steps": 40,
+        "eval_interval": 50,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "base_svd_lr": 0.003,
+        "adamw_lr": 0.0006,
+        "seeds": [42]
+      }
+    }
+  ]
+}

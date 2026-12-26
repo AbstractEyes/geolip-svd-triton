@@ -1,0 +1,122 @@
+"""Tests for fault-isolated continual task queue runner (non-implosion, skip/force, JSON queues, parity_gate)."""
+
+import json
+import os
+
+from geolip_svd_triton import ieee_fp32_matmul, load_task_queue, run_task_queue
+
+
+def test_repo_task_queues_load_cleanly():
+    repo_root = os.path.dirname(os.path.dirname(__file__))
+    for rel in ("tasks/kernel_lab_queue.json", "tasks/text_crucible_queue.json"):
+        path = os.path.join(repo_root, rel)
+        tasks = load_task_queue(path)
+        assert len(tasks) >= 2
+        assert all("task_id" in t and "type" in t for t in tasks)
+
+
+def test_task_queue_isolates_failures_without_imploding(tmp_path):
+    """A crashing task must NEVER crash the queue; later valid tasks must still run and succeed."""
+    results_dir = str(tmp_path / "results")
+    cache_dir = str(tmp_path / "cache")
+    ds_cache = {}
+    calls = []
+
+    def _ok_handler(params, profile):
+        calls.append(params["tag"])
+        return {"passed": True, "tag": params["tag"]}
+
+    def _boom_handler(params, profile):
+        raise RuntimeError("simulated CUDA OOM or bad config")
+
+    tasks = [
+        {"task_id": "t1_ok", "type": "custom_ok", "params": {"tag": "first"}},
+        {"task_id": "t2_boom", "type": "custom_boom", "params": {}},
+        {"task_id": "t3_unknown", "type": "nonexistent_type", "params": {}},
+        {"task_id": "t4_ok_after_boom", "type": "custom_ok", "params": {"tag": "after_boom"}},
+    ]
+
+    summary = run_task_queue(
+        tasks,
+        results_dir=results_dir,
+        cache_dir=cache_dir,
+        dataset_cache=ds_cache,
+        custom_handlers={"custom_ok": _ok_handler, "custom_boom": _boom_handler},
+        verbose=False,
+    )
+    by_id = {r["task_id"]: r for r in summary["receipts"]}
+    assert by_id["t1_ok"]["status"] == "ok"
+    assert by_id["t2_boom"]["status"] == "failed"
+    assert "simulated CUDA OOM" in by_id["t2_boom"]["error_message"]
+    assert by_id["t3_unknown"]["status"] == "failed"
+    assert by_id["t4_ok_after_boom"]["status"] == "ok"
+    assert calls == ["first", "after_boom"]
+    assert os.path.exists(os.path.join(results_dir, "queue_status.json"))
+    assert os.path.exists(os.path.join(results_dir, "queue_status.md"))
+
+    # Re-running the same queue skips already-ok tasks without re-executing handlers
+    summary2 = run_task_queue(
+        tasks,
+        results_dir=results_dir,
+        cache_dir=cache_dir,
+        dataset_cache=ds_cache,
+        custom_handlers={"custom_ok": _ok_handler, "custom_boom": _boom_handler},
+        verbose=False,
+    )
+    assert calls == ["first", "after_boom"]
+    assert len(summary2["receipts"]) == 4
+
+
+def test_builtin_parity_ortho_and_text_tasks_via_json_string(tmp_path):
+    """Feed built-in parity_gate, ortho_smoke, and synthetic text_sweep tasks as a JSON string."""
+    results_dir = str(tmp_path / "results")
+    cache_dir = str(tmp_path / "cache")
+    ds_cache = {}
+
+    json_payload = json.dumps(
+        [
+            {
+                "task_id": "cpu_parity",
+                "type": "parity_gate",
+                "params": {"small_ns": [2, 4], "deep_ns": [12], "small_B": 4, "small_M": 16, "deep_B": 2, "deep_M": 24},
+            },
+            {
+                "task_id": "cpu_ortho",
+                "type": "ortho_smoke",
+                "params": {"dim": 16, "out_dim": 8},
+            },
+            {
+                "task_id": "cpu_sweep",
+                "type": "text_sweep",
+                "params": {
+                    "dataset_name": "synthetic",
+                    "max_train_bytes": 16384,
+                    "max_val_bytes": 4096,
+                    "preset": "tiny_cpu",
+                    "seq_len": 32,
+                    "micro_batch_size": 2,
+                    "grad_accum_steps": 1,
+                    "steps": 2,
+                    "warmup_steps": 1,
+                    "eval_interval": 2,
+                    "eval_batches": 1,
+                    "arms": [
+                        {"name": "adamw", "mode": "adamw", "lr": 2e-3, "adamw_lr": 2e-3},
+                        {"name": "muon", "mode": "muon_ns5", "lr": 3e-3, "adamw_lr": 2e-3},
+                    ],
+                },
+            },
+        ]
+    )
+
+    with ieee_fp32_matmul(True):
+        summary = run_task_queue(
+            json_payload,
+            results_dir=results_dir,
+            cache_dir=cache_dir,
+            dataset_cache=ds_cache,
+            verbose=False,
+        )
+
+    assert all(r["status"] == "ok" for r in summary["receipts"]), summary["rows"]
+    assert len(ds_cache) == 1

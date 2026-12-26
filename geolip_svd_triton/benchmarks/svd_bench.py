@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import torch
 
 from ..dispatch import batched_polar, batched_svd, newton_schulz_polar
-from ..hardware import GPUProfile, cleanup_gpu, detect_gpu_profile
+from ..hardware import GPUProfile, cleanup_gpu, detect_gpu_profile, ieee_fp32_matmul
 
 
 def _sync_time(fn, warmup: int = 5, iters: int = 20) -> float:
@@ -56,30 +56,31 @@ def run_forward_backward_benchmark(
             A_base = torch.randn((B, M, N), device=device, dtype=torch_dt)
             dQ = torch.randn((B, M, N), device=device, dtype=torch_dt)
 
-            # Accuracy parity check (forward + backward)
-            A_ref = A_base.clone().requires_grad_(True)
-            U_r, S_r, Vh_r = torch.linalg.svd(A_ref, full_matrices=False)
-            Q_r = U_r @ Vh_r
-            (Q_r * dQ).sum().backward()
-            g_ref = A_ref.grad.detach()
+            # Accuracy parity check (forward + backward) under strict IEEE fp32/fp64 matmul
+            with ieee_fp32_matmul(torch_dt == torch.float32):
+                A_ref = A_base.clone().requires_grad_(True)
+                U_r, S_r, Vh_r = torch.linalg.svd(A_ref, full_matrices=False)
+                Q_r = U_r @ Vh_r
+                (Q_r * dQ).sum().backward()
+                g_ref = A_ref.grad.detach()
 
-            A_our = A_base.clone().requires_grad_(True)
-            U_o, S_o, Vh_o = batched_svd(A_our, method="auto", compute_dtype=dt_name, bwd_method="auto")
-            Q_o = U_o @ Vh_o
-            (Q_o * dQ).sum().backward()
-            g_our = A_our.grad.detach()
+                A_our = A_base.clone().requires_grad_(True)
+                U_o, S_o, Vh_o = batched_svd(A_our, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                Q_o = U_o @ Vh_o
+                (Q_o * dQ).sum().backward()
+                g_our = A_our.grad.detach()
 
-            A_pol = A_base.clone().requires_grad_(True)
-            Q_p = batched_polar(A_pol, method="auto", compute_dtype=dt_name, bwd_method="auto")
-            (Q_p * dQ).sum().backward()
-            g_pol = A_pol.grad.detach()
+                A_pol = A_base.clone().requires_grad_(True)
+                Q_p = batched_polar(A_pol, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                (Q_p * dQ).sum().backward()
+                g_pol = A_pol.grad.detach()
 
-            recon_err = float(((U_o.detach() * S_o.detach().unsqueeze(1)) @ Vh_o.detach() - A_base).abs().max().item())
-            orth_err = float(
-                (U_o.detach().transpose(1, 2) @ U_o.detach() - torch.eye(N, device=device, dtype=torch_dt)).abs().max().item()
-            )
-            svd_bwd_err = float((g_our - g_ref).abs().max().item() / (g_ref.abs().max().item() + 1e-12))
-            pol_bwd_err = float((g_pol - g_ref).abs().max().item() / (g_ref.abs().max().item() + 1e-12))
+                recon_err = float(((U_o.detach() * S_o.detach().unsqueeze(1)) @ Vh_o.detach() - A_base).abs().max().item())
+                orth_err = float(
+                    (U_o.detach().transpose(1, 2) @ U_o.detach() - torch.eye(N, device=device, dtype=torch_dt)).abs().max().item()
+                )
+                svd_bwd_err = float((g_our - g_ref).abs().max().item() / (g_ref.abs().max().item() + 1e-12))
+                pol_bwd_err = float((g_pol - g_ref).abs().max().item() / (g_ref.abs().max().item() + 1e-12))
 
             # Timing: forward-only
             t_torch_fwd = _sync_time(lambda: torch.linalg.svd(A_base, full_matrices=False), warmup=warmup, iters=iters)

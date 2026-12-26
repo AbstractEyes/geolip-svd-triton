@@ -106,7 +106,9 @@ try:
                     tl.store(Vh_ptr + vh_base + p * N + offs_n, c * vp - s * vq, mask=mask_n)
                     tl.store(Vh_ptr + vh_base + q * N + offs_n, s * vp + c * vq, mask=mask_n)
 
-        # Compute singular values as exact column norms ||w_i||_2 and normalize into U^T
+        # Compute singular values as exact column norms ||w_i||_2 and normalize into U^T.
+        # Descending sort is performed cleanly outside the kernel in O(N*M) via torch.sort/gather
+        # (avoiding both O(N^2*M) global memory traffic and any cross-warp sort hazards).
         for i in range(0, N):
             norm_sq = tl.zeros([], dtype=DTYPE)
             for m_start in range(0, M, BLOCK_M):
@@ -122,28 +124,6 @@ try:
                 mask_m = offs_m < M
                 wi = tl.load(W_ptr + w_base + i * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
                 tl.store(W_ptr + w_base + i * M + offs_m, wi * inv_si, mask=mask_m)
-
-        # Descending sort on S, swapping rows of W (= cols of U) and rows of Vh
-        for i in range(0, N - 1):
-            for j in range(i + 1, N):
-                si = tl.load(S_ptr + s_base + i).to(DTYPE)
-                sj = tl.load(S_ptr + s_base + j).to(DTYPE)
-                do_swap = si < sj
-                tl.store(S_ptr + s_base + i, tl.where(do_swap, sj, si))
-                tl.store(S_ptr + s_base + j, tl.where(do_swap, si, sj))
-
-                vi = tl.load(Vh_ptr + vh_base + i * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
-                vj = tl.load(Vh_ptr + vh_base + j * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
-                tl.store(Vh_ptr + vh_base + i * N + offs_n, tl.where(do_swap, vj, vi), mask=mask_n)
-                tl.store(Vh_ptr + vh_base + j * N + offs_n, tl.where(do_swap, vi, vj), mask=mask_n)
-
-                for m_start in range(0, M, BLOCK_M):
-                    offs_m = m_start + tl.arange(0, BLOCK_M)
-                    mask_m = offs_m < M
-                    wi = tl.load(W_ptr + w_base + i * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
-                    wj = tl.load(W_ptr + w_base + j * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
-                    tl.store(W_ptr + w_base + i * M + offs_m, tl.where(do_swap, wj, wi), mask=mask_m)
-                    tl.store(W_ptr + w_base + j * M + offs_m, tl.where(do_swap, wi, wj), mask=mask_m)
 
     HAS_TRITON_HESTENES = True
 except ImportError:
@@ -235,6 +215,8 @@ def triton_hestenes_svd(
         W = A.to(compute_dtype).transpose(1, 2).contiguous()  # (B, N, M)
         S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
         Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
+        # num_warps=1 ensures lockstep intra-warp memory ordering for in-place W and Vh updates
+        # (no inter-warp read-after-write hazards when BLOCK_M > 32) and fast warp-shuffle tl.sum!
         _hestenes_svd_kernel[(B,)](
             W,
             S,
@@ -247,7 +229,12 @@ def triton_hestenes_svd(
             DTYPE=tl_dtype,
             EPS=eps,
             S_MIN=s_min,
+            num_warps=1,
         )
+        # Fast O(N*M) descending sort outside the kernel
+        S, perm = torch.sort(S, dim=-1, descending=True)
+        W = torch.gather(W, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, M))
+        Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
         U = W.transpose(1, 2).contiguous()
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
@@ -264,10 +251,12 @@ def qr_hestenes_svd(
     with kappa(R) = kappa(A). Hestenes Jacobi then runs on the tiny L1-resident (N x N)
     R matrix, avoiding both Gram squaring and O(M) inner sweeps!
     """
+    from ..hardware import ieee_fp32_matmul
+
     assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
     B, M, N = A.shape
     orig_dtype = A.dtype
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype)
         if M <= 2 * N:
             U, S, Vh = triton_hestenes_svd(A_c, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)

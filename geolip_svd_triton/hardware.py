@@ -256,23 +256,50 @@ def get_amp_dtype(profile: GPUProfile) -> torch.dtype:
     }[profile.amp_dtype]
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def ieee_fp32_matmul(enabled: bool = True):
+    """Temporarily disable TF32 on Ampere/Blackwell CUDA matmuls for strict IEEE-754 fp32 accuracy.
+
+    Leaves global TF32 enabled for fast LM training while ensuring SVD/Polar/Procrustes
+    internal `torch.bmm` calls achieve ~1e-6 IEEE fp32 precision instead of ~1.5e-3 TF32 noise.
+    """
+    if not enabled or not torch.cuda.is_available():
+        yield
+        return
+    prev = bool(torch.backends.cuda.matmul.allow_tf32)
+    if not prev:
+        yield
+        return
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
 def cleanup_gpu(synchronize: bool = True) -> Dict[str, float]:
-    """Release cached GPU allocations cleanly between Colab experiment arms without restarting runtime."""
+    """Release cached GPU allocations cleanly between tasks without restarting runtime."""
     gc.collect()
     if torch.cuda.is_available():
-        if synchronize:
-            torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
-        return {
-            "allocated_mb": torch.cuda.memory_allocated() / (1024 ** 2),
-            "reserved_mb": torch.cuda.memory_reserved() / (1024 ** 2),
-        }
+        try:
+            if synchronize:
+                torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+            return {
+                "allocated_mb": torch.cuda.memory_allocated() / (1024 ** 2),
+                "reserved_mb": torch.cuda.memory_reserved() / (1024 ** 2),
+            }
+        except Exception:
+            return {"allocated_mb": -1.0, "reserved_mb": -1.0}
     return {"allocated_mb": 0.0, "reserved_mb": 0.0}
 
 
 def configure_runtime_env(cache_root: Optional[str] = None) -> str:
-    """Configure TF32, inductor/triton caches, and deterministic allocator behavior on Colab/RunPod."""
+    """Configure TF32, inductor/triton caches, and allocator behavior on local SSD."""
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
