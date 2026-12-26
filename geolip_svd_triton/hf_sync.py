@@ -18,7 +18,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -248,6 +248,79 @@ def poll_latest_results(
             t_info["latest_files"] = []
         out["tiers"][t] = t_info
     return out
+
+
+def hydrate_completed_from_hf(
+    repo_id: str,
+    tier: str,
+    results_dir: str,
+    task_ids: Optional[Sequence[str]] = None,
+    *,
+    token: Optional[str] = None,
+    verbose: bool = True,
+) -> Dict[str, int]:
+    """Download completed task and sweep-arm receipts for `tier` from HF into a fresh local `results_dir`.
+
+    Makes Colab runtime preemptions completely painless: if a fresh VM lands on the same GPU tier,
+    completed tasks AND already-finished arms inside a partially completed sweep are hydrated locally
+    before execution so zero GPU time is wasted re-running completed work.
+    """
+    tok = resolve_hf_token(token)
+    prefix = f"{tier}/latest/"
+    stats = {"tasks_hydrated": 0, "arms_hydrated": 0}
+    try:
+        entries = list_hf_tree(repo_id, path=f"{tier}/latest", token=tok, recursive=True)
+    except Exception:
+        return stats
+
+    wanted = set(task_ids) if task_ids is not None else None
+    for item in entries:
+        if item.get("type") != "file":
+            continue
+        p = str(item.get("path", ""))
+        if not p.startswith(prefix):
+            continue
+        rel = p[len(prefix):]
+
+        is_task = rel.startswith("tasks/") and rel.endswith(".json")
+        is_arm = rel.startswith("sweeps/") and rel.endswith("/receipt.json")
+        if not (is_task or is_arm):
+            continue
+
+        if wanted is not None:
+            if is_task:
+                tid = rel[len("tasks/"):-len(".json")]
+                if tid not in wanted:
+                    continue
+            else:
+                parts = rel.split("/")
+                if len(parts) < 4 or parts[1] not in wanted:
+                    continue
+
+        dst = os.path.join(results_dir, rel)
+        if os.path.exists(dst):
+            continue
+        try:
+            raw = fetch_hf_text(repo_id, p, token=tok)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            tmp = dst + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(raw)
+            os.replace(tmp, dst)
+            if is_task:
+                stats["tasks_hydrated"] += 1
+            else:
+                stats["arms_hydrated"] += 1
+        except Exception:
+            continue
+
+    if verbose and (stats["tasks_hydrated"] or stats["arms_hydrated"]):
+        print(
+            f"[HF-RESUME] Hydrated {stats['tasks_hydrated']} task receipt(s) and "
+            f"{stats['arms_hydrated']} sweep arm receipt(s) from {repo_id} ({tier})."
+        )
+    return stats
+
 
 
 def _cli() -> None:

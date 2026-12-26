@@ -526,7 +526,7 @@ def run_task_queue(
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """Run an entire queue of tasks with fault isolation, GPU cleanup, and live per-task HF sync."""
-    from .hf_sync import HFResultsSync
+    from .hf_sync import HFResultsSync, hydrate_completed_from_hf
 
     profile = profile or detect_gpu_profile()
     configure_runtime_env(cache_root=cache_dir)
@@ -544,6 +544,17 @@ def run_task_queue(
             session_id=hf_session_id,
             private=hf_private,
             enabled=True,
+            verbose=verbose,
+        )
+
+    if not force and eff_repo:
+        q_tids = [str(t.get("task_id") or _default_task_id(t)) for t in tasks if t.get("enabled", True) is not False]
+        hydrate_completed_from_hf(
+            repo_id=eff_repo,
+            tier=profile.tier,
+            results_dir=results_dir,
+            task_ids=q_tids,
+            token=hf_token,
             verbose=verbose,
         )
 
