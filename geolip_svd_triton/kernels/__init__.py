@@ -36,6 +36,8 @@ from .triton_gram_fwd import (
 )
 from .triton_jacobi_eigh import (
     HAS_TRITON_JACOBI16,
+    triton_bjacobi16_polar_fwd,
+    triton_bjacobi16_svd_fwd,
     triton_jacobi16_polar_fwd,
     triton_jacobi16_svd_fwd,
 )
@@ -68,4 +70,6 @@ __all__ = [
     "triton_gram_eigh_polar_fwd",
     "triton_jacobi16_svd_fwd",
     "triton_jacobi16_polar_fwd",
+    "triton_bjacobi16_svd_fwd",
+    "triton_bjacobi16_polar_fwd",
 ]

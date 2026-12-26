@@ -538,7 +538,13 @@ def run_svae_integration_benchmark(
     # Stage breakdown on Fresnel/Grandmaster PatchSVAE shape (2048 x 256 x 16)
     # Directly compares eager PyTorch gram_eigh, fused triton_gram_fwd + eigh, and zero-cuSOLVER jacobi16!
     from ..autograd import gram_eigh_svd_raw
-    from ..kernels import HAS_TRITON_GRAM_FWD, HAS_TRITON_JACOBI16, triton_jacobi16_svd_fwd, triton_medium_svd_bwd
+    from ..kernels import (
+        HAS_TRITON_GRAM_FWD,
+        HAS_TRITON_JACOBI16,
+        triton_bjacobi16_svd_fwd,
+        triton_jacobi16_svd_fwd,
+        triton_medium_svd_bwd,
+    )
 
     stage_rows: List[Dict[str, Any]] = []
     for dt_name in dtypes:
@@ -565,11 +571,16 @@ def run_svae_integration_benchmark(
         )
         U_gm, S_gm, Vh_gm = gram_eigh_svd_raw(A_gm, compute_dtype=torch_dt, use_triton=True)
 
-        # Zero-cuSOLVER single-kernel Circle-Tournament Jacobi-16 benchmark + parity check
+        # Zero-cuSOLVER Circle-Tournament Jacobi-16 (Wave 14) + Zero-tl.dot Butterfly-Jacobi-16 (Wave 16)
         t_jacobi16 = 0.0
         j16_s_err = 0.0
         j16_rec_err = 0.0
         j16_ok = False
+        t_bj_nw1 = 0.0
+        t_bj_nw2 = 0.0
+        t_bj_nw4 = 0.0
+        bj16_s_err = 0.0
+        bj16_rec_err = 0.0
         if HAS_TRITON_JACOBI16 and device.type == "cuda":
             res_j = triton_jacobi16_svd_fwd(A_gm, compute_dtype=torch_dt)
             if res_j is not None:
@@ -585,6 +596,27 @@ def run_svae_integration_benchmark(
                     warmup=warmup,
                     iters=iters,
                 )
+            for nw_val, slot in ((1, "nw1"), (2, "nw2"), (4, "nw4")):
+                res_bj = triton_bjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=nw_val)
+                if res_bj is not None:
+                    Ubj, Sbj, Vhbj = res_bj
+                    if nw_val == (1 if dt_name == "fp32" else 2):
+                        bj16_s_err = float((Sbj.double() - S_gm.double()).abs().max().item())
+                        with ieee_fp32_matmul(True):
+                            bj16_rec_err = float(
+                                (torch.bmm(Ubj.double() * Sbj.double().unsqueeze(1), Vhbj.double()) - A_gm.double()).abs().max().item()
+                            )
+                    t_bj = _sync_time(
+                        lambda nw=nw_val: triton_bjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=nw),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+                    if slot == "nw1":
+                        t_bj_nw1 = t_bj
+                    elif slot == "nw2":
+                        t_bj_nw2 = t_bj
+                    else:
+                        t_bj_nw4 = t_bj
 
         dU_gm = torch.randn_like(U_gm)
         dS_gm = torch.randn_like(S_gm)
@@ -611,9 +643,14 @@ def run_svae_integration_benchmark(
             "triton_fwd_ms": t_triton_fwd,
             "eigh_only_ms": t_eigh_only,
             "jacobi16_fwd_ms": t_jacobi16,
+            "bjacobi16_nw1_ms": t_bj_nw1,
+            "bjacobi16_nw2_ms": t_bj_nw2,
+            "bjacobi16_nw4_ms": t_bj_nw4,
             "j16_vs_gram": (t_triton_fwd / max(t_jacobi16, 1e-9)) if j16_ok else 0.0,
             "j16_rec_err": j16_rec_err,
             "j16_s_err": j16_s_err,
+            "bj16_rec_err": bj16_rec_err,
+            "bj16_s_err": bj16_s_err,
             "triton_bwd_ms": t_bwd_only,
         })
         cleanup_gpu(synchronize=True)
@@ -771,59 +808,60 @@ def run_extreme_scale_and_degenerate_gate(
     if not guard_ok:
         failures.append(rows[-1])
 
-    # Zero-kernel-fallback certification for single-kernel Circle-Tournament Jacobi-16 (N=16, fp32 & fp64)
+    # Zero-kernel-fallback certification for Jacobi-16 (Wave 14) & Zero-tl.dot Butterfly-Jacobi-16 (Wave 16)
     from ..kernels import HAS_TRITON_JACOBI16
 
     if device.type == "cuda" and HAS_TRITON_JACOBI16:
-        for dt_name in dtypes:
-            torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
-            j_scales = (1e-100, 1.0, 1e100) if dt_name == "fp64" else (1e-20, 1.0, 1e20)
-            j_tol = 1e-10 if dt_name == "fp64" else 1e-3
-            torch.manual_seed(8916)
-            U_b, _ = torch.linalg.qr(torch.randn((B, M, 16), device=device, dtype=torch.float64))
-            V_b, _ = torch.linalg.qr(torch.randn((B, 16, 16), device=device, dtype=torch.float64))
-            s_b = torch.linspace(2.0, 0.5, 16, device=device, dtype=torch.float64).unsqueeze(0).expand(B, 16)
-            A_u = torch.bmm(U_b * s_b.unsqueeze(1), V_b.transpose(1, 2)).to(torch_dt)
-            W_q = torch.randn((B, M, 16), device=device, dtype=torch_dt)
-            A_ref = A_u.detach().clone().requires_grad_(True)
-            with ieee_fp32_matmul(dt_name == "fp32"):
-                Ur, _, Vhr = torch.linalg.svd(A_ref, full_matrices=False)
-                (torch.bmm(Ur, Vhr) * W_q).sum().backward()
-            g_ref_j = A_ref.grad.detach()
-            for sc in j_scales:
-                A_sc = (A_u * sc).detach().requires_grad_(True)
+        for j_meth in ("jacobi16", "bjacobi16"):
+            for dt_name in dtypes:
+                torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+                j_scales = (1e-100, 1.0, 1e100) if dt_name == "fp64" else (1e-20, 1.0, 1e20)
+                j_tol = 1e-10 if dt_name == "fp64" else 1e-3
+                torch.manual_seed(8916)
+                U_b, _ = torch.linalg.qr(torch.randn((B, M, 16), device=device, dtype=torch.float64))
+                V_b, _ = torch.linalg.qr(torch.randn((B, 16, 16), device=device, dtype=torch.float64))
+                s_b = torch.linspace(2.0, 0.5, 16, device=device, dtype=torch.float64).unsqueeze(0).expand(B, 16)
+                A_u = torch.bmm(U_b * s_b.unsqueeze(1), V_b.transpose(1, 2)).to(torch_dt)
+                W_q = torch.randn((B, M, 16), device=device, dtype=torch_dt)
+                A_ref = A_u.detach().clone().requires_grad_(True)
                 with ieee_fp32_matmul(dt_name == "fp32"):
-                    Uj, Sj, Vhj = batched_svd(A_sc, method="jacobi16", compute_dtype=dt_name, bwd_method="auto")
-                    rec_j = float(
-                        ((torch.bmm(Uj * Sj.unsqueeze(1), Vhj) - A_sc).abs().max().item())
-                        / (A_sc.abs().max().item() + 1e-300)
-                    )
-                    (torch.bmm(Uj, Vhj) * W_q).sum().backward()
-                gs_j = float((A_sc.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
-                A_p = (A_u * sc).detach().requires_grad_(True)
-                with ieee_fp32_matmul(dt_name == "fp32"):
-                    Qp = batched_polar(A_p, method="jacobi16", compute_dtype=dt_name, bwd_method="auto")
-                    (Qp * W_q).sum().backward()
-                gp_j = float((A_p.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
-                ok_j = torch.isfinite(A_sc.grad).all().item() and torch.isfinite(A_p.grad).all().item() and rec_j < j_tol and gs_j < j_tol and gp_j < j_tol
-                entry_j = {
-                    "case": f"jacobi16_{dt_name}_N16_scale_{sc:.0e}",
-                    "status": "PASS" if ok_j else "FAIL",
-                    "recon_rel": rec_j,
-                    "svd_grad_rel": gs_j,
-                    "pol_grad_rel": gp_j,
-                }
-                rows.append(entry_j)
-                if not ok_j:
-                    failures.append(entry_j)
-            # Degenerate + zero matrix for jacobi16
-            A_z = torch.zeros((4, 32, 16), device=device, dtype=torch_dt, requires_grad=True)
-            Uzj, Szj, Vhzj = batched_svd(A_z, method="jacobi16", compute_dtype=dt_name)
-            (Uzj.sum() + Vhzj.sum()).backward()
-            ok_z = bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
-            rows.append({"case": f"jacobi16_{dt_name}_N16_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
-            if not ok_z:
-                failures.append(rows[-1])
+                    Ur, _, Vhr = torch.linalg.svd(A_ref, full_matrices=False)
+                    (torch.bmm(Ur, Vhr) * W_q).sum().backward()
+                g_ref_j = A_ref.grad.detach()
+                for sc in j_scales:
+                    A_sc = (A_u * sc).detach().requires_grad_(True)
+                    with ieee_fp32_matmul(dt_name == "fp32"):
+                        Uj, Sj, Vhj = batched_svd(A_sc, method=j_meth, compute_dtype=dt_name, bwd_method="auto")
+                        rec_j = float(
+                            ((torch.bmm(Uj * Sj.unsqueeze(1), Vhj) - A_sc).abs().max().item())
+                            / (A_sc.abs().max().item() + 1e-300)
+                        )
+                        (torch.bmm(Uj, Vhj) * W_q).sum().backward()
+                    gs_j = float((A_sc.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
+                    A_p = (A_u * sc).detach().requires_grad_(True)
+                    with ieee_fp32_matmul(dt_name == "fp32"):
+                        Qp = batched_polar(A_p, method=j_meth, compute_dtype=dt_name, bwd_method="auto")
+                        (Qp * W_q).sum().backward()
+                    gp_j = float((A_p.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
+                    ok_j = torch.isfinite(A_sc.grad).all().item() and torch.isfinite(A_p.grad).all().item() and rec_j < j_tol and gs_j < j_tol and gp_j < j_tol
+                    entry_j = {
+                        "case": f"{j_meth}_{dt_name}_N16_scale_{sc:.0e}",
+                        "status": "PASS" if ok_j else "FAIL",
+                        "recon_rel": rec_j,
+                        "svd_grad_rel": gs_j,
+                        "pol_grad_rel": gp_j,
+                    }
+                    rows.append(entry_j)
+                    if not ok_j:
+                        failures.append(entry_j)
+                # Degenerate + zero matrix
+                A_z = torch.zeros((4, 32, 16), device=device, dtype=torch_dt, requires_grad=True)
+                Uzj, Szj, Vhzj = batched_svd(A_z, method=j_meth, compute_dtype=dt_name)
+                (Uzj.sum() + Vhzj.sum()).backward()
+                ok_z = bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
+                rows.append({"case": f"{j_meth}_{dt_name}_N16_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
+                if not ok_z:
+                    failures.append(rows[-1])
 
     cleanup_gpu(synchronize=True)
     return {
@@ -1015,6 +1053,63 @@ def run_fast_whitening_benchmark(
         )
         cos_pe6_d12_fp16 = _cos(out_pe6_d12_fp16, ref)
 
+        # 5c) Wave 16 Step-Absorbed FP16-TC Spectral Express (eliminates 1 full rectangular m*m*n GEMM!)
+        out_pe5_abs = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+        ).float()
+        t_pe5_abs = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_abs = _cos(out_pe5_abs, ref)
+
+        out_pe5_abs_ex = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=True,
+        ).float()
+        t_pe5_abs_ex = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=True,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_abs_ex = _cos(out_pe5_abs_ex, ref)
+
+        out_pe6_abs = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+        ).float()
+        t_pe6_abs = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe6_abs = _cos(out_pe6_abs, ref)
+
+        out_d12_abs = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=3e-4, poly_deg=12,
+            compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+        ).float()
+        t_d12_abs = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=3e-4, poly_deg=12,
+                compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step=True, exact_h=False,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_d12_abs = _cos(out_d12_abs, ref)
+
         # 6) Reference Polar Express k=5, k=6 & Muon NS_5 / NS_8 timings on same bucket
         t_pe5 = _sync_time(
             lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True),
@@ -1040,6 +1135,14 @@ def run_fast_whitening_benchmark(
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
+            "pe5_abs_ms": t_pe5_abs,
+            "pe5_abs_cos": cos_pe5_abs,
+            "pe5_abs_ex_ms": t_pe5_abs_ex,
+            "pe5_abs_ex_cos": cos_pe5_abs_ex,
+            "pe6_abs_ms": t_pe6_abs,
+            "pe6_abs_cos": cos_pe6_abs,
+            "d12_abs_ms": t_d12_abs,
+            "d12_abs_cos": cos_d12_abs,
             "pe5_fp16_ms": t_pe5_fp16,
             "pe5_fp16_cos": cos_pe5_fp16,
             "pe6_fp16_ms": t_pe6_fp16,

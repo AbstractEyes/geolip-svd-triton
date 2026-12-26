@@ -545,9 +545,588 @@ try:
             q_t = tl.dot(a_n, p_mat)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
+    @triton.jit
+    def _xor_swap_cols_16(X, STRIDE: tl.constexpr, mask_half):
+        """Swap column pairs (i, i ^ STRIDE) of a [16, 16] register tile with ZERO tl.dot!"""
+        if STRIDE == 2:
+            xp = tl.permute(tl.reshape(X, (16, 4, 2, 2)), (0, 1, 3, 2))
+            a, b = tl.split(xp)
+            m = tl.reshape(mask_half, (4, 2))[None, :, :]
+            a2 = tl.where(m, b, a)
+            b2 = tl.where(m, a, b)
+            return tl.reshape(tl.permute(tl.join(a2, b2), (0, 1, 3, 2)), (16, 16))
+        if STRIDE == 4:
+            xp = tl.permute(tl.reshape(X, (16, 2, 2, 4)), (0, 1, 3, 2))
+            a, b = tl.split(xp)
+            m = tl.reshape(mask_half, (2, 4))[None, :, :]
+            a2 = tl.where(m, b, a)
+            b2 = tl.where(m, a, b)
+            return tl.reshape(tl.permute(tl.join(a2, b2), (0, 1, 3, 2)), (16, 16))
+        # STRIDE == 8
+        xp = tl.permute(tl.reshape(X, (16, 2, 8)), (0, 2, 1))
+        a, b = tl.split(xp)
+        m = mask_half[None, :]
+        a2 = tl.where(m, b, a)
+        b2 = tl.where(m, a, b)
+        return tl.reshape(tl.permute(tl.join(a2, b2), (0, 2, 1)), (16, 16))
+
+    @triton.jit
+    def _apply_givens_perm_cols_16(X, c, s, m1, m2, m4, m8):
+        """Apply 8 disjoint 2x2 Givens rotations (2k, 2k+1) + exact 120/120 15-cycle Pi with ZERO tl.dot!"""
+        a, b = tl.split(tl.reshape(X, (16, 8, 2)))
+        a_r = c[None, :] * a - s[None, :] * b
+        b_r = s[None, :] * a + c[None, :] * b
+        # Fuse stride-1 swap M1 into Givens output for FREE
+        m1_b = m1[None, :]
+        a_p = tl.where(m1_b, b_r, a_r)
+        b_p = tl.where(m1_b, a_r, b_r)
+        Y = tl.reshape(tl.join(a_p, b_p), (16, 16))
+        Y = _xor_swap_cols_16(Y, 2, m2)
+        Y = _xor_swap_cols_16(Y, 4, m4)
+        Y = _xor_swap_cols_16(Y, 8, m8)
+        return Y
+
+    @triton.jit
+    def _bitonic_nodot_stage_16(ev, V, K_SIZE: tl.constexpr, J_STEP: tl.constexpr):
+        """Register-only bitonic sort stage for (ev[16], V[16, 16]) with ZERO tl.dot and ZERO tl.sum!"""
+        if J_STEP == 1:
+            ev_lo, ev_hi = tl.split(tl.reshape(ev, (8, 2)))
+            lo_idx = tl.arange(0, 8) * 2
+            dir_desc = (lo_idx & K_SIZE) == 0
+            do_swap = tl.where(dir_desc, ev_lo < ev_hi, ev_lo > ev_hi)
+            ev_out = tl.reshape(
+                tl.join(tl.where(do_swap, ev_hi, ev_lo), tl.where(do_swap, ev_lo, ev_hi)),
+                (16,),
+            )
+            va, vb = tl.split(tl.reshape(V, (16, 8, 2)))
+            sw = do_swap[None, :]
+            V_out = tl.reshape(tl.join(tl.where(sw, vb, va), tl.where(sw, va, vb)), (16, 16))
+            return ev_out, V_out
+        if J_STEP == 2:
+            ev_lo, ev_hi = tl.split(tl.permute(tl.reshape(ev, (4, 2, 2)), (0, 2, 1)))
+            lo_idx = tl.arange(0, 4)[:, None] * 4 + tl.arange(0, 2)[None, :]
+            dir_desc = (lo_idx & K_SIZE) == 0
+            do_swap = tl.where(dir_desc, ev_lo < ev_hi, ev_lo > ev_hi)
+            ev_out = tl.reshape(
+                tl.permute(
+                    tl.join(tl.where(do_swap, ev_hi, ev_lo), tl.where(do_swap, ev_lo, ev_hi)),
+                    (0, 2, 1),
+                ),
+                (16,),
+            )
+            va, vb = tl.split(tl.permute(tl.reshape(V, (16, 4, 2, 2)), (0, 1, 3, 2)))
+            sw = do_swap[None, :, :]
+            V_out = tl.reshape(
+                tl.permute(tl.join(tl.where(sw, vb, va), tl.where(sw, va, vb)), (0, 1, 3, 2)),
+                (16, 16),
+            )
+            return ev_out, V_out
+        if J_STEP == 4:
+            ev_lo, ev_hi = tl.split(tl.permute(tl.reshape(ev, (2, 2, 4)), (0, 2, 1)))
+            lo_idx = tl.arange(0, 2)[:, None] * 8 + tl.arange(0, 4)[None, :]
+            dir_desc = (lo_idx & K_SIZE) == 0
+            do_swap = tl.where(dir_desc, ev_lo < ev_hi, ev_lo > ev_hi)
+            ev_out = tl.reshape(
+                tl.permute(
+                    tl.join(tl.where(do_swap, ev_hi, ev_lo), tl.where(do_swap, ev_lo, ev_hi)),
+                    (0, 2, 1),
+                ),
+                (16,),
+            )
+            va, vb = tl.split(tl.permute(tl.reshape(V, (16, 2, 2, 4)), (0, 1, 3, 2)))
+            sw = do_swap[None, :, :]
+            V_out = tl.reshape(
+                tl.permute(tl.join(tl.where(sw, vb, va), tl.where(sw, va, vb)), (0, 1, 3, 2)),
+                (16, 16),
+            )
+            return ev_out, V_out
+        # J_STEP == 8
+        ev_lo, ev_hi = tl.split(tl.permute(tl.reshape(ev, (2, 8)), (1, 0)))
+        lo_idx = tl.arange(0, 8)
+        dir_desc = (lo_idx & K_SIZE) == 0
+        do_swap = tl.where(dir_desc, ev_lo < ev_hi, ev_lo > ev_hi)
+        ev_out = tl.reshape(
+            tl.permute(
+                tl.join(tl.where(do_swap, ev_hi, ev_lo), tl.where(do_swap, ev_lo, ev_hi)),
+                (1, 0),
+            ),
+            (16,),
+        )
+        va, vb = tl.split(tl.permute(tl.reshape(V, (16, 2, 8)), (0, 2, 1)))
+        sw = do_swap[None, :]
+        V_out = tl.reshape(
+            tl.permute(tl.join(tl.where(sw, vb, va), tl.where(sw, va, vb)), (0, 2, 1)),
+            (16, 16),
+        )
+        return ev_out, V_out
+
+    @triton.jit
+    def _bjacobi16_svd_fp32_kernel(
+        A_ptr,
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        idx = tl.arange(0, 16)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
+        G = tl.zeros([16, 16], dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+
+        # Zero-tl.dot Butterfly-Jacobi-16 eigensolver (exact 120/120 15-round Circle Tournament!)
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        k8 = tl.arange(0, 8)
+        m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
+        m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
+        m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
+        m8 = (k8 == 1) | (k8 == 3) | (k8 == 5) | (k8 == 6) | (k8 == 7)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        eps_c = tl.full([], 1e-14, dtype=tl.float32)
+        rot_tol = tl.full([], 1e-7, dtype=tl.float32)
+        stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                for _r in range(15):
+                    d16 = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
+                    g16 = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
+                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
+                    active = tl.abs(g_pq) > (rot_tol * tl.maximum(tl.abs(d_e) + tl.abs(d_o), eps_c))
+                    safe_g = tl.where(active, g_pq, 1.0)
+                    tau = (d_o - d_e) / (2.0 * safe_g)
+                    sgn = tl.where(tau >= 0.0, 1.0, -1.0)
+                    t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)), 0.0)
+                    c = 1.0 / tl.sqrt(1.0 + t * t)
+                    s = t * c
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                G = 0.5 * (G + tl.trans(G))
+
+        # Zero-tl.dot 10-stage Bitonic descending sort
+        ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+        ev_s = tl.where(n_mask, ev, -1e30)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 2, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 4, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 4, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 4)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 8)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 4)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 1)
+
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev_s, 0.0), 0.0))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
+
+        s_out = s_n * scale
+        tl.store(S_ptr + base_n + idx, s_out.to(S_ptr.dtype.element_ty), mask=n_mask)
+
+        vh_out = tl.trans(V)
+        tl.store(
+            Vh_ptr + base_nn + row.to(tl.int64) * N + col,
+            vh_out.to(Vh_ptr.dtype.element_ty),
+            mask=nn_mask,
+        )
+
+        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], 0.0)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            u_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            u_t = tl.dot(a_n, v_scaled, input_precision="ieee")
+            tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _bjacobi16_svd_fp64_kernel(
+        A_ptr,
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        z64 = tl.full([], 0.0, dtype=tl.float64)
+        o64 = tl.full([], 1.0, dtype=tl.float64)
+        m1_64 = tl.full([], -1.0, dtype=tl.float64)
+        two64 = tl.full([], 2.0, dtype=tl.float64)
+        half64 = tl.full([], 0.5, dtype=tl.float64)
+
+        idx = tl.arange(0, 16)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = z64
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+
+        G = tl.zeros([16, 16], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            G = tl.dot(tl.trans(a_n), a_n, acc=G)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        k8 = tl.arange(0, 8)
+        m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
+        m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
+        m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
+        m8 = (k8 == 1) | (k8 == 3) | (k8 == 5) | (k8 == 6) | (k8 == 7)
+
+        V = tl.where(diag_mask, o64, z64)
+        eps_c = tl.full([], 1e-30, dtype=tl.float64)
+        rot_tol = tl.full([], 1e-15, dtype=tl.float64)
+        stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                for _r in range(15):
+                    d16 = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
+                    g16 = tl.sum(tl.where(adj_mask, G, z64), axis=1)
+                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
+                    active = tl.abs(g_pq) > (rot_tol * tl.maximum(tl.abs(d_e) + tl.abs(d_o), eps_c))
+                    safe_g = tl.where(active, g_pq, o64)
+                    tau = (d_o - d_e) / (two64 * safe_g)
+                    sgn = tl.where(tau >= z64, o64, m1_64)
+                    t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(o64 + tau * tau)), z64)
+                    c = o64 / tl.sqrt(o64 + t * t)
+                    s = t * c
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                G = half64 * (G + tl.trans(G))
+
+        ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+        ev_s = tl.where(n_mask, ev, tl.full([], -1e300, dtype=tl.float64))
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 2, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 4, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 4, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 4)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 8, 1)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 8)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 4)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 2)
+        ev_s, V = _bitonic_nodot_stage_16(ev_s, V, 16, 1)
+
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev_s, z64), z64))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
+
+        s_out = s_n * scale
+        tl.store(S_ptr + base_n + idx, s_out.to(S_ptr.dtype.element_ty), mask=n_mask)
+
+        vh_out = tl.trans(V)
+        tl.store(
+            Vh_ptr + base_nn + row.to(tl.int64) * N + col,
+            vh_out.to(Vh_ptr.dtype.element_ty),
+            mask=nn_mask,
+        )
+
+        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            u_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            u_t = tl.dot(a_n, v_scaled)
+            tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _bjacobi16_polar_fp32_kernel(
+        A_ptr,
+        Q_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+
+        idx = tl.arange(0, 16)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
+        G = tl.zeros([16, 16], dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        k8 = tl.arange(0, 8)
+        m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
+        m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
+        m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
+        m8 = (k8 == 1) | (k8 == 3) | (k8 == 5) | (k8 == 6) | (k8 == 7)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        eps_c = tl.full([], 1e-14, dtype=tl.float32)
+        rot_tol = tl.full([], 1e-7, dtype=tl.float32)
+        stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                for _r in range(15):
+                    d16 = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
+                    g16 = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
+                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
+                    active = tl.abs(g_pq) > (rot_tol * tl.maximum(tl.abs(d_e) + tl.abs(d_o), eps_c))
+                    safe_g = tl.where(active, g_pq, 1.0)
+                    tau = (d_o - d_e) / (2.0 * safe_g)
+                    sgn = tl.where(tau >= 0.0, 1.0, -1.0)
+                    t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)), 0.0)
+                    c = 1.0 / tl.sqrt(1.0 + t * t)
+                    s = t * c
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                G = 0.5 * (G + tl.trans(G))
+
+        ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev, 0.0), 0.0))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
+        V_act = tl.where(nn_mask, V, 0.0)
+        p_mat = tl.dot(V_act * inv_sn[None, :], tl.trans(V_act), input_precision="ieee")
+
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            q_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            q_t = tl.dot(a_n, p_mat, input_precision="ieee")
+            tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _bjacobi16_polar_fp64_kernel(
+        A_ptr,
+        Q_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+
+        z64 = tl.full([], 0.0, dtype=tl.float64)
+        o64 = tl.full([], 1.0, dtype=tl.float64)
+        m1_64 = tl.full([], -1.0, dtype=tl.float64)
+        two64 = tl.full([], 2.0, dtype=tl.float64)
+        half64 = tl.full([], 0.5, dtype=tl.float64)
+
+        idx = tl.arange(0, 16)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = z64
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+
+        G = tl.zeros([16, 16], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            G = tl.dot(tl.trans(a_n), a_n, acc=G)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        k8 = tl.arange(0, 8)
+        m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
+        m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
+        m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
+        m8 = (k8 == 1) | (k8 == 3) | (k8 == 5) | (k8 == 6) | (k8 == 7)
+
+        V = tl.where(diag_mask, o64, z64)
+        eps_c = tl.full([], 1e-30, dtype=tl.float64)
+        rot_tol = tl.full([], 1e-15, dtype=tl.float64)
+        stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                for _r in range(15):
+                    d16 = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
+                    g16 = tl.sum(tl.where(adj_mask, G, z64), axis=1)
+                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
+                    active = tl.abs(g_pq) > (rot_tol * tl.maximum(tl.abs(d_e) + tl.abs(d_o), eps_c))
+                    safe_g = tl.where(active, g_pq, o64)
+                    tau = (d_o - d_e) / (two64 * safe_g)
+                    sgn = tl.where(tau >= z64, o64, m1_64)
+                    t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(o64 + tau * tau)), z64)
+                    c = o64 / tl.sqrt(o64 + t * t)
+                    s = t * c
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                G = half64 * (G + tl.trans(G))
+
+        ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev, z64), z64))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
+        V_act = tl.where(nn_mask, V, z64)
+        p_mat = tl.dot(V_act * inv_sn[None, :], tl.trans(V_act))
+
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            q_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            q_t = tl.dot(a_n, p_mat)
+            tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
+
     HAS_TRITON_JACOBI16 = True
 except ImportError:
     pass
+
+
+_BJACOBI16_FP32_OK: Optional[bool] = None
+_BJACOBI16_FP64_OK: Optional[bool] = None
 
 
 def triton_jacobi16_svd_fwd(
@@ -629,4 +1208,118 @@ def triton_jacobi16_polar_fwd(
         return Q
     except Exception:
         _FP64_JACOBI16_OK = False
+        return None
+
+
+def triton_bjacobi16_svd_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    max_sweeps: Optional[int] = None,
+    num_warps: Optional[int] = None,
+) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
+    """Zero-tl.dot Butterfly-Jacobi-16 thin-SVD (25x fewer solver FLOPs, zero-dot Bitonic sort, N in 2..16)."""
+    global _BJACOBI16_FP32_OK, _BJACOBI16_FP64_OK
+    if not (HAS_TRITON_JACOBI16 and A.is_cuda):
+        return None
+    B, M, N = A.shape
+    if not (2 <= N <= 16):
+        return None
+
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    U = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
+    S = torch.empty((B, N), device=A.device, dtype=A.dtype)
+    Vh = torch.empty((B, N, N), device=A.device, dtype=A.dtype)
+    sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
+
+    if compute_dtype == torch.float32:
+        if _BJACOBI16_FP32_OK is False and num_warps is None:
+            return triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+        nw = 1 if num_warps is None else int(num_warps)
+        sw = 8 if max_sweeps is None else int(max_sweeps)
+        try:
+            _bjacobi16_svd_fp32_kernel[(B,)](
+                A, U, S, Vh, M, N, sab, sam, san,
+                BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+            )
+            if num_warps is None:
+                _BJACOBI16_FP32_OK = True
+            return U, S, Vh
+        except Exception:
+            if num_warps is None:
+                _BJACOBI16_FP32_OK = False
+                return triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+            return None
+
+    if _BJACOBI16_FP64_OK is False and num_warps is None:
+        return triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+    nw = 2 if num_warps is None else int(num_warps)
+    sw = 9 if max_sweeps is None else int(max_sweeps)
+    try:
+        _bjacobi16_svd_fp64_kernel[(B,)](
+            A, U, S, Vh, M, N, sab, sam, san,
+            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+        )
+        if num_warps is None:
+            _BJACOBI16_FP64_OK = True
+        return U, S, Vh
+    except Exception:
+        if num_warps is None:
+            _BJACOBI16_FP64_OK = False
+            return triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+        return None
+
+
+def triton_bjacobi16_polar_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    max_sweeps: Optional[int] = None,
+    num_warps: Optional[int] = None,
+) -> Optional[Tensor]:
+    """Zero-tl.dot sort-free Butterfly-Jacobi-16 Polar forward for tall (B, M, N), N in 2..16."""
+    global _BJACOBI16_FP32_OK, _BJACOBI16_FP64_OK
+    if not (HAS_TRITON_JACOBI16 and A.is_cuda):
+        return None
+    B, M, N = A.shape
+    if not (2 <= N <= 16):
+        return None
+
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
+    sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
+
+    if compute_dtype == torch.float32:
+        if _BJACOBI16_FP32_OK is False and num_warps is None:
+            return triton_jacobi16_polar_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+        nw = 1 if num_warps is None else int(num_warps)
+        sw = 8 if max_sweeps is None else int(max_sweeps)
+        try:
+            _bjacobi16_polar_fp32_kernel[(B,)](
+                A, Q, M, N, sab, sam, san,
+                BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+            )
+            if num_warps is None:
+                _BJACOBI16_FP32_OK = True
+            return Q
+        except Exception:
+            if num_warps is None:
+                _BJACOBI16_FP32_OK = False
+                return triton_jacobi16_polar_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+            return None
+
+    if _BJACOBI16_FP64_OK is False and num_warps is None:
+        return triton_jacobi16_polar_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
+    nw = 2 if num_warps is None else int(num_warps)
+    sw = 9 if max_sweeps is None else int(max_sweeps)
+    try:
+        _bjacobi16_polar_fp64_kernel[(B,)](
+            A, Q, M, N, sab, sam, san,
+            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+        )
+        if num_warps is None:
+            _BJACOBI16_FP64_OK = True
+        return Q
+    except Exception:
+        if num_warps is None:
+            _BJACOBI16_FP64_OK = False
+            return triton_jacobi16_polar_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
         return None

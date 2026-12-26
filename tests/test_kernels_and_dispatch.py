@@ -223,3 +223,38 @@ def test_sort_free_polar_and_new_benchmark_smoke():
     res = run_medium_bwd_benchmark(ns=(12,), B=2, M=16, dtypes=("fp32",), warmup=1, iters=1)
     assert res["passed"] is True
 
+
+def test_step_absorbed_spectral_express_parity():
+    """Verify absorb_final_step=True algebraic identity M=(a_l*W + W@B_l) on tall, wide & square matrices."""
+    from geolip_svd_triton.dispatch import spectral_express_polar
+
+    torch.manual_seed(1601)
+    for shape in ((2, 64, 32), (2, 32, 64), (2, 48, 48)):
+        G = torch.randn(shape, dtype=torch.float32)
+        for deg, plo in ((8, 1e-3), (12, 3e-4)):
+            ref = spectral_express_polar(G, spectral_gamma=-0.10, steps=5, poly_deg=deg, poly_lo=plo, absorb_final_step=False)
+            ex = spectral_express_polar(G, spectral_gamma=-0.10, steps=5, poly_deg=deg, poly_lo=plo, absorb_final_step=True, exact_h=True)
+            fast = spectral_express_polar(G, spectral_gamma=-0.10, steps=5, poly_deg=deg, poly_lo=plo, absorb_final_step=True, exact_h=False)
+            rel_ex = (ex - ref).abs().max().item() / (ref.abs().max().item() + 1e-12)
+            cos_fast = torch.nn.functional.cosine_similarity(fast.flatten(1), ref.flatten(1), dim=-1).mean().item()
+            assert rel_ex < 1e-4, f"exact_h parity drift {rel_ex:.3e} on {shape} deg={deg}"
+            assert cos_fast > 0.995, f"fast H4 cos too low {cos_fast:.5f} on {shape} deg={deg}"
+
+
+def test_bjacobi16_dispatch_fallback():
+    """Verify method='bjacobi16' runs cleanly (Triton on CUDA, safe fallback on CPU) with finite autograd."""
+    from geolip_svd_triton import batched_polar, batched_svd
+
+    torch.manual_seed(1602)
+    A = torch.randn((2, 32, 16), dtype=torch.float64, requires_grad=True)
+    U, S, Vh = batched_svd(A, method="bjacobi16", compute_dtype="fp64")
+    assert ((torch.bmm(U * S.unsqueeze(1), Vh) - A).abs().max().item()) < 1e-11
+    (torch.bmm(U, Vh)).sum().backward()
+    assert torch.isfinite(A.grad).all()
+
+    A2 = torch.randn((2, 32, 16), dtype=torch.float64, requires_grad=True)
+    Q = batched_polar(A2, method="bjacobi16", compute_dtype="fp64")
+    Q.sum().backward()
+    assert torch.isfinite(A2.grad).all()
+
+

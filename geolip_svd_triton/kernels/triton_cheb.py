@@ -350,7 +350,8 @@ def triton_cheb8_eval(
         num_warps=4,
     )
 
-    H2 = torch.bmm(H_sym, H_sym)
+    H2 = torch.empty_like(H_sym)
+    torch.bmm(H_sym, H_sym, out=H2)
     s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
     inv_s4 = (1.0 / s4).contiguous()
 
@@ -373,12 +374,15 @@ def triton_cheb8_eval(
         num_warps=4,
     )
 
-    UT2 = torch.bmm(U, T2)
-    T2T2 = torch.bmm(T2, T2)
+    # Reuse dead H_sym & H2 buffers via out=, then overwrite elementwise in-place (all loads happen before stores)
+    UT2 = H_sym
+    T2T2 = H2
+    torch.bmm(U, T2, out=UT2)
+    torch.bmm(T2, T2, out=T2T2)
 
-    T4 = torch.empty_like(H_sym)
-    Bh = torch.empty_like(H_sym)
-    Bl = torch.empty_like(H_sym)
+    T4 = T2T2
+    Bh = UT2
+    Bl = U
     _cheb8_t3_t4_bh_bl_kernel[grid_2d](
         U,
         T2,
@@ -447,7 +451,8 @@ def triton_cheb12_eval(
         num_warps=4,
     )
 
-    H2 = torch.bmm(H_sym, H_sym)
+    H2 = torch.empty_like(H_sym)
+    torch.bmm(H_sym, H_sym, out=H2)
     s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
     inv_s4 = (1.0 / s4).contiguous()
 
@@ -470,10 +475,13 @@ def triton_cheb12_eval(
         num_warps=4,
     )
 
-    UT2 = torch.bmm(U, T2)
-    T2T2 = torch.bmm(T2, T2)
-    T3 = torch.empty_like(H_sym)
-    T4 = torch.empty_like(H_sym)
+    # Reuse dead H_sym & H2 buffers via out=, then overwrite T3/T4 in-place
+    UT2 = H_sym
+    T2T2 = H2
+    torch.bmm(U, T2, out=UT2)
+    torch.bmm(T2, T2, out=T2T2)
+    T3 = UT2
+    T4 = T2T2
     _cheb12_t3_t4_kernel[grid_2d](
         U,
         UT2,
@@ -489,10 +497,11 @@ def triton_cheb12_eval(
     )
 
     T4T4 = torch.bmm(T4, T4)
-    T8 = torch.empty_like(H_sym)
-    B8 = torch.empty_like(H_sym)
-    B4 = torch.empty_like(H_sym)
-    Bl = torch.empty_like(H_sym)
+    # All loads occur before stores at exact same idx -> safe in-place reuse of T4T4, U, T2, T3!
+    T8 = T4T4
+    B8 = U
+    B4 = T2
+    Bl = T3
     _cheb12_t8_b8_b4_bl_kernel[grid_2d](
         U,
         T2,

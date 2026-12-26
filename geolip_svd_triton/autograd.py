@@ -38,6 +38,8 @@ from .kernels import (
     HAS_TRITON_SMALL,
     dtype_tolerances,
     qr_hestenes_svd,
+    triton_bjacobi16_polar_fwd,
+    triton_bjacobi16_svd_fwd,
     triton_block_jacobi_svd,
     triton_gram_eigh_polar_fwd,
     triton_gram_eigh_svd_fwd,
@@ -209,6 +211,11 @@ def _forward_tall_raw(
         return torch_svd_safe(A, compute_dtype=compute_dtype)
     if method == "gram_eigh":
         return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "bjacobi16":
+        res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     if method == "jacobi16":
         res = triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
         if res is not None:
@@ -232,7 +239,7 @@ def _forward_tall_raw(
     if method != "auto":
         raise ValueError(
             f"Unknown method {method!r}; expected one of "
-            "'auto', 'triton', 'jacobi16', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
+            "'auto', 'triton', 'bjacobi16', 'jacobi16', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
     # Empirically optimal A100-40GB dispatch ladder (Wave 13 verified on 2048x256x16):

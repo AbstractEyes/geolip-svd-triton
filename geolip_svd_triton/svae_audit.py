@@ -225,6 +225,12 @@ class AuditPatchSVAE(nn.Module):
         elif eng == "triton_jacobi16_fp32":
             bm = "triton" if M.is_cuda else "auto"
             return batched_svd(M, method="jacobi16", compute_dtype="fp32", bwd_method=bm)
+        elif eng == "triton_bjacobi16_fp64":
+            bm = "triton" if M.is_cuda else "auto"
+            return batched_svd(M, method="bjacobi16", compute_dtype="fp64", bwd_method=bm)
+        elif eng == "triton_bjacobi16_fp32":
+            bm = "triton" if M.is_cuda else "auto"
+            return batched_svd(M, method="bjacobi16", compute_dtype="fp32", bwd_method=bm)
         else:
             raise ValueError(f"Unknown svd_engine: {eng!r}")
 
@@ -942,9 +948,11 @@ def _bench_triton_recon_parity_and_speed(
             "gram_eigh_fp64",
             "triton_factored_fp64",
             "triton_jacobi16_fp64",
+            "triton_bjacobi16_fp64",
             "torch_svd_fp32",
             "triton_factored_fp32",
             "triton_jacobi16_fp32",
+            "triton_bjacobi16_fp32",
         ]
     ref_r_g, ref_S_g, ref_svd_grad, ref_grad = _grad_probe("torch_svd_fp64")
 
