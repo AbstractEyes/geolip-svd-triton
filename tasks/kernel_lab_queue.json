@@ -632,6 +632,28 @@
           {"name": "spec_exp6_hyb_inv_ramp_ctrl_1500s", "mode": "spectral_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.002, "poly_deg": 8, "poly_lo": 0.001, "gamma_schedule": "inverse_ramp", "schatten8_norm": true, "spectral_gamma": -0.10, "compute_dtype": "bf16", "seed": 42}
         ]
       }
+    },
+    {
+      "task_id": "42_wikitext103_large150m_d12_triton_champion",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 500,
+        "warmup_steps": 50,
+        "eval_interval": 100,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {"name": "spec_exp6_d12_hyb_150m", "mode": "spectral_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.001, "poly_deg": 12, "poly_lo": 0.0003, "schatten8_norm": true, "spectral_gamma": -0.10, "compute_dtype": "bf16", "seed": 42},
+          {"name": "spec_exp6_d12_tf32_150m", "mode": "spectral_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.001, "poly_deg": 12, "poly_lo": 0.0003, "schatten8_norm": true, "spectral_gamma": -0.10, "compute_dtype": "fp32", "seed": 42}
+        ]
+      }
     }
   ]
 }

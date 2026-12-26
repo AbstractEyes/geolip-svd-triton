@@ -737,16 +737,17 @@ def run_fast_whitening_benchmark(
         out_hyb = compute_spectral_direction_batched(
             X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
         ).float()
-        # Verify fused Triton Chebyshev matches eager PyTorch Chebyshev on CUDA
+        # Verify fused Triton Chebyshev (deg=8 AND deg=12) matches eager PyTorch Chebyshev on CUDA
         if device.type == "cuda" and label == buckets[0][0]:
-            out_tr = spectral_express_polar(
-                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, compute_dtype=torch.bfloat16, use_triton_cheb=True
-            ).float()
-            out_pt = spectral_express_polar(
-                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, compute_dtype=torch.bfloat16, use_triton_cheb=False
-            ).float()
-            cheb_rel = float((out_tr - out_pt).abs().max().item() / (out_pt.abs().max().item() + 1e-12))
-            assert cheb_rel < 2e-2, f"Fused Triton Chebyshev parity drift too large: {cheb_rel:.3e}"
+            for deg_chk, plo_chk, dt_chk in [(8, 1e-3, torch.bfloat16), (12, 3e-4, torch.float32)]:
+                out_tr = spectral_express_polar(
+                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk, compute_dtype=dt_chk, use_triton_cheb=True
+                ).float()
+                out_pt = spectral_express_polar(
+                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk, compute_dtype=dt_chk, use_triton_cheb=False
+                ).float()
+                cheb_rel = float((out_tr - out_pt).abs().max().item() / (out_pt.abs().max().item() + 1e-12))
+                assert cheb_rel < 2e-2, f"Fused Triton Chebyshev deg={deg_chk} parity drift too large: {cheb_rel:.3e}"
         t_hyb = _sync_time(
             lambda: compute_spectral_direction_batched(
                 X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb

@@ -434,7 +434,7 @@ def spectral_express_polar(
     3. `gamma_blend` in [0, 1] blends `(1 - blend)*I + blend*p(H_n)` directly in polynomial coefficients
        at zero extra compute (skipping the polynomial completely when `gamma_blend <= 1e-4`).
     """
-    from .kernels import HAS_TRITON_CHEB, triton_cheb8_eval
+    from .kernels import HAS_TRITON_CHEB, triton_cheb12_eval, triton_cheb8_eval
 
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     orig_shape = G.shape
@@ -475,8 +475,9 @@ def spectral_express_polar(
             coeffs = raw_coeffs
 
         H_raw = torch.bmm(Q_pe.transpose(1, 2), X_pe)
-        if use_triton_cheb and HAS_TRITON_CHEB and H_raw.is_cuda and int(poly_deg) == 8 and poly_dt == torch.float32:
-            P_dt = triton_cheb8_eval(
+        if use_triton_cheb and HAS_TRITON_CHEB and H_raw.is_cuda and int(poly_deg) in (8, 12) and poly_dt == torch.float32:
+            cheb_fn = triton_cheb8_eval if int(poly_deg) == 8 else triton_cheb12_eval
+            P_dt = cheb_fn(
                 H_raw,
                 coeffs,
                 poly_lo=float(poly_lo),

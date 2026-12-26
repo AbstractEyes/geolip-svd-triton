@@ -26,6 +26,7 @@ from .triton_medium_bwd import (
 )
 from .triton_cheb import (
     HAS_TRITON_CHEB,
+    triton_cheb12_eval,
     triton_cheb8_eval,
 )
 
@@ -50,4 +51,5 @@ __all__ = [
     "hestenes_svd_reference",
     "qr_hestenes_svd",
     "triton_cheb8_eval",
+    "triton_cheb12_eval",
 ]
