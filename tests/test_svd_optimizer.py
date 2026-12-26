@@ -174,3 +174,23 @@ def test_byte_memmap_and_resumable_sweep_runner(tmp_path):
     assert prof.tokens_per_step > 0
     mem = cleanup_gpu()
     assert "allocated_mb" in mem
+
+
+@pytest.mark.parametrize("mode", ["muon_ns5", "polar_svd", "spectral_clip", "spectral_power", "block_svd_polar"])
+def test_shape_batched_matches_unbatched_directions(mode):
+    """Shape-batched fast path must match per-matrix compute_spectral_direction accurately."""
+    from geolip_svd_triton.optim.svd_optim import compute_spectral_direction, compute_spectral_direction_batched
+
+    torch.manual_seed(77)
+    X = torch.randn((4, 32, 16), dtype=torch.float32)
+    batched = compute_spectral_direction_batched(X, mode=mode, block_n=8, spectral_tau=0.05, spectral_gamma=0.25)
+    unbatched = torch.stack(
+        [
+            compute_spectral_direction(X[i], mode=mode, block_n=8, spectral_tau=0.05, spectral_gamma=0.25, svd_method="torch")
+            for i in range(4)
+        ],
+        dim=0,
+    )
+    max_diff = (batched - unbatched).abs().max().item()
+    assert max_diff < 5e-4, f"Mode {mode} batched vs unbatched mismatch: {max_diff:.2e}"
+

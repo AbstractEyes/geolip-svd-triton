@@ -291,6 +291,93 @@ def compute_spectral_direction(
     return delta
 
 
+def compute_spectral_direction_batched(
+    X_batch: Tensor,
+    mode: str,
+    *,
+    ns_steps: int = 5,
+    block_n: int = 8,
+    spectral_gamma: float = 0.25,
+    spectral_tau: float = 0.1,
+    compute_dtype: str = "fp32",
+    rms_normalize: bool = True,
+) -> Tensor:
+    """Batched spectral update for tall/square 3D stack X_batch (B, M, N) with M >= N.
+
+    Eliminates per-layer sequential cuSOLVER/bmm launches: all attention layers (4*L, D, D)
+    and all MLP layers (3*L, d_ff, D) execute in just 2 batched GPU calls per optimizer step,
+    computing Q = X_n @ (V diag(f(s)/s) V^T) directly without ever allocating U.
+    """
+    from ..hardware import ieee_fp32_matmul
+
+    assert X_batch.ndim == 3 and X_batch.shape[1] >= X_batch.shape[2], f"Expected tall (B, M, N), got {X_batch.shape}"
+    B, M, N = X_batch.shape
+    orig_dtype = X_batch.dtype
+    dt = torch.float64 if compute_dtype == "fp64" else torch.float32
+
+    if mode == "muon_ns5":
+        delta = newton_schulz_polar(X_batch, steps=ns_steps)
+    elif mode in ("polar_svd", "spectral_power", "spectral_clip"):
+        with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
+            X_c = X_batch.to(dt)
+            frob = X_c.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+            X_n = X_c / frob
+            G = torch.bmm(X_n.transpose(1, 2), X_n)  # (B, N, N) symmetric PSD, evals in [0, 1]
+            evals, V = torch.linalg.eigh(G)
+            s = torch.sqrt(evals.clamp_min(0.0))
+            s_max = s.amax(dim=-1, keepdim=True).clamp_min(1e-12)
+
+            if mode == "polar_svd":
+                # Smooth rank-deficiency guard: exact 1/s for all non-negligible singular values
+                eps_s = 1e-4 * s_max
+                w = s / (s * s + eps_s * eps_s)
+            elif mode == "spectral_clip":
+                # f(s) / s = 1 / sqrt(s^2 + (tau * s_rms)^2) — 100% singularity-free even at s=0!
+                s_rms = (s * s).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+                tau_abs = spectral_tau * s_rms
+                w = torch.rsqrt(s * s + tau_abs * tau_abs)
+            else:  # spectral_power: f(s) / s = (s / s_max)^gamma / s
+                s_floor = 1e-5 * s_max
+                shaped = (s / s_max).clamp_min(1e-12).pow(spectral_gamma)
+                w = torch.where(s > s_floor, shaped / s.clamp_min(s_floor), torch.zeros_like(s))
+
+            P = torch.bmm(V * w.unsqueeze(1), V.transpose(1, 2))  # (B, N, N)
+            delta = torch.bmm(X_n, P).to(orig_dtype)
+    elif mode in ("block_svd_polar", "block_spectral_power", "block_spectral_clip"):
+        rem = N % block_n
+        if rem != 0:
+            pad = block_n - rem
+            X_pad = torch.cat([X_batch, X_batch.new_zeros((B, M, pad))], dim=2)
+        else:
+            pad = 0
+            X_pad = X_batch
+        n_blocks = X_pad.shape[2] // block_n
+        blocks = X_pad.reshape(B, M, n_blocks, block_n).permute(0, 2, 1, 3).reshape(B * n_blocks, M, block_n).contiguous()
+        if mode == "block_svd_polar":
+            Q_blk = batched_polar(blocks, method="auto", compute_dtype=dt, differentiable=False)
+        else:
+            U, S, Vh = batched_svd(blocks, method="auto", compute_dtype=dt, differentiable=False)
+            S_c = S.to(dt)
+            if mode == "block_spectral_power":
+                s_max = S_c.amax(dim=-1, keepdim=True).clamp_min(1e-12)
+                shaped = (S_c / s_max).clamp_min(1e-12).pow(spectral_gamma)
+            else:
+                s_rms = (S_c * S_c).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+                tau_abs = spectral_tau * s_rms
+                shaped = S_c / torch.sqrt(S_c * S_c + tau_abs * tau_abs)
+            with ieee_fp32_matmul(dt == torch.float32):
+                Q_blk = torch.bmm(U.to(dt) * shaped.unsqueeze(1), Vh.to(dt)).to(orig_dtype)
+        Q_pad = Q_blk.reshape(B, n_blocks, M, block_n).permute(0, 2, 1, 3).reshape(B, M, n_blocks * block_n)
+        delta = Q_pad[:, :, :N] if pad > 0 else Q_pad
+    else:
+        raise ValueError(f"Mode {mode!r} does not use batched fast path")
+
+    if rms_normalize:
+        cur_rms = delta.float().pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-12)
+        delta = delta * (0.2 / cur_rms).to(delta.dtype)
+    return delta
+
+
 class SVDTextOptimizer(Optimizer):
     """Unified SVD/Polar/Muon + AdamW hybrid optimizer for text models.
 
@@ -320,6 +407,7 @@ class SVDTextOptimizer(Optimizer):
         svd_method: str = "auto",
         compute_dtype: str = "fp32",
         rms_normalize: bool = True,
+        batch_shapes: bool = True,
     ):
         if mode not in VALID_MODES:
             raise ValueError(f"Unknown mode {mode!r}; valid modes: {VALID_MODES}")
@@ -342,6 +430,7 @@ class SVDTextOptimizer(Optimizer):
             svd_method=svd_method,
             compute_dtype=compute_dtype,
             rms_normalize=rms_normalize,
+            batch_shapes=batch_shapes,
         )
         super().__init__(param_groups, defaults)
         self.last_step_stats: Dict[str, float] = {}
@@ -413,34 +502,86 @@ class SVDTextOptimizer(Optimizer):
                 mu = float(group["momentum"])
                 nesterov = bool(group["nesterov"])
                 mode = group["mode"]
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    state = self.state[p]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
-                    buf = state["momentum_buffer"]
-                    buf.mul_(mu).add_(g)
-                    update_in = g.add(buf, alpha=mu) if nesterov else buf
-
-                    direction = compute_spectral_direction(
-                        update_in,
-                        mode=mode,
-                        ns_steps=group["ns_steps"],
-                        block_n=group["block_n"],
-                        spectral_gamma=group["spectral_gamma"],
-                        spectral_tau=group["spectral_tau"],
-                        subspace_rank=group["subspace_rank"],
-                        subspace_residual=group["subspace_residual"],
-                        svd_method=group["svd_method"],
-                        compute_dtype=group["compute_dtype"],
-                        rms_normalize=group["rms_normalize"],
+                can_batch = (
+                    bool(group.get("batch_shapes", True))
+                    and group["svd_method"] == "auto"
+                    and mode in (
+                        "muon_ns5",
+                        "polar_svd",
+                        "spectral_power",
+                        "spectral_clip",
+                        "block_svd_polar",
+                        "block_spectral_power",
+                        "block_spectral_clip",
                     )
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(direction, alpha=-lr)
-                    svd_rms_vals.append(float((lr * direction.float()).pow(2).mean().sqrt().item()))
+                )
+
+                if can_batch:
+                    # Group parameters by canonical tall shape (max(M, N), min(M, N)) and dtype/device
+                    buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[torch.nn.Parameter, Tensor, bool]]] = {}
+                    for p in group["params"]:
+                        if p.grad is None:
+                            continue
+                        g = p.grad
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(g)
+                        buf = state["momentum_buffer"]
+                        buf.mul_(mu).add_(g)
+                        update_in = g.add(buf, alpha=mu) if nesterov else buf
+                        M, N = update_in.shape
+                        trans = M < N
+                        u_tall = update_in.transpose(0, 1) if trans else update_in
+                        key = (u_tall.shape[0], u_tall.shape[1], u_tall.dtype, u_tall.device)
+                        buckets.setdefault(key, []).append((p, u_tall, trans))
+
+                    for items in buckets.values():
+                        X_stack = torch.stack([u for _, u, _ in items], dim=0).contiguous()
+                        D_stack = compute_spectral_direction_batched(
+                            X_stack,
+                            mode=mode,
+                            ns_steps=group["ns_steps"],
+                            block_n=group["block_n"],
+                            spectral_gamma=group["spectral_gamma"],
+                            spectral_tau=group["spectral_tau"],
+                            compute_dtype=group["compute_dtype"],
+                            rms_normalize=group["rms_normalize"],
+                        )
+                        for idx, (p, _, trans) in enumerate(items):
+                            direction = D_stack[idx].transpose(0, 1) if trans else D_stack[idx]
+                            if wd > 0.0:
+                                p.mul_(1.0 - lr * wd)
+                            p.add_(direction, alpha=-lr)
+                            svd_rms_vals.append(float((lr * direction.float()).pow(2).mean().sqrt().item()))
+                else:
+                    for p in group["params"]:
+                        if p.grad is None:
+                            continue
+                        g = p.grad
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(g)
+                        buf = state["momentum_buffer"]
+                        buf.mul_(mu).add_(g)
+                        update_in = g.add(buf, alpha=mu) if nesterov else buf
+
+                        direction = compute_spectral_direction(
+                            update_in,
+                            mode=mode,
+                            ns_steps=group["ns_steps"],
+                            block_n=group["block_n"],
+                            spectral_gamma=group["spectral_gamma"],
+                            spectral_tau=group["spectral_tau"],
+                            subspace_rank=group["subspace_rank"],
+                            subspace_residual=group["subspace_residual"],
+                            svd_method=group["svd_method"],
+                            compute_dtype=group["compute_dtype"],
+                            rms_normalize=group["rms_normalize"],
+                        )
+                        if wd > 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(direction, alpha=-lr)
+                        svd_rms_vals.append(float((lr * direction.float()).pow(2).mean().sqrt().item()))
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
