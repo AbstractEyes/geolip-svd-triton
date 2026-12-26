@@ -179,3 +179,44 @@ def test_hf_sync_uploads_per_task_and_per_arm_and_never_implodes(tmp_path):
     assert any("sweeps/t_sweep/muon/receipt.json" in files for _, files in recorded_commits)
     assert any("tasks/t_ortho.json" in files and "queue_status.md" in files for _, files in recorded_commits)
 
+    # Re-running the same queue skips completed tasks and performs 0 redundant HF uploads!
+    prev_count = len(recorded_commits)
+    run_task_queue(
+        tasks,
+        results_dir=results_dir,
+        cache_dir=cache_dir,
+        dataset_cache=ds_cache,
+        hf_sync=_FakeHFSync(),
+        verbose=False,
+    )
+    assert len(recorded_commits) == prev_count
+
+
+def test_task_runner_cli_subprocess(tmp_path):
+    """Verify the exact subprocess invocation used by 00_colab_worker.ipynb."""
+    import subprocess
+    import sys
+
+    q_path = str(tmp_path / "mini_queue.json")
+    with open(q_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {"tasks": [{"task_id": "cli_ortho", "type": "ortho_smoke", "params": {"dim": 16, "out_dim": 8}}]},
+            f,
+        )
+    res_dir = str(tmp_path / "res")
+    cache_dir = str(tmp_path / "cache")
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "geolip_svd_triton.task_runner",
+            "--queue", q_path,
+            "--results-dir", res_dir,
+            "--cache-dir", cache_dir,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[OK] cli_ortho" in proc.stdout
+    assert os.path.isfile(os.path.join(res_dir, "tasks", "cli_ortho.json"))
+
+

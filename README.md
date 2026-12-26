@@ -39,12 +39,12 @@ This repository isolates experimental Triton SVD backward kernels, extended-widt
   - **Step-1 RMS update-norm parity calibration** (`parity.py`) to eliminate hidden effective-LR confounds across modes.
   - Telemetry tracks exact byte-level `val_bpb`, throughput (`tok/s`), `readout_spectral_norm`, `last_block_erank`, and `last_block_pc1_share`.
 
-### 4. Drive-Free, Continual Task-Feeder Colab Notebooks (`notebooks/` & `tasks/`)
-Designed so a single live Colab GPU stays alive across endless experiments without Google Drive mounts or runtime restarts:
-- **Zero-implosion task queue (`task_runner.py`)**: Feed tasks inline (`INLINE_TASKS = [...]`), as a JSON string, or via repo-backed queues ([`tasks/kernel_lab_queue.json`](tasks/kernel_lab_queue.json), [`tasks/text_crucible_queue.json`](tasks/text_crucible_queue.json)). Every task runs in an isolated `try/except/finally` sandbox with `cleanup_gpu()`, so a failing gate or OOM records its error receipt and never crashes the notebook.
+### 4. Drive-Free, Repo-Polling Colab Worker & Notebooks (`notebooks/` & `tasks/`)
+Designed so a single live Colab GPU (A100-40GB, A100-80GB, or G4 Blackwell) runs continuously without Google Drive mounts or fragile in-process hot-reloads:
+- **[`notebooks/00_colab_worker.ipynb`](notebooks/00_colab_worker.ipynb) (Recommended permanent worker)**: 2-cell repo poller that watches `origin/main` every 20s, runs `git reset --hard` on new commits, and spawns a fresh child subprocess (`python -m geolip_svd_triton.task_runner`) so 100% of VRAM and CUDA context is reclaimed after every pass — never poisons the card.
 - **Live Hugging Face Hub sync (`hf_sync.py`)**: Automatically uploads receipts in 1 atomic commit per completed task/arm to `AbstractPhil/geolip-svd-triton-runs` (private dataset repo, using Colab Secret `HF_TOKEN` or env `HF_TOKEN`), mirrored to `<gpu_tier>/latest/` so results can be polled live with `python -m geolip_svd_triton.hf_sync poll`.
-- [`notebooks/01_svd_triton_kernel_lab.ipynb`](notebooks/01_svd_triton_kernel_lab.ipynb): Live IEEE `fp32`/`fp64` parity gates (`N = 2..32`), throughput sweeps, conditioning stress test ($\kappa \in [10^1, 10^6]$), and Polar vs `NS_5` LM-shape benchmarks.
-- [`notebooks/02_svd_text_optimizer_crucible.ipynb`](notebooks/02_svd_text_optimizer_crucible.ipynb): Local NVMe byte-level `memmap` cache (WikiText-103 / WikiText-2 / local file / synthetic), step-1 RMS parity table, and resumable multi-arm sweep with full VRAM teardown between arms.
+- [`notebooks/01_svd_triton_kernel_lab.ipynb`](notebooks/01_svd_triton_kernel_lab.ipynb): Interactive kernel lab & plots (parity gates, throughput sweeps, conditioning curves, LM Polar vs `NS_5`).
+- [`notebooks/02_svd_text_optimizer_crucible.ipynb`](notebooks/02_svd_text_optimizer_crucible.ipynb): Interactive text optimizer crucible & plots (`val_bpb`, readout spectral norm, last-block `erank`).
 
 | Colab GPU Tier | Architecture | VRAM | Auto LM Preset | Micro-Batch × Grad-Accum | Effective Batch | AMP |
 |---|---|---|---|---|---|---|

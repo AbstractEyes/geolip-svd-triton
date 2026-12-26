@@ -161,15 +161,20 @@ class OPLoRALinear(nn.Module):
         """Return P_L @ B and A @ P_R cleanly without materializing full (out_f x out_f) projectors."""
         if self.k_protected == 0:
             return self.lora_B, self.lora_A
+        from .hardware import ieee_fp32_matmul
+
         U_k = self.U_k.to(self.lora_B.dtype)
         V_k = self.V_k.to(self.lora_A.dtype)
-        B_proj = self.lora_B - U_k @ (U_k.transpose(0, 1) @ self.lora_B)
-        A_proj = self.lora_A - (self.lora_A @ V_k) @ V_k.transpose(0, 1)
+        with ieee_fp32_matmul(True):
+            B_proj = self.lora_B - U_k @ (U_k.transpose(0, 1) @ self.lora_B)
+            A_proj = self.lora_A - (self.lora_A @ V_k) @ V_k.transpose(0, 1)
         return B_proj, A_proj
 
     def subspace_leak(self) -> float:
         """Verify ||U_k^T DeltaW V_k||_F / (||DeltaW||_F + eps) == 0."""
-        with torch.no_grad():
+        from .hardware import ieee_fp32_matmul
+
+        with torch.no_grad(), ieee_fp32_matmul(True):
             B_proj, A_proj = self.projected_factors()
             dW = self.scale * (B_proj @ A_proj)
             leak = (self.U_k.transpose(0, 1) @ dW @ self.V_k).norm().item()

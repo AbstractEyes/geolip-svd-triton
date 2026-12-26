@@ -202,7 +202,7 @@ def run_ortho_smoke_task(params: Dict[str, Any], profile: GPUProfile) -> Dict[st
     with ieee_fp32_matmul(True):
         W_orth = orth.orthogonal_weight().detach()
         orth_err = float((W_orth @ W_orth.T - torch.eye(out_dim, device=device)).abs().max().item())
-    assert orth.weight.grad is not None and torch.isfinite(orth.weight.grad).all()
+    assert orth.weight.grad is not None and torch.isfinite(orth.weight.grad).all(), "OrthogonalLinear nonfinite grad"
 
     cay = CayleyLinear(dim).to(device)
     target = torch.randn_like(x)
@@ -210,7 +210,7 @@ def run_ortho_smoke_task(params: Dict[str, Any], profile: GPUProfile) -> Dict[st
     R_cay = cay.rotation_matrix().detach()
     cay_det = float(torch.linalg.det(R_cay.double()).item())
     cay_grad_max = float(cay.a_upper.grad.abs().max().item())
-    assert cay_grad_max > 1e-3
+    assert cay_grad_max > 1e-3, f"CayleyLinear grad too small: {cay_grad_max:.2e}"
 
     base = nn.Linear(dim, dim, bias=False).to(device)
     op = OPLoRALinear(base, rank=8, energy_threshold=0.80).to(device)
@@ -218,13 +218,13 @@ def run_ortho_smoke_task(params: Dict[str, Any], profile: GPUProfile) -> Dict[st
     with torch.no_grad():
         op.lora_B.add_(torch.randn_like(op.lora_B) * 0.01)
     leak = float(op.subspace_leak())
-    assert leak < 1e-5
+    assert leak < 1e-5, f"OPLoRALinear subspace leak too large: {leak:.2e}"
 
     spec = SpectralSVDBottleneck(D=8, compute_dtype="fp32").to(device)
     M_in = torch.randn((4, 16, 32, 8), device=device, requires_grad=True)
     M_out, _, _ = spec(M_in)
     M_out.pow(2).mean().backward()
-    assert M_in.grad is not None and torch.isfinite(M_in.grad).all()
+    assert M_in.grad is not None and torch.isfinite(M_in.grad).all(), "SpectralSVDBottleneck nonfinite grad"
 
     return {
         "passed": True,
@@ -501,6 +501,8 @@ def run_task_queue(
     for task in tasks:
         if task.get("enabled", True) is False:
             continue
+        r_path = os.path.join(results_dir, "tasks", f"{task.get('task_id') or _default_task_id(task)}.json")
+        prev_mtime = os.path.getmtime(r_path) if os.path.exists(r_path) else -1.0
         r = run_task(
             task,
             results_dir=results_dir,
@@ -512,10 +514,13 @@ def run_task_queue(
             force=force,
             verbose=verbose,
         )
+        new_mtime = os.path.getmtime(os.path.join(results_dir, "tasks", f"{r['task_id']}.json"))
+        did_run = (new_mtime != prev_mtime)
+
         receipts.append(r)
         payload = _write_queue_status(results_dir, profile, receipts)
 
-        if syncer is not None and getattr(syncer, "active", False):
+        if did_run and syncer is not None and getattr(syncer, "active", False):
             tid = r["task_id"]
             file_map = {
                 os.path.join(results_dir, "tasks", f"{tid}.json"): f"tasks/{tid}.json",
@@ -546,3 +551,39 @@ def pull_and_reload(repo_dir: str = "/content/geolip-svd-triton", branch: str = 
         del sys.modules[mod_name]
     rev = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"], text=True).strip()
     return rev
+
+
+def _cli() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run one or more geolip-svd-triton JSON task queues in a clean subprocess.")
+    parser.add_argument("--queue", nargs="+", required=True, help="One or more JSON task queue files.")
+    parser.add_argument("--results-dir", default="/content/geolip_svd_results")
+    parser.add_argument("--cache-dir", default="/content/geolip_svd_cache")
+    parser.add_argument("--hf-repo", default="", help="HF dataset repo for live per-task/per-arm uploads (empty = local only).")
+    parser.add_argument("--session-id", default=None)
+    parser.add_argument("--public", action="store_true", help="Create HF dataset repo as public instead of private.")
+    parser.add_argument("--force", action="store_true", help="Re-run even already-completed task_ids.")
+    args = parser.parse_args()
+
+    merged_tasks: List[Dict[str, Any]] = []
+    for q_path in args.queue:
+        if os.path.exists(q_path):
+            merged_tasks.extend(load_task_queue(q_path))
+        else:
+            print(f"[WARN] Queue file not found, skipping: {q_path}")
+
+    run_task_queue(
+        merged_tasks,
+        results_dir=args.results_dir,
+        cache_dir=args.cache_dir,
+        hf_repo=(args.hf_repo or None),
+        hf_session_id=args.session_id,
+        hf_private=(not args.public),
+        force=args.force,
+        verbose=True,
+    )
+
+
+if __name__ == "__main__":
+    _cli()
