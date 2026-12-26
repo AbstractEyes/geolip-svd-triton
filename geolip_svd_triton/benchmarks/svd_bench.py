@@ -534,10 +534,79 @@ def run_svae_integration_benchmark(
         })
 
     cleanup_gpu(synchronize=True)
-    md = format_markdown_table(rows) + "\n\n### Active Ortho Layers (FP32 F+B)\n\n" + format_markdown_table(layer_rows)
+
+    # Stage breakdown on Fresnel/Grandmaster PatchSVAE shape (2048 x 256 x 16)
+    # Directly compares eager PyTorch gram_eigh vs fused triton_gram_fwd and isolates cuSOLVER eigh time.
+    from ..autograd import gram_eigh_svd_raw
+    from ..kernels import HAS_TRITON_GRAM_FWD, triton_medium_svd_bwd
+
+    stage_rows: List[Dict[str, Any]] = []
+    for dt_name in dtypes:
+        torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+        torch.manual_seed(9700)
+        A_gm = torch.nn.functional.normalize(
+            torch.randn((2048, 256, 16), device=device, dtype=torch.float32), dim=-1
+        )
+        t_eager_fwd = _sync_time(
+            lambda: gram_eigh_svd_raw(A_gm, compute_dtype=torch_dt, use_triton=False),
+            warmup=warmup,
+            iters=iters,
+        )
+        t_triton_fwd = _sync_time(
+            lambda: gram_eigh_svd_raw(A_gm, compute_dtype=torch_dt, use_triton=True),
+            warmup=warmup,
+            iters=iters,
+        )
+        # Isolate pure cuSOLVER eigh(G) on (2048, 16, 16) in compute_dtype
+        G_gm = torch.bmm(A_gm.to(torch_dt).transpose(1, 2), A_gm.to(torch_dt))
+        t_eigh_only = _sync_time(
+            lambda: torch.linalg.eigh(G_gm),
+            warmup=warmup,
+            iters=iters,
+        )
+        U_gm, S_gm, Vh_gm = gram_eigh_svd_raw(A_gm, compute_dtype=torch_dt, use_triton=True)
+        dU_gm = torch.randn_like(U_gm)
+        dS_gm = torch.randn_like(S_gm)
+        dVh_gm = torch.randn_like(Vh_gm)
+        if device.type == "cuda":
+            t_bwd_only = _sync_time(
+                lambda: triton_medium_svd_bwd(U_gm, S_gm, Vh_gm, dU_gm, dS_gm, dVh_gm, compute_dtype=torch_dt),
+                warmup=warmup,
+                iters=iters,
+            )
+        else:
+            from ..autograd import svd_backward_pytorch
+
+            t_bwd_only = _sync_time(
+                lambda: svd_backward_pytorch(U_gm, S_gm, Vh_gm, dU_gm, dS_gm, dVh_gm, compute_dtype=torch_dt),
+                warmup=warmup,
+                iters=iters,
+            )
+        stage_rows.append({
+            "shape": "2048x256x16 (fp32 IO)",
+            "compute_dtype": dt_name,
+            "triton_gram_active": bool(HAS_TRITON_GRAM_FWD and device.type == "cuda"),
+            "eager_fwd_ms": t_eager_fwd,
+            "triton_fwd_ms": t_triton_fwd,
+            "fwd_speedup": t_eager_fwd / max(t_triton_fwd, 1e-9),
+            "eigh_only_ms": t_eigh_only,
+            "non_eigh_fwd_ms": max(t_triton_fwd - t_eigh_only, 0.0),
+            "eigh_pct_of_fwd": 100.0 * t_eigh_only / max(t_triton_fwd, 1e-9),
+            "triton_bwd_ms": t_bwd_only,
+        })
+        cleanup_gpu(synchronize=True)
+
+    md = (
+        format_markdown_table(rows)
+        + "\n\n### Fresnel/Grandmaster `2048x256x16` Stage Breakdown (`triton_gram_fwd` A/B & `eigh` Share)\n\n"
+        + format_markdown_table(stage_rows)
+        + "\n\n### Active Ortho Layers (FP32 F+B)\n\n"
+        + format_markdown_table(layer_rows)
+    )
     return {
         "passed": True,
         "rows": rows,
+        "stage_rows": stage_rows,
         "layer_rows": layer_rows,
         "markdown_table": md,
     }
@@ -796,8 +865,42 @@ def run_fast_whitening_benchmark(
         )
         cos_sr = _cos(out_sr, ref)
 
-        # 5) Reference Polar Express k=6 & Muon NS_5 timings on same bucket
+        # 5) PE_5 Hybrid (bf16 PE_5 + fused Triton fp32 P_8/P_12) — tests -17% Polar Express compute
+        out_pe5_d8 = compute_spectral_direction_batched(
+            X, mode="spectral_express", ns_steps=5, polar_lower_bound=2e-3, poly_deg=8, poly_lo=1e-3,
+            spectral_gamma=spectral_gamma, compute_dtype=dt_hyb,
+        ).float()
+        t_pe5_d8 = _sync_time(
+            lambda: compute_spectral_direction_batched(
+                X, mode="spectral_express", ns_steps=5, polar_lower_bound=2e-3, poly_deg=8, poly_lo=1e-3,
+                spectral_gamma=spectral_gamma, compute_dtype=dt_hyb,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_d8 = _cos(out_pe5_d8, ref)
+
+        out_pe5_d12 = compute_spectral_direction_batched(
+            X, mode="spectral_express", ns_steps=5, polar_lower_bound=2e-3, poly_deg=12, poly_lo=3e-4,
+            spectral_gamma=spectral_gamma, compute_dtype=dt_hyb,
+        ).float()
+        t_pe5_d12 = _sync_time(
+            lambda: compute_spectral_direction_batched(
+                X, mode="spectral_express", ns_steps=5, polar_lower_bound=2e-3, poly_deg=12, poly_lo=3e-4,
+                spectral_gamma=spectral_gamma, compute_dtype=dt_hyb,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_d12 = _cos(out_pe5_d12, ref)
+
+        # 6) Reference Polar Express k=5, k=6 & Muon NS_5 / NS_8 timings on same bucket
         dt_pe = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        t_pe5 = _sync_time(
+            lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True),
+            warmup=warmup,
+            iters=iters,
+        )
         t_pe6 = _sync_time(
             lambda: polar_express_polar(X, steps=6, compute_dtype=dt_pe, schatten8_norm=True),
             warmup=warmup,
@@ -808,23 +911,30 @@ def run_fast_whitening_benchmark(
             warmup=warmup,
             iters=iters,
         )
+        t_ns8 = _sync_time(
+            lambda: newton_schulz_polar(X, steps=8, compute_dtype=dt_pe),
+            warmup=warmup,
+            iters=iters,
+        )
 
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
+            "pe5_d8_ms": t_pe5_d8,
+            "pe5_d8_cos": cos_pe5_d8,
+            "pe5_d12_ms": t_pe5_d12,
+            "pe5_d12_cos": cos_pe5_d12,
             "hyb_ms": t_hyb,
             "hyb_x": t_eigh / max(t_hyb, 1e-9),
             "hyb_cos": cos_hyb,
             "tf32_ms": t_tf32,
-            "tf32_x": t_eigh / max(t_tf32, 1e-9),
             "tf32_cos": cos_tf32,
             "d12_ms": t_d12,
             "d12_cos": cos_d12,
-            "rat6_ms": t_sr,
-            "rat6_x": t_eigh / max(t_sr, 1e-9),
-            "rat6_cos": cos_sr,
+            "pe5_bf16": t_pe5,
             "pe6_bf16": t_pe6,
             "ns5_bf16": t_ns5,
+            "ns8_bf16": t_ns8,
         })
         cleanup_gpu(synchronize=True)
 

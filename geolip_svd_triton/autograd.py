@@ -31,12 +31,15 @@ from torch import Tensor
 from .hardware import ieee_fp32_matmul
 from .kernels import (
     HAS_TRITON_BLOCK,
+    HAS_TRITON_GRAM_FWD,
     HAS_TRITON_HESTENES,
     HAS_TRITON_MEDIUM_BWD,
     HAS_TRITON_SMALL,
     dtype_tolerances,
     qr_hestenes_svd,
     triton_block_jacobi_svd,
+    triton_gram_eigh_polar_fwd,
+    triton_gram_eigh_svd_fwd,
     triton_hestenes_svd,
     triton_medium_polar_bwd,
     triton_medium_svd_bwd,
@@ -72,8 +75,17 @@ def torch_svd_safe(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tup
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
 
-def gram_eigh_svd_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tuple[Tensor, Tensor, Tensor]:
+def gram_eigh_svd_raw(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    *,
+    use_triton: bool = True,
+) -> Tuple[Tensor, Tensor, Tensor]:
     """Thin SVD via per-matrix max(|A|) pre-scaled Gram matrix G = A_n^T A_n + torch.linalg.eigh (tall A: B, M, N)."""
+    if use_triton and HAS_TRITON_GRAM_FWD and A.is_cuda:
+        res = triton_gram_eigh_svd_fwd(A, compute_dtype=compute_dtype)
+        if res is not None:
+            return res
     orig_dtype = A.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
@@ -96,8 +108,17 @@ def gram_eigh_svd_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
 
-def gram_eigh_polar_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tensor:
+def gram_eigh_polar_raw(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    *,
+    use_triton: bool = True,
+) -> Tensor:
     """Sort-free, U-free Polar factor Q = A_n (V S_n^{-1} V^T) via pre-scaled Gram matrix G = A_n^T A_n + eigh."""
+    if use_triton and HAS_TRITON_GRAM_FWD and A.is_cuda:
+        res = triton_gram_eigh_polar_fwd(A, compute_dtype=compute_dtype)
+        if res is not None:
+            return res
     orig_dtype = A.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):

@@ -438,6 +438,7 @@ def run_task(
                 sigmas=tuple(float(s) for s in params.get("sigmas", (0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.5, 2.0))),
                 include_trajectory=bool(params.get("include_trajectory", True)),
                 bench_batch_size=int(params.get("bench_batch_size", 32)),
+                parity_speed_only=bool(params.get("parity_speed_only", False)),
                 artifact_dir=os.path.join(results_dir, "audits", task_id),
                 profile=profile,
                 verbose=verbose,

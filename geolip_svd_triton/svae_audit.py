@@ -43,7 +43,7 @@ import torch.nn.functional as F
 
 from .benchmarks import format_markdown_table
 from .dispatch import batched_svd
-from .hardware import GPUProfile, cleanup_gpu, detect_gpu_profile
+from .hardware import GPUProfile, cleanup_gpu, detect_gpu_profile, ieee_fp32_matmul
 
 
 HF_SVAE_REPO = "AbstractPhil/geolip-SVAE"
@@ -883,18 +883,52 @@ def _bench_triton_recon_parity_and_speed(
     x_grad = n05_sub[:4].to(device)
     y_grad = clean_sub[:4].to(device)
 
-    def _grad_probe(engine: str) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _grad_probe(engine: str) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Measure deterministic IEEE-FP32 recon, S, isolated SVD dM grad, and e2e encoder grad.
+
+        cuDNN Conv2d backward (BoundarySmooth) uses non-deterministic atomicAdd on CUDA and A100
+        TF32 rounds sign-flipped U @ diag(S) @ Vt by ~7e-4, which otherwise causes even
+        torch_svd_fp64 vs itself to show ~2e-4 gradient jitter. We isolate deterministic IEEE-FP32
+        strictly inside the gradient parity probe (speed timing runs in full production mode).
+        """
         gm_model.svd_engine = engine
         gm_model.train()
         gm_model.zero_grad(set_to_none=True)
-        out = gm_model(x_grad)
-        loss = F.mse_loss(out["recon"], y_grad)
-        loss.backward()
-        g_enc = gm_model.enc_out.weight.grad.detach().clone()
-        return out["recon"].detach().clone(), out["svd"]["S"].detach().clone(), g_enc
+        prev_det = torch.backends.cudnn.deterministic
+        prev_bench = torch.backends.cudnn.benchmark
+        try:
+            if device.type == "cuda":
+                torch.backends.cudnn.deterministic = True
+                torch.backends.cudnn.benchmark = False
+            with ieee_fp32_matmul(True):
+                # 1) Full end-to-end training gradient (enc_out.weight.grad)
+                out = gm_model(x_grad)
+                loss = F.mse_loss(out["recon"], y_grad)
+                loss.backward()
+                g_enc = gm_model.enc_out.weight.grad.detach().clone()
+                rec_det = out["recon"].detach().clone()
+                s_det = out["svd"]["S"].detach().clone()
+
+                # 2) Isolated SVD backward gradient dM on real encoder output M (zero downstream noise)
+                # Uses non-trivial spectral modulation S_i * S_gate (mirroring SpectralCrossAttention)
+                # so off-diagonal factored sum-difference VJP coupling is fully load-bearing.
+                M_in = out["svd"]["M"].detach().reshape(-1, gm_model.matrix_v, gm_model.D).clone().requires_grad_(True)
+                U_i, S_i, Vt_i = gm_model._run_svd(M_in)
+                gen_w = torch.Generator(device="cpu").manual_seed(9991)
+                W_m = torch.randn(M_in.shape, generator=gen_w).to(device=M_in.device, dtype=M_in.dtype)
+                W_s = torch.randn(S_i.shape, generator=gen_w).to(device=S_i.device, dtype=S_i.dtype)
+                S_gate = 1.0 + 0.15 * torch.tanh(W_s)
+                M_mod = torch.bmm(U_i * (S_i * S_gate).unsqueeze(1), Vt_i)
+                ((M_mod * W_m).sum() + (S_i * W_s).sum()).backward()
+                g_svd = M_in.grad.detach().clone()
+        finally:
+            if device.type == "cuda":
+                torch.backends.cudnn.deterministic = prev_det
+                torch.backends.cudnn.benchmark = prev_bench
+        return rec_det, s_det, g_svd, g_enc
 
     engines = ["torch_svd_fp64", "gram_eigh_fp64", "triton_factored_fp64", "torch_svd_fp32", "triton_factored_fp32"]
-    ref_r_g, ref_S_g, ref_grad = _grad_probe("torch_svd_fp64")
+    ref_r_g, ref_S_g, ref_svd_grad, ref_grad = _grad_probe("torch_svd_fp64")
 
     # Eval recon quality on real noisy images for reference engine
     gm_model.eval()
@@ -910,9 +944,10 @@ def _bench_triton_recon_parity_and_speed(
     saved_recons_s05: Dict[str, torch.Tensor] = {}
 
     for eng in engines:
-        r_g, s_g, g_e = _grad_probe(eng)
+        r_g, s_g, g_svd, g_e = _grad_probe(eng)
         recon_max_diff = float((r_g - ref_r_g).abs().max().item())
         s_max_diff = float((s_g - ref_S_g).abs().max().item())
+        svd_grad_rel = float((g_svd - ref_svd_grad).abs().max().item() / (ref_svd_grad.abs().max().item() + 1e-12))
         grad_rel_err = float((g_e - ref_grad).abs().max().item() / (ref_grad.abs().max().item() + 1e-12))
 
         gm_model.eval()
@@ -931,10 +966,11 @@ def _bench_triton_recon_parity_and_speed(
             d_psnr05 < (1e-3 if is_fp64 else 1e-2)
             and d_ssim05 < (1e-4 if is_fp64 else 1e-3)
             and d_psnr10 < (1e-3 if is_fp64 else 1e-2)
+            and svd_grad_rel < (1e-4 if is_fp64 else 5e-3)
             and grad_rel_err < (1e-4 if is_fp64 else 5e-3)
         )
 
-        # Inference fwd timing (B=batch_size)
+        # Inference fwd timing (B=batch_size, normal production CUDA mode)
         with torch.no_grad():
             for _ in range(warmup):
                 _ = gm_model(x_bench)
@@ -947,7 +983,7 @@ def _bench_triton_recon_parity_and_speed(
                 torch.cuda.synchronize()
             fwd_ms = (time.perf_counter() - t0) * 1000.0 / iters
 
-        # Training F+B timing (B=batch_size)
+        # Training F+B timing (B=batch_size, normal production CUDA mode)
         gm_model.train()
         for _ in range(warmup):
             gm_model.zero_grad(set_to_none=True)
@@ -977,6 +1013,7 @@ def _bench_triton_recon_parity_and_speed(
                 "sharp_s05": m05["sharpness_ratio"],
                 "seam_s10": m10["seam_ratio"],
                 "recon_diff": float(f"{recon_max_diff:.2e}"),
+                "svd_grad_rel": float(f"{svd_grad_rel:.2e}"),
                 "grad_rel": float(f"{grad_rel_err:.2e}"),
                 "parity": "PASS" if parity_ok else "FAIL",
             }
@@ -1034,6 +1071,7 @@ def run_grandmaster_audit(
     sigmas: Sequence[float] = (0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.5, 2.0),
     include_trajectory: bool = True,
     bench_batch_size: int = 32,
+    parity_speed_only: bool = False,
     artifact_dir: Optional[str] = None,
     profile: Optional[GPUProfile] = None,
     verbose: bool = True,
@@ -1041,6 +1079,37 @@ def run_grandmaster_audit(
     """Run complete recon-quality parity + Triton D=16 audit on `v30_grandmaster` vs `v16` & `v12`."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     profile = profile or detect_gpu_profile()
+
+    if parity_speed_only:
+        if verbose:
+            print(f"[GRANDMASTER AUDIT] Fast Parity + Triton D=16 Speed Gate on {device}...")
+        grandmaster, g_meta = load_svae_checkpoint_from_hf("v30_grandmaster/checkpoints/best.pt", device)
+        real_imgs, dataset_label = load_real_eval_images(n=min(n_images, 32), img_size=128)
+        g05 = torch.Generator().manual_seed(2026 + 500)
+        g10 = torch.Generator().manual_seed(2026 + 1000)
+        noisy_s05 = (real_imgs + torch.randn(real_imgs.shape, generator=g05) * 0.5).clamp(-4.0, 4.0)
+        noisy_s10 = (real_imgs + torch.randn(real_imgs.shape, generator=g10) * 1.0).clamp(-4.0, 4.0)
+        triton_bench = _bench_triton_recon_parity_and_speed(
+            grandmaster,
+            real_imgs=real_imgs,
+            noisy_s05=noisy_s05,
+            noisy_s10=noisy_s10,
+            device=device,
+            batch_size=bench_batch_size,
+        )
+        triton_bench.pop("_recons_s05", None)
+        md = (
+            f"# Grandmaster (`v30_grandmaster`) Recon-Quality Parity + Triton-SVD Speed Gate ({profile.device_name})\n\n"
+            f"- Dataset: `{dataset_label}`\n\n"
+            + format_markdown_table(triton_bench["rows"])
+        )
+        return {
+            "passed": bool(triton_bench["all_parity_pass"]),
+            "dataset": dataset_label,
+            "checkpoints": {"v30_grandmaster": g_meta},
+            "triton_grandmaster_bench": triton_bench,
+            "markdown_table": md,
+        }
 
     if verbose:
         print(f"[GRANDMASTER AUDIT] Loading Fresnel v12, Johanna v16, Grandmaster v30 on {device}...")
