@@ -213,7 +213,7 @@ def _forward_tall_raw(
         if compute_dtype == torch.float32:
             if 2 <= N <= 8 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
-            if 9 <= N <= 16 and HAS_TRITON_BLOCK:
+            if B >= 8 and 9 <= N <= 16 and HAS_TRITON_BLOCK:
                 return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
@@ -222,7 +222,7 @@ def _forward_tall_raw(
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
-            if 9 <= N <= 12 and HAS_TRITON_BLOCK:
+            if B >= 8 and 9 <= N <= 12 and HAS_TRITON_BLOCK:
                 return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
