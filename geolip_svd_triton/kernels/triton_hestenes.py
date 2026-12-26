@@ -79,32 +79,26 @@ try:
                     # Scale-invariant relative orthogonality criterion: |gamma| > EPS * sqrt(alpha * beta)
                     abs_g = tl.abs(gamma)
                     denom_scale = tl.sqrt(tl.maximum(alpha * beta, 0.0))
-                    do_rot = abs_g > tl.maximum(EPS * denom_scale, EPS * EPS)
+                    if abs_g > tl.maximum(EPS * denom_scale, EPS * EPS):
+                        tau = (beta - alpha) / (2.0 * gamma)
+                        t = tl.where(tau >= 0.0, 1.0, -1.0) / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
+                        c = 1.0 / tl.sqrt(1.0 + t * t)
+                        s = t * c
 
-                    safe_g = tl.where(do_rot, gamma, 1.0)
-                    tau = tl.where(do_rot, (beta - alpha) / (2.0 * safe_g), 0.0)
-                    t = tl.where(
-                        do_rot,
-                        tl.where(tau >= 0.0, 1.0, -1.0) / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)),
-                        0.0,
-                    )
-                    c = 1.0 / tl.sqrt(1.0 + t * t)
-                    s = t * c
+                        # Rotate rows p, q of W (= columns p, q of A)
+                        for m_start in range(0, M, BLOCK_M):
+                            offs_m = m_start + tl.arange(0, BLOCK_M)
+                            mask_m = offs_m < M
+                            wp = tl.load(W_ptr + w_base + p * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
+                            wq = tl.load(W_ptr + w_base + q * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
+                            tl.store(W_ptr + w_base + p * M + offs_m, c * wp - s * wq, mask=mask_m)
+                            tl.store(W_ptr + w_base + q * M + offs_m, s * wp + c * wq, mask=mask_m)
 
-                    # Rotate rows p, q of W (= columns p, q of A)
-                    for m_start in range(0, M, BLOCK_M):
-                        offs_m = m_start + tl.arange(0, BLOCK_M)
-                        mask_m = offs_m < M
-                        wp = tl.load(W_ptr + w_base + p * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
-                        wq = tl.load(W_ptr + w_base + q * M + offs_m, mask=mask_m, other=0.0).to(DTYPE)
-                        tl.store(W_ptr + w_base + p * M + offs_m, c * wp - s * wq, mask=mask_m)
-                        tl.store(W_ptr + w_base + q * M + offs_m, s * wp + c * wq, mask=mask_m)
-
-                    # Rotate rows p, q of Vh (= columns p, q of V)
-                    vp = tl.load(Vh_ptr + vh_base + p * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
-                    vq = tl.load(Vh_ptr + vh_base + q * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
-                    tl.store(Vh_ptr + vh_base + p * N + offs_n, c * vp - s * vq, mask=mask_n)
-                    tl.store(Vh_ptr + vh_base + q * N + offs_n, s * vp + c * vq, mask=mask_n)
+                        # Rotate rows p, q of Vh (= columns p, q of V)
+                        vp = tl.load(Vh_ptr + vh_base + p * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
+                        vq = tl.load(Vh_ptr + vh_base + q * N + offs_n, mask=mask_n, other=0.0).to(DTYPE)
+                        tl.store(Vh_ptr + vh_base + p * N + offs_n, c * vp - s * vq, mask=mask_n)
+                        tl.store(Vh_ptr + vh_base + q * N + offs_n, s * vp + c * vq, mask=mask_n)
 
         # Compute singular values as exact column norms ||w_i||_2 and normalize into U^T.
         # Descending sort is performed cleanly outside the kernel in O(N*M) via torch.sort/gather

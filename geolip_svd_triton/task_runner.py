@@ -308,6 +308,18 @@ def run_task(
                 iters=int(params.get("iters", 20)),
             )
             output = {"rows": rows, "markdown_table": format_markdown_table(rows)}
+        elif task_type == "bench_deep_methods":
+            from .benchmarks import run_deep_method_shootout
+
+            rows = run_deep_method_shootout(
+                ns=tuple(params.get("ns", (6, 8, 12, 16, 24, 32, 48, 64))),
+                B=int(params.get("B", 256 if profile.vram_gb >= 32 else 64)),
+                M=int(params.get("M", 256)),
+                dtypes=tuple(params.get("dtypes", ("fp32", "fp64") if profile.supports_fp64_fast else ("fp32",))),
+                warmup=int(params.get("warmup", 3)),
+                iters=int(params.get("iters", 12)),
+            )
+            output = {"rows": rows, "markdown_table": format_markdown_table(rows)}
         elif task_type == "bench_conditioning":
             rows = run_conditioning_stress_test(
                 kappas=tuple(params.get("kappas", (1e1, 1e2, 1e3, 1e4, 1e5, 1e6))),

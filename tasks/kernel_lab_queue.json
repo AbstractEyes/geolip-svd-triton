@@ -1,5 +1,5 @@
 {
-  "description": "Default live-GPU kernel verification and benchmark queue for Colab A100-40G / A100-80G / G4.",
+  "description": "Active GPU research queue for Colab A100-40G / A100-80G / G4 (completed task_ids auto-skip).",
   "tasks": [
     {
       "task_id": "01_parity_gate",
@@ -45,6 +45,83 @@
       "params": {
         "dim": 64,
         "out_dim": 32
+      }
+    },
+    {
+      "task_id": "06_parity_gate_n2_64",
+      "type": "parity_gate",
+      "params": {
+        "small_ns": [2, 4, 6, 8],
+        "deep_ns": [12, 16, 24, 32, 48, 64],
+        "deep_B": 8,
+        "deep_M": 128,
+        "deep_fp32_tol": 1e-3,
+        "run_degenerate_gradcheck": false
+      }
+    },
+    {
+      "task_id": "07_bench_deep_methods_n6_64",
+      "type": "bench_deep_methods",
+      "params": {
+        "ns": [6, 8, 12, 16, 24, 32, 48, 64],
+        "B": 256,
+        "M": 256,
+        "dtypes": ["fp32", "fp64"],
+        "warmup": 3,
+        "iters": 12
+      }
+    },
+    {
+      "task_id": "08_wikitext103_parity_nano15m",
+      "type": "text_parity",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "nano_15m",
+        "seq_len": 512,
+        "micro_batch_size": 64,
+        "grad_accum_steps": 1,
+        "arms": [
+          {"name": "adamw", "mode": "adamw", "lr": 0.0006, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "muon_ns5", "mode": "muon_ns5", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 5, "seed": 42},
+          {"name": "polar_svd", "mode": "polar_svd", "lr": 0.003, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "block_svd_n8", "mode": "block_svd_polar", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "seed": 42},
+          {"name": "block_svd_n16", "mode": "block_svd_polar", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 16, "seed": 42},
+          {"name": "block_spec_pow_n8", "mode": "block_spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "spectral_gamma": 0.25, "seed": 42},
+          {"name": "block_spec_clip_n8", "mode": "block_spectral_clip", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "spectral_tau": 0.1, "seed": 42},
+          {"name": "spectral_power_025", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": 0.25, "seed": 42},
+          {"name": "subspace_svd_r16", "mode": "subspace_svd", "lr": 0.003, "adamw_lr": 0.0006, "subspace_rank": 16, "seed": 42}
+        ]
+      }
+    },
+    {
+      "task_id": "09_wikitext103_crucible_nano15m_300s",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "nano_15m",
+        "seq_len": 512,
+        "micro_batch_size": 64,
+        "grad_accum_steps": 1,
+        "steps": 300,
+        "warmup_steps": 30,
+        "eval_interval": 50,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {"name": "adamw", "mode": "adamw", "lr": 0.0006, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "muon_ns5", "mode": "muon_ns5", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 5, "seed": 42},
+          {"name": "block_svd_n8", "mode": "block_svd_polar", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "seed": 42},
+          {"name": "block_svd_n16", "mode": "block_svd_polar", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 16, "seed": 42},
+          {"name": "block_spec_pow_n8", "mode": "block_spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "spectral_gamma": 0.25, "seed": 42},
+          {"name": "block_spec_clip_n8", "mode": "block_spectral_clip", "lr": 0.003, "adamw_lr": 0.0006, "block_n": 8, "spectral_tau": 0.1, "seed": 42},
+          {"name": "subspace_svd_r16", "mode": "subspace_svd", "lr": 0.003, "adamw_lr": 0.0006, "subspace_rank": 16, "seed": 42},
+          {"name": "polar_svd", "mode": "polar_svd", "lr": 0.003, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "spectral_power_025", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": 0.25, "seed": 42}
+        ]
       }
     }
   ]

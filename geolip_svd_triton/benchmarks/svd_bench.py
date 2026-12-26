@@ -215,17 +215,85 @@ def run_polar_vs_ns5_benchmark(
     return rows
 
 
+def run_deep_method_shootout(
+    ns: Sequence[int] = (6, 8, 12, 16, 24, 32, 48, 64),
+    B: int = 256,
+    M: int = 256,
+    dtypes: Sequence[str] = ("fp32", "fp64"),
+    warmup: int = 3,
+    iters: int = 12,
+) -> List[Dict[str, Any]]:
+    """Head-to-head shootout of all SVD backends across N=6..64 to find optimal dispatch crossovers."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows: List[Dict[str, Any]] = []
+
+    for dt_name in dtypes:
+        torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+        for N in ns:
+            if M < N:
+                continue
+            torch.manual_seed(3000 + N)
+            A = torch.randn((B, M, N), device=device, dtype=torch_dt)
+            _, S_ref, _ = torch.linalg.svd(A, full_matrices=False)
+            t_torch = _sync_time(lambda: torch.linalg.svd(A, full_matrices=False), warmup=warmup, iters=iters)
+
+            methods = ["block_jacobi", "qr_hestenes", "gram_eigh"]
+            if N <= 8:
+                methods = ["triton"] + methods
+            if N <= 32:
+                methods.append("hestenes")
+
+            entry: Dict[str, Any] = {
+                "dtype": dt_name,
+                "B": B,
+                "M": M,
+                "N": N,
+                "torch_ms": t_torch,
+            }
+            best_m, best_ms = "torch", t_torch
+            for m in methods:
+                try:
+                    with ieee_fp32_matmul(torch_dt == torch.float32):
+                        U, S, Vh = batched_svd(A, method=m, compute_dtype=dt_name, differentiable=False)
+                        recon = float(((U * S.unsqueeze(1)) @ Vh - A).abs().max().item())
+                        s_err = float((S - S_ref).abs().max().item())
+                    t_m = _sync_time(
+                        lambda meth=m: batched_svd(A, method=meth, compute_dtype=dt_name, differentiable=False),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+                    entry[f"{m}_ms"] = t_m
+                    entry[f"{m}_err"] = max(recon, s_err)
+                    if t_m < best_ms:
+                        best_ms = t_m
+                        best_m = m
+                except Exception as exc:
+                    entry[f"{m}_ms"] = -1.0
+                    entry[f"{m}_err"] = -1.0
+                    entry[f"{m}_note"] = type(exc).__name__
+
+            entry["winner"] = best_m
+            entry["best_speedup"] = t_torch / max(best_ms, 1e-9)
+            rows.append(entry)
+        cleanup_gpu(synchronize=True)
+    return rows
+
+
 def format_markdown_table(rows: List[Dict[str, Any]], float_fmt: str = ".4g") -> str:
     if not rows:
         return "(no rows)"
-    cols = list(rows[0].keys())
+    cols = []
+    for r in rows:
+        for k in r.keys():
+            if k not in cols:
+                cols.append(k)
     header = "| " + " | ".join(cols) + " |"
     sep = "| " + " | ".join("---" for _ in cols) + " |"
     body = []
     for r in rows:
         cells = []
         for c in cols:
-            v = r[c]
+            v = r.get(c, "")
             if isinstance(v, float):
                 cells.append(format(v, float_fmt))
             else:

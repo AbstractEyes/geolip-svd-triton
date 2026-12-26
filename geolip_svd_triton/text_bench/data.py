@@ -100,11 +100,12 @@ def prepare_byte_dataset(
     elif dataset_name in ("wikitext103", "wikitext2"):
         try:
             from datasets import load_dataset
-        except ImportError as exc:
-            raise ImportError(
-                "Hugging Face `datasets` is required for wikitext103/wikitext2. "
-                "Install with `pip install datasets` or use dataset_name='synthetic' / a local .txt file."
-            ) from exc
+        except ImportError:
+            import subprocess
+            import sys
+
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "datasets"], check=True)
+            from datasets import load_dataset
 
         cfg_name = "wikitext-103-raw-v1" if dataset_name == "wikitext103" else "wikitext-2-raw-v1"
         ds = load_dataset("Salesforce/wikitext", cfg_name)

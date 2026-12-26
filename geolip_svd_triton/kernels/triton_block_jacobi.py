@@ -55,6 +55,8 @@ try:
             tl.store(Vh_ptr + g_base + r * N + offs, row_init, mask=mask)
 
         # Cyclic Jacobi sweeps: G <- J^T G J, Vh <- J^T Vh
+        # Running with num_warps=1 means all 32 lanes share identical scalar `abs_off > thresh`,
+        # so the conditional branch skips 14 memory ops on already-converged pairs with zero divergence!
         for _ in range(0, JACOBI_ITERS):
             for p in range(0, N - 1):
                 for q in range(p + 1, N):
@@ -63,59 +65,39 @@ try:
                     g_pq = tl.load(G_ptr + g_base + p * N + q).to(DTYPE)
                     abs_off = tl.abs(g_pq)
 
-                    # Relative + absolute threshold avoids skipping tiny converged-scale eigenvalues
                     thresh = tl.maximum(EPS * tl.sqrt(tl.maximum(g_pp * g_qq, 0.0)), EPS)
-                    do_rot = abs_off > thresh
+                    if abs_off > thresh:
+                        tau = (g_qq - g_pp) / (2.0 * g_pq)
+                        t = tl.where(tau >= 0.0, 1.0, -1.0) / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
+                        c = 1.0 / tl.sqrt(1.0 + t * t)
+                        s = t * c
 
-                    tau = tl.where(do_rot, (g_qq - g_pp) / (2.0 * tl.where(do_rot, g_pq, 1.0)), 0.0)
-                    t = tl.where(
-                        do_rot,
-                        tl.where(tau >= 0.0, 1.0, -1.0) / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)),
-                        0.0,
-                    )
-                    c = 1.0 / tl.sqrt(1.0 + t * t)
-                    s = t * c
+                        # Left multiply: rows p, q of G <- J^T @ G
+                        rp = tl.load(G_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
+                        rq = tl.load(G_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
+                        tl.store(G_ptr + g_base + p * N + offs, c * rp - s * rq, mask=mask)
+                        tl.store(G_ptr + g_base + q * N + offs, s * rp + c * rq, mask=mask)
 
-                    # Left multiply: rows p, q of G <- J^T @ G
-                    rp = tl.load(G_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
-                    rq = tl.load(G_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
-                    tl.store(G_ptr + g_base + p * N + offs, c * rp - s * rq, mask=mask)
-                    tl.store(G_ptr + g_base + q * N + offs, s * rp + c * rq, mask=mask)
+                        # Right multiply: cols p, q of G <- (J^T G) @ J
+                        cp = tl.load(G_ptr + g_base + offs * N + p, mask=mask, other=0.0).to(DTYPE)
+                        cq = tl.load(G_ptr + g_base + offs * N + q, mask=mask, other=0.0).to(DTYPE)
+                        tl.store(G_ptr + g_base + offs * N + p, c * cp - s * cq, mask=mask)
+                        tl.store(G_ptr + g_base + offs * N + q, s * cp + c * cq, mask=mask)
 
-                    # Right multiply: cols p, q of G <- (J^T G) @ J
-                    cp = tl.load(G_ptr + g_base + offs * N + p, mask=mask, other=0.0).to(DTYPE)
-                    cq = tl.load(G_ptr + g_base + offs * N + q, mask=mask, other=0.0).to(DTYPE)
-                    tl.store(G_ptr + g_base + offs * N + p, c * cp - s * cq, mask=mask)
-                    tl.store(G_ptr + g_base + offs * N + q, s * cp + c * cq, mask=mask)
+                        # Enforce exact zero off-diagonal on (p, q) & (q, p)
+                        tl.store(G_ptr + g_base + p * N + q, zero_s)
+                        tl.store(G_ptr + g_base + q * N + p, zero_s)
 
-                    # Enforce exact zero off-diagonal on (p, q) & (q, p)
-                    tl.store(G_ptr + g_base + p * N + q, tl.where(do_rot, zero_s, g_pq))
-                    tl.store(G_ptr + g_base + q * N + p, tl.where(do_rot, zero_s, g_pq))
+                        # Update Vh rows p, q (contiguous!)
+                        vp = tl.load(Vh_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
+                        vq = tl.load(Vh_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
+                        tl.store(Vh_ptr + g_base + p * N + offs, c * vp - s * vq, mask=mask)
+                        tl.store(Vh_ptr + g_base + q * N + offs, s * vp + c * vq, mask=mask)
 
-                    # Update Vh rows p, q (contiguous!)
-                    vp = tl.load(Vh_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
-                    vq = tl.load(Vh_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
-                    tl.store(Vh_ptr + g_base + p * N + offs, c * vp - s * vq, mask=mask)
-                    tl.store(Vh_ptr + g_base + q * N + offs, s * vp + c * vq, mask=mask)
-
-        # Extract singular values from diagonal of G
+        # Extract singular values from diagonal of G (descending sort runs in O(N log N) outside kernel)
         for i in range(0, N):
             g_ii = tl.load(G_ptr + g_base + i * N + i).to(DTYPE)
             tl.store(S_ptr + s_base + i, tl.sqrt(tl.maximum(g_ii, 0.0)))
-
-        # Descending selection sort on S, swapping contiguous rows of Vh alongside
-        for i in range(0, N - 1):
-            for j in range(i + 1, N):
-                si = tl.load(S_ptr + s_base + i).to(DTYPE)
-                sj = tl.load(S_ptr + s_base + j).to(DTYPE)
-                do_swap = si < sj
-                tl.store(S_ptr + s_base + i, tl.where(do_swap, sj, si))
-                tl.store(S_ptr + s_base + j, tl.where(do_swap, si, sj))
-
-                vi = tl.load(Vh_ptr + g_base + i * N + offs, mask=mask, other=0.0).to(DTYPE)
-                vj = tl.load(Vh_ptr + g_base + j * N + offs, mask=mask, other=0.0).to(DTYPE)
-                tl.store(Vh_ptr + g_base + i * N + offs, tl.where(do_swap, vj, vi), mask=mask)
-                tl.store(Vh_ptr + g_base + j * N + offs, tl.where(do_swap, vi, vj), mask=mask)
 
     HAS_TRITON_BLOCK = True
 except ImportError:
@@ -125,10 +107,10 @@ except ImportError:
 def default_block_jacobi_iters(n: int, compute_dtype: torch.dtype) -> int:
     """Calibrated sweep counts for deep-N cyclic Jacobi (quadratic convergence ~4-6 sweeps)."""
     if n <= 8:
-        return 10 if compute_dtype == torch.float64 else 12
-    if n <= 16:
         return 8 if compute_dtype == torch.float64 else 10
-    return 10 if compute_dtype == torch.float64 else 12
+    if n <= 16:
+        return 8 if compute_dtype == torch.float64 else 9
+    return 10 if compute_dtype == torch.float64 else 11
 
 
 def block_jacobi_svd_reference(
@@ -237,6 +219,10 @@ def triton_block_jacobi_svd(
             EPS=eps,
             num_warps=1,
         )
+
+        # Fast descending sort outside kernel (avoids O(N^2) in-kernel global-memory swaps)
+        S, perm = torch.sort(S, dim=-1, descending=True)
+        Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
 
         inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
         U = torch.bmm(A_c, Vh.transpose(-2, -1)) * inv_s.unsqueeze(1)
