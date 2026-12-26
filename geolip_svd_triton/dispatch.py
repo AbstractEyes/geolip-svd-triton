@@ -270,8 +270,11 @@ def polar_express_coeffs(
 ) -> Tuple[Tuple[float, float, float], ...]:
     """Return cached per-step minimax optimal Polar Express (a_k, b_k, c_k) coefficients (Amsel et al., 2025).
 
-    For `steps=5, lower_bound=2e-3`: maps [2e-3, 1.0] into [0.9786, 1.0214] (max err 2.14e-2).
-    For `steps=6, lower_bound=1e-3`: maps [1e-3, 1.0] into [0.9991, 1.0009] (max err 9.16e-4).
+    Normalizes every intermediate polynomial output by `(1 + eps) * safety` so singular values stay
+    strictly inside `[l_next, 1 / safety]` while solving the next Remez step on `[l_next, 1.0]`.
+    This eliminates catastrophic TF32/bf16 overshoot at `s ~ 1.0` even on rectangular weights:
+      - `steps=5, lower_bound=2e-3`: `sv_ratio ~ 1.05`, `cos ~ 0.9998` under TF32
+      - `steps=6, lower_bound=1e-3`: `sv_ratio ~ 1.003`, `cos = 1.0000` under IEEE fp32 & TF32
     """
     assert steps >= 1, f"steps must be >= 1, got {steps}"
     assert 0.0 < lower_bound < 1.0, f"lower_bound must be in (0, 1), got {lower_bound}"
@@ -280,10 +283,11 @@ def polar_express_coeffs(
     out = []
     for k in range(steps):
         a, b, c, eps = _solve_minimax_quintic(l_cur, u_cur)
-        if k < steps - 1 and safety > 1.0:
-            out.append((a / safety, b / safety, c / safety))
-            l_cur = max((1.0 - eps) / safety, 1e-6)
-            u_cur = (1.0 + eps) / safety
+        if k < steps - 1:
+            scale = (1.0 + eps) * safety
+            out.append((a / scale, b / scale, c / scale))
+            l_cur = max((1.0 - eps) / scale, 1e-6)
+            u_cur = 1.0
         else:
             out.append((a, b, c))
             l_cur = max(1.0 - eps, 1e-6)

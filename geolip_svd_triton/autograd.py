@@ -272,28 +272,36 @@ def _backward_tall_dispatch(
     gap_eps: Optional[float],
 ) -> Tensor:
     N = U.shape[2]
+    # Empirically optimal backward dispatch (measured on A100 in Task 19):
+    #   - fp64 N=6..64: single-kernel DMMA tiled `triton_medium_svd_bwd` hits 0.080ms at N=16 (3.8x faster than scalar N=8!)
+    #   - fp32 N=8..64: single-kernel IEEE tiled `triton_medium_svd_bwd` hits 0.080-0.093ms (1.5x faster than scalar N=8!)
+    #   - fp32 N=2..7, fp64 N=2..5: register-resident scalar `triton_small_svd_bwd` is fastest.
+    use_medium_svd = HAS_TRITON_MEDIUM_BWD and (
+        (compute_dtype == torch.float64 and 6 <= N <= 64)
+        or (compute_dtype == torch.float32 and 8 <= N <= 64)
+    )
     if bwd_method == "triton":
+        if use_medium_svd and U.is_cuda:
+            return triton_medium_svd_bwd(
+                U, S, Vh, dU, dS, dVh,
+                compute_dtype=compute_dtype, block_m=min(block_m, 64), gap_eps=gap_eps,
+            )
         if 2 <= N <= 8 and HAS_TRITON_SMALL and U.is_cuda:
             return triton_small_svd_bwd(
                 U, S, Vh, dU, dS, dVh,
                 compute_dtype=compute_dtype, block_m=block_m, gap_eps=gap_eps,
             )
-        if 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD and U.is_cuda:
+        raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..64 (got N={N})")
+    if bwd_method == "auto" and U.is_cuda:
+        if use_medium_svd:
             return triton_medium_svd_bwd(
                 U, S, Vh, dU, dS, dVh,
                 compute_dtype=compute_dtype, block_m=min(block_m, 64), gap_eps=gap_eps,
             )
-        raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..64 (got N={N})")
-    if bwd_method == "auto" and U.is_cuda:
         if 2 <= N <= 8 and HAS_TRITON_SMALL:
             return triton_small_svd_bwd(
                 U, S, Vh, dU, dS, dVh,
                 compute_dtype=compute_dtype, block_m=block_m, gap_eps=gap_eps,
-            )
-        if 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD:
-            return triton_medium_svd_bwd(
-                U, S, Vh, dU, dS, dVh,
-                compute_dtype=compute_dtype, block_m=min(block_m, 64), gap_eps=gap_eps,
             )
     return svd_backward_pytorch(U, S, Vh, dU, dS, dVh, compute_dtype=compute_dtype, gap_eps=gap_eps)
 
@@ -430,33 +438,37 @@ class PolarFactorFunction(torch.autograd.Function):
         dQ_w = dQ.transpose(-2, -1).contiguous() if ctx.transposed else dQ
         N = U_w.shape[2]
 
+        use_medium_pol = HAS_TRITON_MEDIUM_BWD and (
+            (ctx.compute_dtype == torch.float64 and 7 <= N <= 64)
+            or (ctx.compute_dtype == torch.float32 and 9 <= N <= 64)
+        )
         if ctx.bwd_method == "triton":
-            if 2 <= N <= 8 and HAS_TRITON_SMALL and U_w.is_cuda:
-                dA_w = triton_small_polar_bwd(
-                    U_w, S_w, Vh_w, dQ_w,
-                    compute_dtype=ctx.compute_dtype,
-                    block_m=ctx.block_m,
-                )
-            elif 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD and U_w.is_cuda:
+            if use_medium_pol and U_w.is_cuda:
                 dA_w = triton_medium_polar_bwd(
                     U_w, S_w, Vh_w, dQ_w,
                     compute_dtype=ctx.compute_dtype,
                     block_m=min(ctx.block_m, 64),
+                )
+            elif 2 <= N <= 8 and HAS_TRITON_SMALL and U_w.is_cuda:
+                dA_w = triton_small_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=ctx.block_m,
                 )
             else:
                 raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..64 (got N={N})")
         elif ctx.bwd_method == "auto" and U_w.is_cuda:
-            if 2 <= N <= 8 and HAS_TRITON_SMALL:
-                dA_w = triton_small_polar_bwd(
-                    U_w, S_w, Vh_w, dQ_w,
-                    compute_dtype=ctx.compute_dtype,
-                    block_m=ctx.block_m,
-                )
-            elif 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD:
+            if use_medium_pol:
                 dA_w = triton_medium_polar_bwd(
                     U_w, S_w, Vh_w, dQ_w,
                     compute_dtype=ctx.compute_dtype,
                     block_m=min(ctx.block_m, 64),
+                )
+            elif 2 <= N <= 8 and HAS_TRITON_SMALL:
+                dA_w = triton_small_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=ctx.block_m,
                 )
             else:
                 dA_w = polar_backward_pytorch(U_w, S_w, Vh_w, dQ_w, compute_dtype=ctx.compute_dtype)

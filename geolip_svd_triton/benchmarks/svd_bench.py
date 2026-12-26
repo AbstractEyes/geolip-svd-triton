@@ -340,7 +340,8 @@ def run_medium_bwd_benchmark(
                 block_m=64,
                 gap_eps=None,
             )
-            if use_triton and N <= 8:
+            use_med_pol = (dt_name == "fp64" and N >= 7) or (dt_name == "fp32" and N >= 9)
+            if use_triton and not use_med_pol:
                 dA_pol_tr = triton_small_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=128)
                 pol_fn = lambda: triton_small_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=128)
             elif use_triton:

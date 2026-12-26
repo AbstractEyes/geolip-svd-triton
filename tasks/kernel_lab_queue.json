@@ -327,6 +327,79 @@
           {"name": "spec_pow_neg010_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.10, "seed": 42}
         ]
       }
+    },
+    {
+      "task_id": "23_bench_triton_bwd_v3_n6_64",
+      "type": "bench_medium_bwd",
+      "params": {
+        "ns": [6, 7, 8, 12, 16, 24, 32, 48, 64],
+        "B": 256,
+        "M": 256,
+        "dtypes": ["fp32", "fp64"],
+        "warmup": 5,
+        "iters": 20
+      }
+    },
+    {
+      "task_id": "24_bench_polar_express_v2_tf32_fixed",
+      "type": "bench_polar_vs_ns5",
+      "params": {
+        "shapes": [[512, 512], [640, 640], [1792, 640], [1024, 1024]],
+        "block_ns": [8, 16, 32, 64],
+        "warmup": 5,
+        "iters": 20
+      }
+    },
+    {
+      "task_id": "25_wikitext103_neg_gamma_curve_small45m",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "small_45m",
+        "seq_len": 512,
+        "micro_batch_size": 32,
+        "grad_accum_steps": 2,
+        "steps": 500,
+        "warmup_steps": 50,
+        "eval_interval": 100,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {"name": "polar_exp6_v2_45m", "mode": "polar_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.001, "schatten8_norm": true, "seed": 42},
+          {"name": "spec_pow_neg005_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.05, "seed": 42},
+          {"name": "spec_pow_neg015_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.15, "seed": 42},
+          {"name": "spec_pow_neg020_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.20, "seed": 42},
+          {"name": "spec_pow_neg025_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.25, "seed": 42},
+          {"name": "spec_pow_neg035_45m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.35, "seed": 42}
+        ]
+      }
+    },
+    {
+      "task_id": "26_wikitext103_med85m_champion_shootout",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "med_85m",
+        "seq_len": 512,
+        "micro_batch_size": 16,
+        "grad_accum_steps": 4,
+        "steps": 500,
+        "warmup_steps": 50,
+        "eval_interval": 100,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {"name": "adamw_85m", "mode": "adamw", "lr": 0.0006, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "muon_ns5_85m", "mode": "muon_ns5", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 5, "seed": 42},
+          {"name": "muon_ns8_85m", "mode": "muon_ns5", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 8, "seed": 42},
+          {"name": "polar_eigh_85m", "mode": "polar_svd", "lr": 0.003, "adamw_lr": 0.0006, "seed": 42},
+          {"name": "spec_pow_neg010_85m", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": -0.10, "seed": 42}
+        ]
+      }
     }
   ]
 }
