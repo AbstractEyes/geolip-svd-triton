@@ -40,6 +40,15 @@ from .optim import (
     measure_step1_update_rms,
     partition_text_model_params,
 )
+from .hf_sync import (
+    DEFAULT_HF_RESULTS_REPO,
+    HFResultsSync,
+    fetch_hf_text,
+    list_hf_tree,
+    make_session_id,
+    poll_latest_results,
+    resolve_hf_token,
+)
 from .ortho import CayleyLinear, OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
@@ -82,9 +91,16 @@ __all__ = [
     "ieee_fp32_matmul",
     "cleanup_gpu",
     "configure_runtime_env",
-    # Continual fault-isolated task feeder
+    # Continual fault-isolated task feeder & HF results sync
     "load_task_queue",
     "run_task",
     "run_task_queue",
     "pull_and_reload",
+    "DEFAULT_HF_RESULTS_REPO",
+    "HFResultsSync",
+    "make_session_id",
+    "resolve_hf_token",
+    "list_hf_tree",
+    "fetch_hf_text",
+    "poll_latest_results",
 ]

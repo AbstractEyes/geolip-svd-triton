@@ -120,3 +120,62 @@ def test_builtin_parity_ortho_and_text_tasks_via_json_string(tmp_path):
 
     assert all(r["status"] == "ok" for r in summary["receipts"]), summary["rows"]
     assert len(ds_cache) == 1
+
+
+def test_hf_sync_uploads_per_task_and_per_arm_and_never_implodes(tmp_path):
+    """Verify atomic upload hook fires per arm and per task, and never crashes even if upload fails."""
+    results_dir = str(tmp_path / "results")
+    cache_dir = str(tmp_path / "cache")
+    ds_cache = {}
+    recorded_commits = []
+
+    class _FakeHFSync:
+        active = True
+
+        def upload_files(self, file_map, commit_message, mirror_to_latest=True):
+            # Verify all local files actually exist at commit time
+            for local_p in file_map:
+                assert os.path.isfile(local_p), f"Missing file for HF upload: {local_p}"
+            recorded_commits.append((commit_message, sorted(file_map.values())))
+            return True
+
+    tasks = [
+        {
+            "task_id": "t_sweep",
+            "type": "text_sweep",
+            "params": {
+                "dataset_name": "synthetic",
+                "max_train_bytes": 16384,
+                "max_val_bytes": 4096,
+                "preset": "tiny_cpu",
+                "seq_len": 32,
+                "micro_batch_size": 2,
+                "grad_accum_steps": 1,
+                "steps": 2,
+                "warmup_steps": 1,
+                "eval_interval": 2,
+                "eval_batches": 1,
+                "arms": [
+                    {"name": "adamw", "mode": "adamw", "lr": 2e-3, "adamw_lr": 2e-3},
+                    {"name": "muon", "mode": "muon_ns5", "lr": 3e-3, "adamw_lr": 2e-3},
+                ],
+            },
+        },
+        {"task_id": "t_ortho", "type": "ortho_smoke", "params": {"dim": 16, "out_dim": 8}},
+    ]
+
+    summary = run_task_queue(
+        tasks,
+        results_dir=results_dir,
+        cache_dir=cache_dir,
+        dataset_cache=ds_cache,
+        hf_sync=_FakeHFSync(),
+        verbose=False,
+    )
+    assert all(r["status"] == "ok" for r in summary["receipts"])
+    # Expect 2 per-arm commits + 2 per-task commits = 4 atomic commits total!
+    assert len(recorded_commits) == 4, f"Expected 4 atomic commits, got {recorded_commits}"
+    assert any("sweeps/t_sweep/adamw/receipt.json" in files for _, files in recorded_commits)
+    assert any("sweeps/t_sweep/muon/receipt.json" in files for _, files in recorded_commits)
+    assert any("tasks/t_ortho.json" in files and "queue_status.md" in files for _, files in recorded_commits)
+

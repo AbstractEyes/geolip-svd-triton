@@ -254,6 +254,7 @@ def run_task(
     profile: Optional[GPUProfile] = None,
     dataset_cache: Optional[Dict[str, ByteMemmapDataset]] = None,
     custom_handlers: Optional[Dict[str, Callable[[Dict[str, Any], GPUProfile], Dict[str, Any]]]] = None,
+    hf_sync: Optional[Any] = None,
     force: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
@@ -366,7 +367,15 @@ def run_task(
                 pinfo = run_parity_probe(arms, cfg, ds, profile=profile)
                 output = {**pinfo, "markdown_table": format_markdown_table(pinfo["rows"])}
             else:
-                output = run_optimizer_sweep(arms, cfg, ds, profile=profile, verbose=verbose)
+                output = run_optimizer_sweep(
+                    arms,
+                    cfg,
+                    ds,
+                    profile=profile,
+                    verbose=verbose,
+                    hf_sync=hf_sync,
+                    hf_rel_prefix=f"sweeps/{task_id}",
+                )
         else:
             raise ValueError(
                 f"Unknown task type {task_type!r}. Supported: "
@@ -417,40 +426,7 @@ def load_task_queue(source: Union[str, Sequence[Dict[str, Any]]]) -> List[Dict[s
     return [dict(t) for t in source]
 
 
-def run_task_queue(
-    source: Union[str, Sequence[Dict[str, Any]]],
-    *,
-    results_dir: str = "/content/geolip_svd_results",
-    cache_dir: str = "/content/geolip_svd_cache",
-    profile: Optional[GPUProfile] = None,
-    dataset_cache: Optional[Dict[str, ByteMemmapDataset]] = None,
-    custom_handlers: Optional[Dict[str, Callable[[Dict[str, Any], GPUProfile], Dict[str, Any]]]] = None,
-    force: bool = False,
-    verbose: bool = True,
-) -> Dict[str, Any]:
-    """Run an entire queue of tasks with fault isolation, GPU cleanup, and persistent queue status."""
-    profile = profile or detect_gpu_profile()
-    configure_runtime_env(cache_root=cache_dir)
-    os.makedirs(results_dir, exist_ok=True)
-    tasks = load_task_queue(source)
-    ds_cache = dataset_cache if dataset_cache is not None else {}
-
-    receipts: List[Dict[str, Any]] = []
-    for task in tasks:
-        if task.get("enabled", True) is False:
-            continue
-        r = run_task(
-            task,
-            results_dir=results_dir,
-            cache_dir=cache_dir,
-            profile=profile,
-            dataset_cache=ds_cache,
-            custom_handlers=custom_handlers,
-            force=force,
-            verbose=verbose,
-        )
-        receipts.append(r)
-
+def _write_queue_status(results_dir: str, profile: GPUProfile, receipts: List[Dict[str, Any]]) -> Dict[str, Any]:
     summary_rows = [
         {
             "task_id": r["task_id"],
@@ -476,9 +452,84 @@ def run_task_queue(
     _atomic_write_json(os.path.join(results_dir, "queue_status.json"), payload)
     with open(os.path.join(results_dir, "queue_status.md"), "w", encoding="utf-8") as f:
         f.write(f"# Task Queue Status ({profile.device_name})\n\n{md}\n")
+    return payload
+
+
+def run_task_queue(
+    source: Union[str, Sequence[Dict[str, Any]]],
+    *,
+    results_dir: str = "/content/geolip_svd_results",
+    cache_dir: str = "/content/geolip_svd_cache",
+    profile: Optional[GPUProfile] = None,
+    dataset_cache: Optional[Dict[str, ByteMemmapDataset]] = None,
+    custom_handlers: Optional[Dict[str, Callable[[Dict[str, Any], GPUProfile], Dict[str, Any]]]] = None,
+    hf_repo: Optional[str] = None,
+    hf_token: Optional[str] = None,
+    hf_session_id: Optional[str] = None,
+    hf_private: bool = True,
+    hf_sync: Optional[Any] = None,
+    force: bool = False,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Run an entire queue of tasks with fault isolation, GPU cleanup, and live per-task HF sync."""
+    from .hf_sync import HFResultsSync
+
+    profile = profile or detect_gpu_profile()
+    configure_runtime_env(cache_root=cache_dir)
+    os.makedirs(results_dir, exist_ok=True)
+    tasks = load_task_queue(source)
+    ds_cache = dataset_cache if dataset_cache is not None else {}
+
+    eff_repo = hf_repo if hf_repo is not None else os.environ.get("GEOLIP_SVD_HF_REPO")
+    syncer = hf_sync
+    if syncer is None and eff_repo:
+        syncer = HFResultsSync(
+            repo_id=eff_repo,
+            token=hf_token,
+            tier=profile.tier,
+            session_id=hf_session_id,
+            private=hf_private,
+            enabled=True,
+            verbose=verbose,
+        )
+
+    receipts: List[Dict[str, Any]] = []
+    payload = _write_queue_status(results_dir, profile, receipts)
+    q_json = os.path.join(results_dir, "queue_status.json")
+    q_md = os.path.join(results_dir, "queue_status.md")
+
+    for task in tasks:
+        if task.get("enabled", True) is False:
+            continue
+        r = run_task(
+            task,
+            results_dir=results_dir,
+            cache_dir=cache_dir,
+            profile=profile,
+            dataset_cache=ds_cache,
+            custom_handlers=custom_handlers,
+            hf_sync=syncer,
+            force=force,
+            verbose=verbose,
+        )
+        receipts.append(r)
+        payload = _write_queue_status(results_dir, profile, receipts)
+
+        if syncer is not None and getattr(syncer, "active", False):
+            tid = r["task_id"]
+            file_map = {
+                os.path.join(results_dir, "tasks", f"{tid}.json"): f"tasks/{tid}.json",
+                q_json: "queue_status.json",
+                q_md: "queue_status.md",
+            }
+            syncer.upload_files(
+                file_map,
+                commit_message=f"[{profile.tier}] task {tid} ({r['type']}): {r['status']}",
+            )
+
     if verbose:
         print("\n=== QUEUE SUMMARY ===")
-        print(md)
+        print(payload["markdown_table"])
     return payload
 
 

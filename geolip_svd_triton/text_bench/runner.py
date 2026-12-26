@@ -525,8 +525,10 @@ def run_optimizer_sweep(
     dataset: ByteMemmapDataset,
     profile: Optional[GPUProfile] = None,
     verbose: bool = True,
+    hf_sync: Optional[Any] = None,
+    hf_rel_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run all optimizer arms sequentially with VRAM cleanup, persistence, and Markdown summary."""
+    """Run all optimizer arms sequentially with VRAM cleanup, incremental summary, and per-arm HF sync."""
     profile = profile or detect_gpu_profile()
     os.makedirs(cfg.output_dir, exist_ok=True)
     res = cfg.resolve(profile)
@@ -544,42 +546,59 @@ def run_optimizer_sweep(
             print("\nLaw D Step-1 RMS Parity Probe:")
             print(format_markdown_table(parity_info["rows"]))
 
+    summary_json_path = os.path.join(cfg.output_dir, "sweep_summary.json")
+    summary_md_path = os.path.join(cfg.output_dir, "sweep_summary.md")
+    rel_prefix = (hf_rel_prefix or f"sweeps/{os.path.basename(os.path.abspath(cfg.output_dir))}").strip("/")
+
+    def _build_and_save_summary(cur_receipts: List[Dict[str, Any]]) -> Dict[str, Any]:
+        s_rows = [
+            {
+                "arm": r["arm"],
+                "mode": r["mode"],
+                "seed": r["seed"],
+                "lr": r["lr"],
+                "init_bpb": r["initial_val_bpb"],
+                "final_bpb": r["final_val_bpb"],
+                "best_bpb": r["best_val_bpb"],
+                "step_ms": r["step_ms_median"],
+                "tok_s": r["tokens_per_sec"],
+                "peak_gb": r["peak_vram_gb"],
+                "readout_sn": r["final_readout_spectral_norm"],
+                "erank": r["final_last_block_erank"],
+                "pc1": r["final_last_block_pc1_share"],
+                "nan_steps": r["nonfinite_steps"],
+            }
+            for r in cur_receipts
+        ]
+        md_t = format_markdown_table(s_rows)
+        s_payload = {
+            "profile": profile.to_dict(),
+            "resolved": res,
+            "parity_probe": parity_info,
+            "rows": s_rows,
+            "receipts": cur_receipts,
+            "markdown_table": md_t,
+        }
+        _atomic_json_dump(summary_json_path, s_payload)
+        with open(summary_md_path, "w", encoding="utf-8") as f:
+            f.write(f"# SVD Text Optimizer Crucible Summary\n\n{profile.summary()}\n\n{md_t}\n")
+        return s_payload
+
     receipts: List[Dict[str, Any]] = []
+    summary: Dict[str, Any] = _build_and_save_summary(receipts)
     for arm in arms:
         ov_lr = calibrated_lrs.get(arm.name) if cfg.calibrate_parity else None
         r = run_single_arm(arm, cfg, dataset, profile=profile, override_lr=ov_lr, verbose=verbose)
         receipts.append(r)
-
-    summary_rows = [
-        {
-            "arm": r["arm"],
-            "mode": r["mode"],
-            "seed": r["seed"],
-            "lr": r["lr"],
-            "init_bpb": r["initial_val_bpb"],
-            "final_bpb": r["final_val_bpb"],
-            "best_bpb": r["best_val_bpb"],
-            "step_ms": r["step_ms_median"],
-            "tok_s": r["tokens_per_sec"],
-            "peak_gb": r["peak_vram_gb"],
-            "readout_sn": r["final_readout_spectral_norm"],
-            "erank": r["final_last_block_erank"],
-            "pc1": r["final_last_block_pc1_share"],
-            "nan_steps": r["nonfinite_steps"],
-        }
-        for r in receipts
-    ]
-    md_table = format_markdown_table(summary_rows)
-
-    summary = {
-        "profile": profile.to_dict(),
-        "resolved": res,
-        "parity_probe": parity_info,
-        "rows": summary_rows,
-        "receipts": receipts,
-        "markdown_table": md_table,
-    }
-    _atomic_json_dump(os.path.join(cfg.output_dir, "sweep_summary.json"), summary)
-    with open(os.path.join(cfg.output_dir, "sweep_summary.md"), "w", encoding="utf-8") as f:
-        f.write(f"# SVD Text Optimizer Crucible Summary\n\n{profile.summary()}\n\n{md_table}\n")
+        summary = _build_and_save_summary(receipts)
+        if hf_sync is not None and getattr(hf_sync, "active", False):
+            arm_receipt_path = os.path.join(cfg.output_dir, arm.name, "receipt.json")
+            hf_sync.upload_files(
+                {
+                    arm_receipt_path: f"{rel_prefix}/{arm.name}/receipt.json",
+                    summary_json_path: f"{rel_prefix}/sweep_summary.json",
+                    summary_md_path: f"{rel_prefix}/sweep_summary.md",
+                },
+                commit_message=f"[{profile.tier}] sweep arm {arm.name}: val_bpb={r['final_val_bpb']:.4f}",
+            )
     return summary
