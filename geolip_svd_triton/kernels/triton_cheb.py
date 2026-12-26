@@ -326,7 +326,7 @@ def triton_cheb8_eval(
     H_c = H_raw.contiguous()
     use_scale = cheb_dtype == torch.float16
     if use_scale:
-        f_norm = H_c.float().flatten(1).norm(dim=-1).clamp_min(1e-24)
+        f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
     else:
         inv_f = H_c
@@ -351,7 +351,7 @@ def triton_cheb8_eval(
     )
 
     H2 = torch.bmm(H_sym, H_sym)
-    s4 = H2.float().flatten(1).norm(dim=-1).clamp_min(1e-24).sqrt() * float(safety)
+    s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
     inv_s4 = (1.0 / s4).contiguous()
 
     ab_t, c_t = _get_cached_cheb_scalars(H_raw.device, float(poly_lo), coeffs)
@@ -423,7 +423,7 @@ def triton_cheb12_eval(
     H_c = H_raw.contiguous()
     use_scale = cheb_dtype == torch.float16
     if use_scale:
-        f_norm = H_c.float().flatten(1).norm(dim=-1).clamp_min(1e-24)
+        f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
     else:
         inv_f = H_c
@@ -448,7 +448,7 @@ def triton_cheb12_eval(
     )
 
     H2 = torch.bmm(H_sym, H_sym)
-    s4 = H2.float().flatten(1).norm(dim=-1).clamp_min(1e-24).sqrt() * float(safety)
+    s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
     inv_s4 = (1.0 / s4).contiguous()
 
     ab_t, c_t = _get_cached_cheb_scalars(H_raw.device, float(poly_lo), coeffs)

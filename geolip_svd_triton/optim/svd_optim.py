@@ -230,6 +230,15 @@ def _subspace_svd_update_2d(
     return out.to(G.dtype)
 
 
+def _resolve_cheb_dtype(cheb_dtype: Optional[str], compute_dtype: str, is_cuda: bool) -> torch.dtype:
+    if cheb_dtype is None:
+        return torch.float16 if (is_cuda and compute_dtype == "bf16") else torch.float32
+    s = str(cheb_dtype).lower()
+    if s in ("fp16", "float16", "half"):
+        return torch.float16 if is_cuda else torch.float32
+    return torch.float32
+
+
 def compute_spectral_direction(
     G: Tensor,
     mode: str,
@@ -248,6 +257,7 @@ def compute_spectral_direction(
     subspace_residual: float = 0.25,
     svd_method: str = "auto",
     compute_dtype: str = "fp32",
+    cheb_dtype: Optional[str] = None,
     rms_normalize: bool = True,
 ) -> Tensor:
     """Transform a 2D momentum matrix G (M, N) into its orthogonal/spectral update direction."""
@@ -267,6 +277,7 @@ def compute_spectral_direction(
         delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "spectral_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        c_dt = _resolve_cheb_dtype(cheb_dtype, compute_dtype, G.is_cuda)
         delta = spectral_express_polar(
             G,
             spectral_gamma=spectral_gamma,
@@ -277,6 +288,7 @@ def compute_spectral_direction(
             gamma_blend=gamma_blend,
             compute_dtype=pe_dt,
             schatten8_norm=use_s8,
+            cheb_dtype=c_dt,
         )
     elif mode == "spectral_rational":
         delta = spectral_rational_polar(
@@ -334,8 +346,9 @@ def compute_spectral_direction(
         raise ValueError(f"Unsupported spectral mode {mode!r}; expected one of {VALID_MODES}")
 
     if rms_normalize:
-        cur_rms = delta.float().pow(2).mean().sqrt().clamp_min(1e-12)
-        delta = delta * (0.2 / cur_rms).to(delta.dtype)
+        inv_sqrt_n = 1.0 / math.sqrt(delta.numel())
+        cur_rms = (torch.linalg.vector_norm(delta.reshape(-1), dtype=torch.float32) * inv_sqrt_n).clamp_min(1e-12)
+        delta.mul_((0.2 / cur_rms).to(delta.dtype))
     return delta
 
 
@@ -356,6 +369,7 @@ def compute_spectral_direction_batched(
     cached_v: Optional[Tensor] = None,
     return_v: bool = False,
     compute_dtype: str = "fp32",
+    cheb_dtype: Optional[str] = None,
     rms_normalize: bool = True,
 ):
     """Batched spectral update for tall/square 3D stack X_batch (B, M, N) with M >= N.
@@ -385,6 +399,7 @@ def compute_spectral_direction_batched(
         delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "spectral_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        c_dt = _resolve_cheb_dtype(cheb_dtype, compute_dtype, X_batch.is_cuda)
         delta = spectral_express_polar(
             X_batch,
             spectral_gamma=spectral_gamma,
@@ -395,6 +410,7 @@ def compute_spectral_direction_batched(
             gamma_blend=gamma_blend,
             compute_dtype=pe_dt,
             schatten8_norm=use_s8,
+            cheb_dtype=c_dt,
         )
     elif mode == "spectral_rational":
         delta = spectral_rational_polar(
@@ -472,8 +488,9 @@ def compute_spectral_direction_batched(
         raise ValueError(f"Mode {mode!r} does not use batched fast path")
 
     if rms_normalize:
-        cur_rms = delta.float().pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-12)
-        delta = delta * (0.2 / cur_rms).to(delta.dtype)
+        inv_sqrt_mn = 1.0 / math.sqrt(M * N)
+        cur_rms = (torch.linalg.vector_norm(delta.reshape(B, -1), dim=-1, dtype=torch.float32) * inv_sqrt_mn).clamp_min(1e-12)
+        delta.mul_((0.2 / cur_rms).to(delta.dtype).view(B, 1, 1))
     if return_v:
         return delta, new_v
     return delta
@@ -485,6 +502,8 @@ class SVDTextOptimizer(Optimizer):
     Param groups with `use_svd=True` use the configured spectral/orthogonal mode;
     all other param groups (readouts, embeddings, norms, biases, gates) run standard
     decoupled AdamW so output layers stay well-conditioned.
+    Uses fused multi-tensor `torch._foreach_*` updates and zero host `.item()` syncs
+    on the hot training path.
     """
 
     def __init__(
@@ -514,8 +533,10 @@ class SVDTextOptimizer(Optimizer):
         subspace_residual: float = 0.25,
         svd_method: str = "auto",
         compute_dtype: str = "fp32",
+        cheb_dtype: Optional[str] = None,
         rms_normalize: bool = True,
         batch_shapes: bool = True,
+        track_stats: bool = False,
     ):
         if mode not in VALID_MODES:
             raise ValueError(f"Unknown mode {mode!r}; valid modes: {VALID_MODES}")
@@ -544,8 +565,10 @@ class SVDTextOptimizer(Optimizer):
             subspace_residual=subspace_residual,
             svd_method=svd_method,
             compute_dtype=compute_dtype,
+            cheb_dtype=cheb_dtype,
             rms_normalize=rms_normalize,
             batch_shapes=batch_shapes,
+            track_stats=track_stats,
         )
         super().__init__(param_groups, defaults)
         self.last_step_stats: Dict[str, float] = {}
@@ -616,6 +639,7 @@ class SVDTextOptimizer(Optimizer):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
             use_svd = bool(group["use_svd"]) and group["mode"] != "adamw"
+            track_stats = bool(group.get("track_stats", False))
 
             if use_svd:
                 mu = float(group["momentum"])
@@ -640,25 +664,38 @@ class SVDTextOptimizer(Optimizer):
                 )
 
                 if can_batch:
-                    # Group parameters by canonical tall shape (max(M, N), min(M, N)) and dtype/device
-                    buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[torch.nn.Parameter, Tensor, bool]]] = {}
+                    active_params: List[torch.nn.Parameter] = []
+                    active_grads: List[Tensor] = []
+                    active_bufs: List[Tensor] = []
                     for p in group["params"]:
                         if p.grad is None:
                             continue
-                        g = p.grad
                         state = self.state[p]
                         if "momentum_buffer" not in state:
-                            state["momentum_buffer"] = torch.zeros_like(g)
-                        buf = state["momentum_buffer"]
-                        buf.mul_(mu).add_(g)
-                        update_in = g.add(buf, alpha=mu) if nesterov else buf
-                        M, N = update_in.shape
+                            state["momentum_buffer"] = torch.zeros_like(p.grad)
+                        active_params.append(p)
+                        active_grads.append(p.grad)
+                        active_bufs.append(state["momentum_buffer"])
+
+                    if not active_params:
+                        continue
+
+                    # Fused multi-tensor momentum update (2 kernels instead of 126!)
+                    torch._foreach_mul_(active_bufs, mu)
+                    torch._foreach_add_(active_bufs, active_grads)
+                    update_ins = torch._foreach_add(active_grads, active_bufs, alpha=mu) if nesterov else active_bufs
+
+                    buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[torch.nn.Parameter, Tensor, bool]]] = {}
+                    for p, u_in in zip(active_params, update_ins):
+                        M, N = u_in.shape
                         trans = M < N
-                        u_tall = update_in.transpose(0, 1) if trans else update_in
+                        u_tall = u_in.transpose(0, 1) if trans else u_in
                         key = (u_tall.shape[0], u_tall.shape[1], u_tall.dtype, u_tall.device)
                         buckets.setdefault(key, []).append((p, u_tall, trans))
 
                     refresh_k = max(1, int(group.get("refresh_interval", 8)))
+                    all_update_params: List[torch.nn.Parameter] = []
+                    all_update_dirs: List[Tensor] = []
                     for key, items in buckets.items():
                         X_stack = torch.stack([u for _, u, _ in items], dim=0).contiguous()
                         cache_key = (g_idx, key)
@@ -685,6 +722,7 @@ class SVDTextOptimizer(Optimizer):
                                 cached_v=None if need_refresh else cached_v,
                                 return_v=True,
                                 compute_dtype=group["compute_dtype"],
+                                cheb_dtype=group.get("cheb_dtype", None),
                                 rms_normalize=group["rms_normalize"],
                             )
                             if need_refresh and new_v is not None:
@@ -704,14 +742,23 @@ class SVDTextOptimizer(Optimizer):
                                 gamma_blend=group.get("gamma_blend", 1.0),
                                 rational_poles=group.get("rational_poles", 6),
                                 compute_dtype=group["compute_dtype"],
+                                cheb_dtype=group.get("cheb_dtype", None),
                                 rms_normalize=group["rms_normalize"],
                             )
                         for idx, (p, _, trans) in enumerate(items):
                             direction = D_stack[idx].transpose(0, 1) if trans else D_stack[idx]
-                            if wd > 0.0:
-                                p.mul_(1.0 - lr * wd)
-                            p.add_(direction, alpha=-lr)
-                            svd_rms_vals.append(float((lr * direction.float()).pow(2).mean().sqrt().item()))
+                            all_update_params.append(p)
+                            all_update_dirs.append(direction)
+
+                    # Fused multi-tensor weight decay + update (2 kernels instead of 126, ZERO .item() stalls!)
+                    if wd > 0.0:
+                        torch._foreach_mul_(all_update_params, 1.0 - lr * wd)
+                    torch._foreach_add_(all_update_params, all_update_dirs, alpha=-lr)
+                    if track_stats:
+                        for d in all_update_dirs:
+                            svd_rms_vals.append(
+                                float(lr * torch.linalg.vector_norm(d.reshape(-1), dtype=torch.float32).item() / math.sqrt(d.numel()))
+                            )
                 else:
                     for p in group["params"]:
                         if p.grad is None:
@@ -741,15 +788,24 @@ class SVDTextOptimizer(Optimizer):
                             subspace_residual=group["subspace_residual"],
                             svd_method=group["svd_method"],
                             compute_dtype=group["compute_dtype"],
+                            cheb_dtype=group.get("cheb_dtype", None),
                             rms_normalize=group["rms_normalize"],
                         )
                         if wd > 0.0:
                             p.mul_(1.0 - lr * wd)
                         p.add_(direction, alpha=-lr)
-                        svd_rms_vals.append(float((lr * direction.float()).pow(2).mean().sqrt().item()))
+                        if track_stats:
+                            svd_rms_vals.append(
+                                float(lr * torch.linalg.vector_norm(direction.reshape(-1), dtype=torch.float32).item() / math.sqrt(direction.numel()))
+                            )
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
+                a_params: List[torch.nn.Parameter] = []
+                a_grads: List[Tensor] = []
+                a_exp_avg: List[Tensor] = []
+                a_exp_avg_sq: List[Tensor] = []
+                step_t = 0
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -761,21 +817,36 @@ class SVDTextOptimizer(Optimizer):
                         state["exp_avg_sq"] = torch.zeros_like(p)
                     state["step"] += 1
                     step_t = state["step"]
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
+                    a_params.append(p)
+                    a_grads.append(g)
+                    a_exp_avg.append(state["exp_avg"])
+                    a_exp_avg_sq.append(state["exp_avg_sq"])
 
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                if not a_params:
+                    continue
 
-                    bc1 = 1.0 - beta1 ** step_t
-                    bc2 = 1.0 - beta2 ** step_t
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    step_dir = (exp_avg / bc1) / denom
+                # Fused multi-tensor decoupled AdamW (eliminates 50+ sequential launches & 50+ .item() stalls!)
+                torch._foreach_mul_(a_exp_avg, beta1)
+                torch._foreach_add_(a_exp_avg, a_grads, alpha=1.0 - beta1)
+                torch._foreach_mul_(a_exp_avg_sq, beta2)
+                torch._foreach_addcmul_(a_exp_avg_sq, a_grads, a_grads, value=1.0 - beta2)
 
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(step_dir, alpha=-lr)
-                    adam_rms_vals.append(float((lr * step_dir.float()).pow(2).mean().sqrt().item()))
+                bc1 = 1.0 - beta1 ** step_t
+                bc2 = 1.0 - beta2 ** step_t
+                step_size = -lr / bc1
+                denom = torch._foreach_sqrt(a_exp_avg_sq)
+                torch._foreach_div_(denom, math.sqrt(bc2))
+                torch._foreach_add_(denom, eps)
+                if wd > 0.0:
+                    torch._foreach_mul_(a_params, 1.0 - lr * wd)
+                torch._foreach_addcdiv_(a_params, a_exp_avg, denom, value=step_size)
+
+                if track_stats:
+                    for ea, dn in zip(a_exp_avg, denom):
+                        sd = (ea / bc1) / dn
+                        adam_rms_vals.append(
+                            float(lr * torch.linalg.vector_norm(sd.reshape(-1), dtype=torch.float32).item() / math.sqrt(sd.numel()))
+                        )
 
         self.last_step_stats = {
             "matrix_update_rms": float(sum(svd_rms_vals) / len(svd_rms_vals)) if svd_rms_vals else 0.0,

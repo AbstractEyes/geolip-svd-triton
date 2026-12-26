@@ -225,11 +225,8 @@ def newton_schulz_polar(
     """Canonical Muon quintic Newton-Schulz orthogonalization baseline (Jordan et al., 2024).
 
     Supports 2D (M, N) or batched (*, M, N). Returns approximate polar factor matching input dtype.
-    Uses cuBLAS `torch.baddbmm` epilogue fusion (`B = b*A + c*(A@A)`, `X = a*X + B@X`) so
-    zero intermediate elementwise HBM sweeps run between GEMMs.
-    When `schatten8_norm=True`, reuses step 1's `A = X X^T` and `A2 = A^2` to normalize by the
-    provable spectral upper bound `||X||_S8 = ||A^2||_F^{1/4} >= sigma_max` (0 extra GEMMs,
-    shifting small singular values up by ~5-11x on wide LM matrices).
+    Uses zero-allocation `vector_norm(..., dtype=float32)`, cuBLAS `torch.baddbmm` epilogue fusion,
+    and ping-pong `out=` buffers so zero temporary tensors are allocated across iterations.
     """
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     a, b, c = 3.4445, -4.7750, 2.0315
@@ -240,28 +237,37 @@ def newton_schulz_polar(
     )
     X = G.reshape(-1, orig_shape[-2], orig_shape[-1]).to(dt)
     B_sz = X.shape[0]
+    norm = torch.linalg.vector_norm(X.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(eps).to(dt).view(B_sz, 1, 1)
     transposed = X.shape[1] > X.shape[2]
     if transposed:
         X = X.transpose(1, 2)
-    norm = X.float().flatten(1).norm(dim=-1).clamp_min(eps).to(dt).view(B_sz, 1, 1)
-    X = X / norm
+    X_norm = torch.empty(X.shape, device=X.device, dtype=dt)
+    torch.div(X, norm, out=X_norm)
+    X = X_norm
+    m_small = X.shape[1]
+    A_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
+    B_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
+    X_buf = torch.empty_like(X)
     if schatten8_norm and steps >= 1:
-        A = torch.bmm(X, X.transpose(1, 2))
-        A2 = torch.bmm(A, A)
-        s8 = A2.float().flatten(1).norm(dim=-1).clamp_min(1e-28).pow(0.25)
+        torch.bmm(X, X.transpose(1, 2), out=A_buf)
+        torch.bmm(A_buf, A_buf, out=B_buf)
+        s8 = torch.linalg.vector_norm(B_buf.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(1e-28).pow(0.25)
         inv_s8 = (1.0 / (s8 * 1.01)).to(dt).view(B_sz, 1, 1)
         inv_s8_2 = inv_s8 * inv_s8
         inv_s8_4 = inv_s8_2 * inv_s8_2
-        X = X * inv_s8
-        B0 = A * (b * inv_s8_2) + A2 * (c * inv_s8_4)
-        X = torch.baddbmm(X, B0, X, beta=a, alpha=1.0)
+        X.mul_(inv_s8)
+        A_buf.mul_(b * inv_s8_2)
+        B_buf.mul_(c * inv_s8_4).add_(A_buf)
+        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
         rem_steps = steps - 1
     else:
         rem_steps = steps
     for _ in range(rem_steps):
-        A = torch.bmm(X, X.transpose(1, 2))
-        B_mat = torch.baddbmm(A, A, A, beta=b, alpha=c)
-        X = torch.baddbmm(X, B_mat, X, beta=a, alpha=1.0)
+        torch.bmm(X, X.transpose(1, 2), out=A_buf)
+        torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
+        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
     if transposed:
         X = X.transpose(1, 2)
     return X.reshape(orig_shape).to(orig_dtype)
@@ -332,11 +338,10 @@ def polar_express_polar(
 ) -> Tensor:
     """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
 
-    Uses cuBLAS `torch.baddbmm` epilogue fusion (`B = b*A + c*(A@A)`, `X = a*X + B@X`) to eliminate
-    intermediate elementwise HBM sweeps across all iterations. With `schatten8_norm=True` (default,
-    0 extra GEMMs), step 1 normalizes by the provable spectral upper bound
-    `||X||_S8 = ||(X X^T)^2||_F^{1/4} >= sigma_max`, lifting small singular values by ~5-11x so
-    6 steps achieve `cos = 1.0000, sv_ratio = 1.002` even at `kappa = 500`.
+    Uses zero-allocation `vector_norm(..., dtype=float32)`, cuBLAS `torch.baddbmm` epilogue fusion,
+    and ping-pong `out=` buffers to eliminate both temporary fp32 copies and per-step HBM churn.
+    With `schatten8_norm=True` (default, 0 extra GEMMs), step 1 normalizes by the provable spectral
+    upper bound `||X||_S8 = ||(X X^T)^2||_F^{1/4} >= sigma_max`.
     Supports 2D (M, N) or batched (*, M, N).
     """
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
@@ -348,30 +353,40 @@ def polar_express_polar(
     )
     X = G.reshape(-1, orig_shape[-2], orig_shape[-1]).to(dt)
     B_sz = X.shape[0]
+    norm = torch.linalg.vector_norm(X.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(eps).to(dt).view(B_sz, 1, 1)
     transposed = X.shape[1] > X.shape[2]
     if transposed:
         X = X.transpose(1, 2)
-    norm = X.float().flatten(1).norm(dim=-1).clamp_min(eps).to(dt).view(B_sz, 1, 1)
+    m_small = X.shape[1]
+    A_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
+    B_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
+    X_norm = torch.empty(X.shape, device=X.device, dtype=dt)
+    X_buf = torch.empty_like(X_norm)
     if schatten8_norm:
-        X = X / norm
-        A = torch.bmm(X, X.transpose(1, 2))
-        A2 = torch.bmm(A, A)
-        s8 = A2.float().flatten(1).norm(dim=-1).clamp_min(1e-28).pow(0.25)
+        torch.div(X, norm, out=X_norm)
+        X = X_norm
+        torch.bmm(X, X.transpose(1, 2), out=A_buf)
+        torch.bmm(A_buf, A_buf, out=B_buf)
+        s8 = torch.linalg.vector_norm(B_buf.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(1e-28).pow(0.25)
         inv_s8 = (1.0 / (s8 * safety)).to(dt).view(B_sz, 1, 1)
         inv_s8_2 = inv_s8 * inv_s8
         inv_s8_4 = inv_s8_2 * inv_s8_2
-        X = X * inv_s8
+        X.mul_(inv_s8)
         a0, b0, c0 = coeffs[0]
-        B0 = A * (b0 * inv_s8_2) + A2 * (c0 * inv_s8_4)
-        X = torch.baddbmm(X, B0, X, beta=a0, alpha=1.0)
+        A_buf.mul_(b0 * inv_s8_2)
+        B_buf.mul_(c0 * inv_s8_4).add_(A_buf)
+        torch.baddbmm(X, B_buf, X, beta=a0, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
         rem_coeffs = coeffs[1:]
     else:
-        X = X / (norm * safety)
+        torch.div(X, norm * safety, out=X_norm)
+        X = X_norm
         rem_coeffs = coeffs
     for a, b, c in rem_coeffs:
-        A = torch.bmm(X, X.transpose(1, 2))
-        B_mat = torch.baddbmm(A, A, A, beta=b, alpha=c)
-        X = torch.baddbmm(X, B_mat, X, beta=a, alpha=1.0)
+        torch.bmm(X, X.transpose(1, 2), out=A_buf)
+        torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
+        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
     if transposed:
         X = X.transpose(1, 2)
     return X.reshape(orig_shape).to(orig_dtype)

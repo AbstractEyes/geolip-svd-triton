@@ -771,6 +771,60 @@ def run_extreme_scale_and_degenerate_gate(
     if not guard_ok:
         failures.append(rows[-1])
 
+    # Zero-kernel-fallback certification for single-kernel Circle-Tournament Jacobi-16 (N=16, fp32 & fp64)
+    from ..kernels import HAS_TRITON_JACOBI16
+
+    if device.type == "cuda" and HAS_TRITON_JACOBI16:
+        for dt_name in dtypes:
+            torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+            j_scales = (1e-100, 1.0, 1e100) if dt_name == "fp64" else (1e-20, 1.0, 1e20)
+            j_tol = 1e-10 if dt_name == "fp64" else 1e-3
+            torch.manual_seed(8916)
+            U_b, _ = torch.linalg.qr(torch.randn((B, M, 16), device=device, dtype=torch.float64))
+            V_b, _ = torch.linalg.qr(torch.randn((B, 16, 16), device=device, dtype=torch.float64))
+            s_b = torch.linspace(2.0, 0.5, 16, device=device, dtype=torch.float64).unsqueeze(0).expand(B, 16)
+            A_u = torch.bmm(U_b * s_b.unsqueeze(1), V_b.transpose(1, 2)).to(torch_dt)
+            W_q = torch.randn((B, M, 16), device=device, dtype=torch_dt)
+            A_ref = A_u.detach().clone().requires_grad_(True)
+            with ieee_fp32_matmul(dt_name == "fp32"):
+                Ur, _, Vhr = torch.linalg.svd(A_ref, full_matrices=False)
+                (torch.bmm(Ur, Vhr) * W_q).sum().backward()
+            g_ref_j = A_ref.grad.detach()
+            for sc in j_scales:
+                A_sc = (A_u * sc).detach().requires_grad_(True)
+                with ieee_fp32_matmul(dt_name == "fp32"):
+                    Uj, Sj, Vhj = batched_svd(A_sc, method="jacobi16", compute_dtype=dt_name, bwd_method="auto")
+                    rec_j = float(
+                        ((torch.bmm(Uj * Sj.unsqueeze(1), Vhj) - A_sc).abs().max().item())
+                        / (A_sc.abs().max().item() + 1e-300)
+                    )
+                    (torch.bmm(Uj, Vhj) * W_q).sum().backward()
+                gs_j = float((A_sc.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
+                A_p = (A_u * sc).detach().requires_grad_(True)
+                with ieee_fp32_matmul(dt_name == "fp32"):
+                    Qp = batched_polar(A_p, method="jacobi16", compute_dtype=dt_name, bwd_method="auto")
+                    (Qp * W_q).sum().backward()
+                gp_j = float((A_p.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
+                ok_j = torch.isfinite(A_sc.grad).all().item() and torch.isfinite(A_p.grad).all().item() and rec_j < j_tol and gs_j < j_tol and gp_j < j_tol
+                entry_j = {
+                    "case": f"jacobi16_{dt_name}_N16_scale_{sc:.0e}",
+                    "status": "PASS" if ok_j else "FAIL",
+                    "recon_rel": rec_j,
+                    "svd_grad_rel": gs_j,
+                    "pol_grad_rel": gp_j,
+                }
+                rows.append(entry_j)
+                if not ok_j:
+                    failures.append(entry_j)
+            # Degenerate + zero matrix for jacobi16
+            A_z = torch.zeros((4, 32, 16), device=device, dtype=torch_dt, requires_grad=True)
+            Uzj, Szj, Vhzj = batched_svd(A_z, method="jacobi16", compute_dtype=dt_name)
+            (Uzj.sum() + Vhzj.sum()).backward()
+            ok_z = bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
+            rows.append({"case": f"jacobi16_{dt_name}_N16_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
+            if not ok_z:
+                failures.append(rows[-1])
+
     cleanup_gpu(synchronize=True)
     return {
         "passed": len(failures) == 0,

@@ -64,6 +64,7 @@ class ArmSpec:
     subspace_residual: float = 0.25
     svd_method: str = "auto"
     compute_dtype: str = "fp32"
+    cheb_dtype: Optional[str] = None
     exclude_residual_readout: bool = False
     rms_normalize: bool = True
     seed: int = 42
@@ -91,6 +92,7 @@ class ArmSpec:
             subspace_residual=self.subspace_residual,
             svd_method=self.svd_method,
             compute_dtype=self.compute_dtype,
+            cheb_dtype=self.cheb_dtype,
             exclude_residual_readout=self.exclude_residual_readout,
             rms_normalize=self.rms_normalize,
         )
