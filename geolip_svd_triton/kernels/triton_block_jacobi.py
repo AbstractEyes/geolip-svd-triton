@@ -228,3 +228,53 @@ def triton_block_jacobi_svd(
         U = torch.bmm(A_c, Vh.transpose(-2, -1)) * inv_s.unsqueeze(1)
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
+
+
+def triton_block_jacobi_polar(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    jacobi_iters: int | None = None,
+) -> Tensor:
+    """Sort-free, U-free Polar factor Q = A (V S^{-1} V^T) for tall A (B, M, N), N in [2..64].
+
+    Because P = V diag(S^{-1}) V^T is permutation-invariant, skips sorting, gathering, and
+    allocating U — replacing two (B, M, N) GEMMs with one tiny (B, N, N) GEMM + one (B, M, N) GEMM.
+    """
+    assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
+    B, M, N = A.shape
+    if not HAS_TRITON_BLOCK or not A.is_cuda or N > 64:
+        U, _, Vh = block_jacobi_svd_reference(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
+        return torch.bmm(U.to(compute_dtype), Vh.to(compute_dtype)).to(A.dtype)
+
+    orig_dtype = A.dtype
+    eps = 1e-30 if compute_dtype == torch.float64 else 1e-12
+    s_min = 1e-15 if compute_dtype == torch.float64 else 1e-7
+    tl_dtype = tl.float64 if compute_dtype == torch.float64 else tl.float32
+    iters = jacobi_iters if jacobi_iters is not None else default_block_jacobi_iters(N, compute_dtype)
+    block_n = triton.next_power_of_2(N)
+
+    from ..hardware import ieee_fp32_matmul
+
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
+        A_c = A.to(compute_dtype).contiguous()
+        G = torch.bmm(A_c.transpose(1, 2), A_c).contiguous()
+        S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
+        Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
+
+        _block_jacobi_eigh_kernel[(B,)](
+            G,
+            S,
+            Vh,
+            N=N,
+            BLOCK_N=block_n,
+            JACOBI_ITERS=iters,
+            DTYPE=tl_dtype,
+            EPS=eps,
+            num_warps=1,
+        )
+        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
+        P = torch.bmm(Vh.transpose(-2, -1) * inv_s.unsqueeze(1), Vh)
+        Q = torch.bmm(A_c, P)
+
+    return Q.to(orig_dtype)
+

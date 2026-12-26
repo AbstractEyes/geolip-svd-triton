@@ -3,7 +3,9 @@ from .svd_bench import (
     run_conditioning_stress_test,
     run_deep_method_shootout,
     run_forward_backward_benchmark,
+    run_medium_bwd_benchmark,
     run_polar_vs_ns5_benchmark,
+    run_svae_integration_benchmark,
 )
 
 __all__ = [
@@ -11,5 +13,7 @@ __all__ = [
     "run_conditioning_stress_test",
     "run_deep_method_shootout",
     "run_forward_backward_benchmark",
+    "run_medium_bwd_benchmark",
     "run_polar_vs_ns5_benchmark",
+    "run_svae_integration_benchmark",
 ]

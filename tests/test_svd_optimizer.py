@@ -176,7 +176,10 @@ def test_byte_memmap_and_resumable_sweep_runner(tmp_path):
     assert "allocated_mb" in mem
 
 
-@pytest.mark.parametrize("mode", ["muon_ns5", "polar_svd", "spectral_clip", "spectral_power", "block_svd_polar"])
+@pytest.mark.parametrize(
+    "mode",
+    ["muon_ns5", "polar_express", "polar_svd", "spectral_clip", "spectral_power", "block_svd_polar"],
+)
 def test_shape_batched_matches_unbatched_directions(mode):
     """Shape-batched fast path must match per-matrix compute_spectral_direction accurately."""
     from geolip_svd_triton.optim.svd_optim import compute_spectral_direction, compute_spectral_direction_batched
@@ -193,4 +196,5 @@ def test_shape_batched_matches_unbatched_directions(mode):
     )
     max_diff = (batched - unbatched).abs().max().item()
     assert max_diff < 5e-4, f"Mode {mode} batched vs unbatched mismatch: {max_diff:.2e}"
+
 

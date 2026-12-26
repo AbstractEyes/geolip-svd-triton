@@ -26,11 +26,12 @@ import torch
 from torch import Tensor
 from torch.optim import Optimizer
 
-from ..dispatch import batched_polar, batched_svd, newton_schulz_polar, svd
+from ..dispatch import batched_polar, batched_svd, newton_schulz_polar, polar_express_polar, svd
 
 VALID_MODES = (
     "adamw",
     "muon_ns5",
+    "polar_express",
     "polar_svd",
     "block_svd_polar",
     "block_spectral_power",
@@ -223,6 +224,7 @@ def compute_spectral_direction(
     mode: str,
     *,
     ns_steps: int = 5,
+    polar_lower_bound: float = 2e-3,
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
@@ -238,6 +240,8 @@ def compute_spectral_direction(
 
     if mode == "muon_ns5":
         delta = newton_schulz_polar(G, steps=ns_steps)
+    elif mode == "polar_express":
+        delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound)
     elif mode == "polar_svd":
         U, _, Vh = svd(G, method=svd_method, compute_dtype=dt, differentiable=False)
         delta = (U.to(dt) @ Vh.to(dt)).to(G.dtype)
@@ -296,6 +300,7 @@ def compute_spectral_direction_batched(
     mode: str,
     *,
     ns_steps: int = 5,
+    polar_lower_bound: float = 2e-3,
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
@@ -317,6 +322,8 @@ def compute_spectral_direction_batched(
 
     if mode == "muon_ns5":
         delta = newton_schulz_polar(X_batch, steps=ns_steps)
+    elif mode == "polar_express":
+        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound)
     elif mode in ("polar_svd", "spectral_power", "spectral_clip"):
         with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
             X_c = X_batch.to(dt)
@@ -399,6 +406,7 @@ class SVDTextOptimizer(Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         ns_steps: int = 5,
+        polar_lower_bound: float = 2e-3,
         block_n: int = 8,
         spectral_gamma: float = 0.25,
         spectral_tau: float = 0.1,
@@ -422,6 +430,7 @@ class SVDTextOptimizer(Optimizer):
             weight_decay=weight_decay,
             use_svd=(mode != "adamw"),
             ns_steps=ns_steps,
+            polar_lower_bound=polar_lower_bound,
             block_n=block_n,
             spectral_gamma=spectral_gamma,
             spectral_tau=spectral_tau,
@@ -507,6 +516,7 @@ class SVDTextOptimizer(Optimizer):
                     and group["svd_method"] == "auto"
                     and mode in (
                         "muon_ns5",
+                        "polar_express",
                         "polar_svd",
                         "spectral_power",
                         "spectral_clip",
@@ -541,6 +551,7 @@ class SVDTextOptimizer(Optimizer):
                             X_stack,
                             mode=mode,
                             ns_steps=group["ns_steps"],
+                            polar_lower_bound=group.get("polar_lower_bound", 2e-3),
                             block_n=group["block_n"],
                             spectral_gamma=group["spectral_gamma"],
                             spectral_tau=group["spectral_tau"],
@@ -569,6 +580,7 @@ class SVDTextOptimizer(Optimizer):
                             update_in,
                             mode=mode,
                             ns_steps=group["ns_steps"],
+                            polar_lower_bound=group.get("polar_lower_bound", 2e-3),
                             block_n=group["block_n"],
                             spectral_gamma=group["spectral_gamma"],
                             spectral_tau=group["spectral_tau"],

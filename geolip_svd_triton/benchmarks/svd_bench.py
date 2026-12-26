@@ -171,7 +171,8 @@ def run_polar_vs_ns5_benchmark(
     warmup: int = 5,
     iters: int = 20,
 ) -> List[Dict[str, Any]]:
-    """Compare Muon NS_5 vs Exact Full SVD Polar vs Block-Sliced Triton SVD Polar on real LM weight shapes."""
+    """Compare Muon NS_5 vs Polar Express vs Exact Full SVD Polar vs Block-Sliced Triton SVD Polar on real LM weight shapes."""
+    from ..dispatch import polar_express_polar
     from ..optim.svd_optim import _block_svd_polar_2d
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -190,13 +191,31 @@ def run_polar_vs_ns5_benchmark(
         s_ns5 = torch.linalg.svdvals(Q_ns5.double())
         sv_spread_ns5 = float((s_ns5.max() / s_ns5.min().clamp_min(1e-12)).item())
 
+        t_pe5 = _sync_time(lambda: polar_express_polar(G, steps=5, lower_bound=2e-3), warmup=warmup, iters=iters)
+        Q_pe5 = polar_express_polar(G, steps=5, lower_bound=2e-3)
+        cos_pe5 = float(torch.nn.functional.cosine_similarity(Q_pe5.flatten(), Q_exact.flatten(), dim=0).item())
+        s_pe5 = torch.linalg.svdvals(Q_pe5.double())
+        sv_spread_pe5 = float((s_pe5.max() / s_pe5.min().clamp_min(1e-12)).item())
+
+        t_pe6 = _sync_time(lambda: polar_express_polar(G, steps=6, lower_bound=1e-3), warmup=warmup, iters=iters)
+        Q_pe6 = polar_express_polar(G, steps=6, lower_bound=1e-3)
+        cos_pe6 = float(torch.nn.functional.cosine_similarity(Q_pe6.flatten(), Q_exact.flatten(), dim=0).item())
+        s_pe6 = torch.linalg.svdvals(Q_pe6.double())
+        sv_spread_pe6 = float((s_pe6.max() / s_pe6.min().clamp_min(1e-12)).item())
+
         t_svd = _sync_time(lambda: batched_polar(G.unsqueeze(0), method="torch", compute_dtype="fp32", differentiable=False), warmup=warmup, iters=iters)
 
         entry: Dict[str, Any] = {
             "shape": f"{M}x{N}",
             "ns5_ms": t_ns5,
-            "ns5_cos_vs_exact": cos_ns5,
+            "ns5_cos": cos_ns5,
             "ns5_sv_ratio": sv_spread_ns5,
+            "pe5_ms": t_pe5,
+            "pe5_cos": cos_pe5,
+            "pe5_sv_ratio": sv_spread_pe5,
+            "pe6_ms": t_pe6,
+            "pe6_cos": cos_pe6,
+            "pe6_sv_ratio": sv_spread_pe6,
             "full_svd_ms": t_svd,
         }
         for bn in block_ns:
@@ -277,6 +296,250 @@ def run_deep_method_shootout(
             rows.append(entry)
         cleanup_gpu(synchronize=True)
     return rows
+
+
+def run_medium_bwd_benchmark(
+    ns: Sequence[int] = (8, 12, 16, 24, 32, 48, 64),
+    B: int = 256,
+    M: int = 256,
+    dtypes: Sequence[str] = ("fp32", "fp64"),
+    warmup: int = 5,
+    iters: int = 20,
+) -> Dict[str, Any]:
+    """Parity gate + speedup benchmark for fused Triton SVD & Polar backward across N=8..64."""
+    from ..autograd import _backward_tall_dispatch, polar_backward_pytorch, svd_backward_pytorch
+    from ..kernels import triton_medium_polar_bwd, triton_small_polar_bwd
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+
+    for dt_name in dtypes:
+        torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+        tol = 1e-11 if dt_name == "fp64" else 2e-4
+        for N in ns:
+            if M < N:
+                continue
+            torch.manual_seed(5000 + N)
+            A = torch.randn((B, M, N), device=device, dtype=torch_dt)
+            U, S, Vh = batched_svd(A, method="auto", compute_dtype=dt_name, differentiable=False)
+            dU = torch.randn_like(U)
+            dS = torch.randn_like(S)
+            dVh = torch.randn_like(Vh)
+            dQ = torch.randn_like(U)
+
+            dA_svd_pt = svd_backward_pytorch(U, S, Vh, dU, dS, dVh, compute_dtype=torch_dt)
+            dA_pol_pt = polar_backward_pytorch(U, S, Vh, dQ, compute_dtype=torch_dt)
+
+            use_triton = device.type == "cuda"
+            bwd_m = "triton" if use_triton else "auto"
+            dA_svd_tr = _backward_tall_dispatch(
+                U, S, Vh, dU, dS, dVh,
+                compute_dtype=torch_dt,
+                bwd_method=bwd_m,
+                block_m=64,
+                gap_eps=None,
+            )
+            if use_triton and N <= 8:
+                dA_pol_tr = triton_small_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=128)
+                pol_fn = lambda: triton_small_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=128)
+            elif use_triton:
+                dA_pol_tr = triton_medium_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=64)
+                pol_fn = lambda: triton_medium_polar_bwd(U, S, Vh, dQ, compute_dtype=torch_dt, block_m=64)
+            else:
+                dA_pol_tr = dA_pol_pt
+                pol_fn = lambda: polar_backward_pytorch(U, S, Vh, dQ, compute_dtype=torch_dt)
+
+            svd_err = float((dA_svd_tr - dA_svd_pt).abs().max().item() / (dA_svd_pt.abs().max().item() + 1e-12))
+            pol_err = float((dA_pol_tr - dA_pol_pt).abs().max().item() / (dA_pol_pt.abs().max().item() + 1e-12))
+
+            t_svd_pt = _sync_time(
+                lambda: svd_backward_pytorch(U, S, Vh, dU, dS, dVh, compute_dtype=torch_dt),
+                warmup=warmup,
+                iters=iters,
+            )
+            t_svd_tr = _sync_time(
+                lambda: _backward_tall_dispatch(
+                    U, S, Vh, dU, dS, dVh,
+                    compute_dtype=torch_dt,
+                    bwd_method=bwd_m,
+                    block_m=64,
+                    gap_eps=None,
+                ),
+                warmup=warmup,
+                iters=iters,
+            )
+            t_pol_pt = _sync_time(
+                lambda: polar_backward_pytorch(U, S, Vh, dQ, compute_dtype=torch_dt),
+                warmup=warmup,
+                iters=iters,
+            )
+            t_pol_tr = _sync_time(pol_fn, warmup=warmup, iters=iters)
+
+            ok = (svd_err < tol) and (pol_err < tol) and torch.isfinite(dA_svd_tr).all().item() and torch.isfinite(dA_pol_tr).all().item()
+            entry = {
+                "dtype": dt_name,
+                "N": N,
+                "status": "PASS" if ok else "FAIL",
+                "svd_pt_ms": t_svd_pt,
+                "svd_tr_ms": t_svd_tr,
+                "svd_speedup": t_svd_pt / max(t_svd_tr, 1e-9),
+                "svd_err": svd_err,
+                "pol_pt_ms": t_pol_pt,
+                "pol_tr_ms": t_pol_tr,
+                "pol_speedup": t_pol_pt / max(t_pol_tr, 1e-9),
+                "pol_err": pol_err,
+            }
+            rows.append(entry)
+            if not ok:
+                failures.append(entry)
+        cleanup_gpu(synchronize=True)
+
+    # Degenerate singular value check (s_i == s_j == 2.0) on N=16 and N=32 Polar Triton backward
+    for deg_n in (16, 32):
+        torch.manual_seed(700 + deg_n)
+        U0 = torch.linalg.qr(torch.randn((4, 64, deg_n), device=device, dtype=torch.float64)).Q
+        V0 = torch.linalg.qr(torch.randn((4, deg_n, deg_n), device=device, dtype=torch.float64)).Q
+        A_deg = (2.0 * torch.bmm(U0, V0.transpose(1, 2))).float().detach().requires_grad_(True)
+        Q_deg = batched_polar(A_deg, method="auto", compute_dtype="fp32", bwd_method="triton" if device.type == "cuda" else "auto")
+        (Q_deg * torch.randn_like(Q_deg)).sum().backward()
+        finite_ok = bool(A_deg.grad is not None and torch.isfinite(A_deg.grad).all().item())
+        entry = {
+            "dtype": "fp32_deg",
+            "N": deg_n,
+            "status": "PASS" if finite_ok else "FAIL",
+            "svd_pt_ms": 0.0,
+            "svd_tr_ms": 0.0,
+            "svd_speedup": 1.0,
+            "svd_err": 0.0,
+            "pol_pt_ms": 0.0,
+            "pol_tr_ms": 0.0,
+            "pol_speedup": 1.0,
+            "pol_err": 0.0,
+        }
+        rows.append(entry)
+        if not finite_ok:
+            failures.append(entry)
+
+    return {
+        "passed": len(failures) == 0,
+        "num_passed": sum(1 for r in rows if r["status"] == "PASS"),
+        "num_failed": len(failures),
+        "failures": failures,
+        "rows": rows,
+        "markdown_table": format_markdown_table(rows),
+    }
+
+
+def run_svae_integration_benchmark(
+    dtypes: Sequence[str] = ("fp64", "fp32"),
+    warmup: int = 3,
+    iters: int = 12,
+) -> Dict[str, Any]:
+    """End-to-end forward+backward speedup on real PatchSVAE & active ortho-layer shapes."""
+    from ..ortho import OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    regimes = [
+        ("Freckles_D4", 2048, 48, 4),
+        ("Depth8_D8", 512, 256, 8),
+        ("Fresnel_small_D16", 512, 256, 16),
+        ("Fresnel_base_D16", 2048, 256, 16),
+        ("CV_cliff_D24", 512, 256, 24),
+        ("Depth32_D32", 512, 256, 32),
+    ]
+    rows: List[Dict[str, Any]] = []
+
+    for dt_name in dtypes:
+        torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+        for label, B, V, D in regimes:
+            torch.manual_seed(9000 + D)
+            A0 = torch.randn((B, V, D), device=device, dtype=torch.float32)
+            # SVAE inputs are row-wise unit-sphere normalized (M on S^{D-1})
+            A0 = torch.nn.functional.normalize(A0, dim=-1).to(torch_dt)
+            dS_mask = torch.randn((B, D), device=device, dtype=torch_dt)
+            dU_mask = torch.randn((B, V, D), device=device, dtype=torch_dt)
+
+            def _torch_fb():
+                x = A0.detach().requires_grad_(True)
+                U, S, Vh = torch.linalg.svd(x, full_matrices=False)
+                ((U * dU_mask).sum() + (S * dS_mask).sum()).backward()
+
+            def _gram_pt_fb():
+                x = A0.detach().requires_grad_(True)
+                U, S, Vh = batched_svd(x, method="gram_eigh", compute_dtype=dt_name, bwd_method="pytorch")
+                ((U * dU_mask).sum() + (S * dS_mask).sum()).backward()
+
+            def _ours_fb():
+                x = A0.detach().requires_grad_(True)
+                U, S, Vh = batched_svd(x, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                ((U * dU_mask).sum() + (S * dS_mask).sum()).backward()
+
+            t_torch = _sync_time(_torch_fb, warmup=warmup, iters=iters)
+            t_gram_pt = _sync_time(_gram_pt_fb, warmup=warmup, iters=iters)
+            t_ours = _sync_time(_ours_fb, warmup=warmup, iters=iters)
+
+            rows.append({
+                "regime": label,
+                "shape": f"{B}x{V}x{D}",
+                "dtype": dt_name,
+                "torch_fb_ms": t_torch,
+                "gram_ptbwd_fb_ms": t_gram_pt,
+                "ours_triton_fb_ms": t_ours,
+                "speedup_vs_torch": t_torch / max(t_ours, 1e-9),
+                "speedup_vs_gram_pt": t_gram_pt / max(t_ours, 1e-9),
+            })
+        cleanup_gpu(synchronize=True)
+
+    # Active ortho modules: SpectralSVDBottleneck & OrthogonalLinear F+B
+    layer_rows: List[Dict[str, Any]] = []
+    for D in (8, 16, 32):
+        torch.manual_seed(9500 + D)
+        x_in = torch.randn((8, 64, 256, D), device=device, dtype=torch.float32)
+        mod_torch = SpectralSVDBottleneck(D=D, svd_method="torch", compute_dtype="fp32").to(device)
+        mod_ours = SpectralSVDBottleneck(D=D, svd_method="auto", compute_dtype="fp32").to(device)
+
+        def _spec_fb(m):
+            xin = x_in.detach().requires_grad_(True)
+            out, _, _ = m(xin)
+            out.pow(2).mean().backward()
+
+        t_t = _sync_time(lambda: _spec_fb(mod_torch), warmup=warmup, iters=iters)
+        t_o = _sync_time(lambda: _spec_fb(mod_ours), warmup=warmup, iters=iters)
+        layer_rows.append({
+            "layer": f"SpectralSVDBottleneck(D={D}, 8x64x256)",
+            "torch_fb_ms": t_t,
+            "ours_fb_ms": t_o,
+            "speedup": t_t / max(t_o, 1e-9),
+        })
+
+    for out_d in (8, 16, 32):
+        torch.manual_seed(9600 + out_d)
+        x_lin = torch.randn((32, 512), device=device, dtype=torch.float32)
+        ol_t = OrthogonalLinear(512, out_d, svd_method="torch", compute_dtype="fp32").to(device)
+        ol_o = OrthogonalLinear(512, out_d, svd_method="auto", compute_dtype="fp32").to(device)
+
+        def _ol_fb(m):
+            m.zero_grad(set_to_none=True)
+            m(x_lin).pow(2).mean().backward()
+
+        t_t = _sync_time(lambda: _ol_fb(ol_t), warmup=warmup, iters=iters)
+        t_o = _sync_time(lambda: _ol_fb(ol_o), warmup=warmup, iters=iters)
+        layer_rows.append({
+            "layer": f"OrthogonalLinear(512->{out_d})",
+            "torch_fb_ms": t_t,
+            "ours_fb_ms": t_o,
+            "speedup": t_t / max(t_o, 1e-9),
+        })
+
+    cleanup_gpu(synchronize=True)
+    md = format_markdown_table(rows) + "\n\n### Active Ortho Layers (FP32 F+B)\n\n" + format_markdown_table(layer_rows)
+    return {
+        "passed": True,
+        "rows": rows,
+        "layer_rows": layer_rows,
+        "markdown_table": md,
+    }
 
 
 def format_markdown_table(rows: List[Dict[str, Any]], float_fmt: str = ".4g") -> str:

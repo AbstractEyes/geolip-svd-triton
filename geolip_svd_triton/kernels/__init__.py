@@ -10,6 +10,7 @@ from .triton_small import (
 from .triton_block_jacobi import (
     HAS_TRITON_BLOCK,
     block_jacobi_svd_reference,
+    triton_block_jacobi_polar,
     triton_block_jacobi_svd,
 )
 from .triton_hestenes import (
@@ -18,18 +19,27 @@ from .triton_hestenes import (
     qr_hestenes_svd,
     triton_hestenes_svd,
 )
+from .triton_medium_bwd import (
+    HAS_TRITON_MEDIUM_BWD,
+    triton_medium_polar_bwd,
+    triton_medium_svd_bwd,
+)
 
 __all__ = [
     "DEFAULT_SMALL_JACOBI_ITERS",
     "HAS_TRITON_SMALL",
     "HAS_TRITON_BLOCK",
     "HAS_TRITON_HESTENES",
+    "HAS_TRITON_MEDIUM_BWD",
     "dtype_tolerances",
     "triton_small_svd_fwd",
     "triton_small_polar_fwd",
     "triton_small_svd_bwd",
     "triton_small_polar_bwd",
+    "triton_medium_svd_bwd",
+    "triton_medium_polar_bwd",
     "triton_block_jacobi_svd",
+    "triton_block_jacobi_polar",
     "block_jacobi_svd_reference",
     "triton_hestenes_svd",
     "hestenes_svd_reference",

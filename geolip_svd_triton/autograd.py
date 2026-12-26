@@ -32,11 +32,14 @@ from .hardware import ieee_fp32_matmul
 from .kernels import (
     HAS_TRITON_BLOCK,
     HAS_TRITON_HESTENES,
+    HAS_TRITON_MEDIUM_BWD,
     HAS_TRITON_SMALL,
     dtype_tolerances,
     qr_hestenes_svd,
     triton_block_jacobi_svd,
     triton_hestenes_svd,
+    triton_medium_polar_bwd,
+    triton_medium_svd_bwd,
     triton_small_polar_bwd,
     triton_small_polar_fwd,
     triton_small_svd_bwd,
@@ -83,6 +86,21 @@ def gram_eigh_svd_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> 
         U = torch.bmm(A_c, V) * inv_s.unsqueeze(1)
         Vh = V.transpose(-2, -1).contiguous()
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
+
+
+def gram_eigh_polar_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tensor:
+    """Sort-free, U-free Polar factor Q = A (V S^{-1} V^T) via Gram matrix G = A^T A + eigh."""
+    orig_dtype = A.dtype
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
+        A_c = A.to(compute_dtype)
+        G = torch.bmm(A_c.transpose(1, 2), A_c)
+        evals, V = torch.linalg.eigh(G)
+        S = torch.sqrt(evals.clamp_min(0.0))
+        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
+        P = torch.bmm(V * inv_s.unsqueeze(1), V.transpose(-2, -1))
+        Q = torch.bmm(A_c, P)
+    return Q.to(orig_dtype)
 
 
 def _forward_tall_raw(
@@ -260,12 +278,23 @@ def _backward_tall_dispatch(
                 U, S, Vh, dU, dS, dVh,
                 compute_dtype=compute_dtype, block_m=block_m, gap_eps=gap_eps,
             )
-        raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..8 (got N={N})")
-    if bwd_method == "auto" and 2 <= N <= 8 and HAS_TRITON_SMALL and U.is_cuda:
-        return triton_small_svd_bwd(
-            U, S, Vh, dU, dS, dVh,
-            compute_dtype=compute_dtype, block_m=block_m, gap_eps=gap_eps,
-        )
+        if 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD and U.is_cuda:
+            return triton_medium_svd_bwd(
+                U, S, Vh, dU, dS, dVh,
+                compute_dtype=compute_dtype, block_m=min(block_m, 64), gap_eps=gap_eps,
+            )
+        raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..64 (got N={N})")
+    if bwd_method == "auto" and U.is_cuda:
+        if 2 <= N <= 8 and HAS_TRITON_SMALL:
+            return triton_small_svd_bwd(
+                U, S, Vh, dU, dS, dVh,
+                compute_dtype=compute_dtype, block_m=block_m, gap_eps=gap_eps,
+            )
+        if 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD:
+            return triton_medium_svd_bwd(
+                U, S, Vh, dU, dS, dVh,
+                compute_dtype=compute_dtype, block_m=min(block_m, 64), gap_eps=gap_eps,
+            )
     return svd_backward_pytorch(U, S, Vh, dU, dS, dVh, compute_dtype=compute_dtype, gap_eps=gap_eps)
 
 
@@ -401,16 +430,36 @@ class PolarFactorFunction(torch.autograd.Function):
         dQ_w = dQ.transpose(-2, -1).contiguous() if ctx.transposed else dQ
         N = U_w.shape[2]
 
-        if ctx.bwd_method == "triton" or (
-            ctx.bwd_method == "auto" and 2 <= N <= 8 and HAS_TRITON_SMALL and U_w.is_cuda
-        ):
-            if not (2 <= N <= 8 and HAS_TRITON_SMALL and U_w.is_cuda):
-                raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..8 (got N={N})")
-            dA_w = triton_small_polar_bwd(
-                U_w, S_w, Vh_w, dQ_w,
-                compute_dtype=ctx.compute_dtype,
-                block_m=ctx.block_m,
-            )
+        if ctx.bwd_method == "triton":
+            if 2 <= N <= 8 and HAS_TRITON_SMALL and U_w.is_cuda:
+                dA_w = triton_small_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=ctx.block_m,
+                )
+            elif 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD and U_w.is_cuda:
+                dA_w = triton_medium_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=min(ctx.block_m, 64),
+                )
+            else:
+                raise ValueError(f"bwd_method='triton' requires CUDA + Triton and N in 2..64 (got N={N})")
+        elif ctx.bwd_method == "auto" and U_w.is_cuda:
+            if 2 <= N <= 8 and HAS_TRITON_SMALL:
+                dA_w = triton_small_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=ctx.block_m,
+                )
+            elif 9 <= N <= 64 and HAS_TRITON_MEDIUM_BWD:
+                dA_w = triton_medium_polar_bwd(
+                    U_w, S_w, Vh_w, dQ_w,
+                    compute_dtype=ctx.compute_dtype,
+                    block_m=min(ctx.block_m, 64),
+                )
+            else:
+                dA_w = polar_backward_pytorch(U_w, S_w, Vh_w, dQ_w, compute_dtype=ctx.compute_dtype)
         else:
             dA_w = polar_backward_pytorch(U_w, S_w, Vh_w, dQ_w, compute_dtype=ctx.compute_dtype)
 

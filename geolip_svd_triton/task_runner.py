@@ -320,6 +320,25 @@ def run_task(
                 iters=int(params.get("iters", 12)),
             )
             output = {"rows": rows, "markdown_table": format_markdown_table(rows)}
+        elif task_type == "bench_medium_bwd":
+            from .benchmarks import run_medium_bwd_benchmark
+
+            output = run_medium_bwd_benchmark(
+                ns=tuple(params.get("ns", (8, 12, 16, 24, 32, 48, 64))),
+                B=int(params.get("B", 256 if profile.vram_gb >= 32 else 64)),
+                M=int(params.get("M", 256)),
+                dtypes=tuple(params.get("dtypes", ("fp32", "fp64") if profile.supports_fp64_fast else ("fp32",))),
+                warmup=int(params.get("warmup", 5)),
+                iters=int(params.get("iters", 20)),
+            )
+        elif task_type == "bench_svae_integration":
+            from .benchmarks import run_svae_integration_benchmark
+
+            output = run_svae_integration_benchmark(
+                dtypes=tuple(params.get("dtypes", ("fp64", "fp32") if profile.supports_fp64_fast else ("fp32",))),
+                warmup=int(params.get("warmup", 3)),
+                iters=int(params.get("iters", 12)),
+            )
         elif task_type == "bench_conditioning":
             rows = run_conditioning_stress_test(
                 kappas=tuple(params.get("kappas", (1e1, 1e2, 1e3, 1e4, 1e5, 1e6))),
@@ -391,7 +410,8 @@ def run_task(
         else:
             raise ValueError(
                 f"Unknown task type {task_type!r}. Supported: "
-                "parity_gate, bench_fwd_bwd, bench_conditioning, bench_polar_vs_ns5, ortho_smoke, text_parity, text_sweep"
+                "parity_gate, bench_fwd_bwd, bench_deep_methods, bench_medium_bwd, bench_svae_integration, "
+                "bench_conditioning, bench_polar_vs_ns5, ortho_smoke, text_parity, text_sweep"
             )
 
         dt_s = time.perf_counter() - t0

@@ -5,8 +5,10 @@ primitives for active GeoLIP training and inference systems.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -15,6 +17,7 @@ from .autograd import (
     PolarFactorFunction,
     ThinSVDFunction,
     _forward_tall_raw,
+    gram_eigh_polar_raw,
     gram_eigh_svd_raw,
     resolve_compute_dtype,
     torch_svd_safe,
@@ -99,7 +102,12 @@ def batched_polar(
         return PolarFactorFunction.apply(A, method, dt, bwd_method, block_m, jacobi_iters)
 
     from .hardware import ieee_fp32_matmul
-    from .kernels import HAS_TRITON_SMALL, triton_small_polar_fwd
+    from .kernels import (
+        HAS_TRITON_BLOCK,
+        HAS_TRITON_SMALL,
+        triton_block_jacobi_polar,
+        triton_small_polar_fwd,
+    )
 
     B, M, N = A.shape
     transposed = M < N
@@ -120,6 +128,31 @@ def batched_polar(
             jacobi_iters=jacobi_iters,
             return_usv=False,
         )
+        return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
+    use_block_polar = (
+        A_work.is_cuda
+        and HAS_TRITON_BLOCK
+        and 9 <= n_work <= 64
+        and (
+            method in ("block_jacobi", "triton")
+            or (method == "auto" and ((dt == torch.float32 and n_work <= 16) or (dt == torch.float64 and n_work <= 12)))
+        )
+    )
+    if use_block_polar:
+        Q_w = triton_block_jacobi_polar(A_work, compute_dtype=dt, jacobi_iters=jacobi_iters)
+        return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
+    use_gram_polar = (
+        method == "gram_eigh"
+        or (
+            method == "auto"
+            and A_work.is_cuda
+            and ((dt == torch.float32 and n_work >= 17) or (dt == torch.float64 and n_work >= 13))
+        )
+    )
+    if use_gram_polar:
+        Q_w = gram_eigh_polar_raw(A_work, compute_dtype=dt)
         return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     U, _, Vh = batched_svd(
@@ -182,6 +215,92 @@ def newton_schulz_polar(
     norm = X.flatten(-2).norm(dim=-1).unsqueeze(-1).unsqueeze(-1).clamp_min(eps)
     X = X / norm
     for _ in range(steps):
+        A = X @ X.transpose(-2, -1)
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X.to(orig_dtype)
+
+
+def _solve_minimax_quintic(lower: float, upper: float = 1.0) -> Tuple[float, float, float, float]:
+    """Exact fp64 Remez equioscillation solver for minimax odd degree-5 poly p(x) ~ 1 on [lower, upper]."""
+    xs = np.array([lower, lower + 0.25 * (upper - lower), lower + 0.72 * (upper - lower), upper], dtype=np.float64)
+    signs = np.array([-1.0, 1.0, -1.0, 1.0], dtype=np.float64)
+    a = b = c = eps = 0.0
+    for _ in range(40):
+        mat = np.column_stack([xs, xs ** 3, xs ** 5, -signs])
+        a, b, c, eps = np.linalg.solve(mat, np.ones(4, dtype=np.float64))
+        disc = max((3.0 * b) ** 2 - 20.0 * c * a, 0.0)
+        y1 = (-3.0 * b - np.sqrt(disc)) / (10.0 * c)
+        y2 = (-3.0 * b + np.sqrt(disc)) / (10.0 * c)
+        ys = sorted((float(y1), float(y2)))
+        q1 = float(np.sqrt(max(ys[0], lower * lower)))
+        q2 = float(np.sqrt(min(ys[1], upper * upper)))
+        new_xs = np.array([lower, q1, q2, upper], dtype=np.float64)
+        if float(np.max(np.abs(new_xs - xs))) < 1e-14:
+            break
+        xs = new_xs
+    return float(a), float(b), float(c), float(abs(eps))
+
+
+@lru_cache(maxsize=64)
+def polar_express_coeffs(
+    steps: int = 5,
+    lower_bound: float = 2e-3,
+    safety: float = 1.01,
+) -> Tuple[Tuple[float, float, float], ...]:
+    """Return cached per-step minimax optimal Polar Express (a_k, b_k, c_k) coefficients (Amsel et al., 2025).
+
+    For `steps=5, lower_bound=2e-3`: maps [2e-3, 1.0] into [0.9786, 1.0214] (max err 2.14e-2).
+    For `steps=6, lower_bound=1e-3`: maps [1e-3, 1.0] into [0.9991, 1.0009] (max err 9.16e-4).
+    """
+    assert steps >= 1, f"steps must be >= 1, got {steps}"
+    assert 0.0 < lower_bound < 1.0, f"lower_bound must be in (0, 1), got {lower_bound}"
+    assert safety >= 1.0, f"safety must be >= 1.0, got {safety}"
+    l_cur, u_cur = float(lower_bound), 1.0
+    out = []
+    for k in range(steps):
+        a, b, c, eps = _solve_minimax_quintic(l_cur, u_cur)
+        if k < steps - 1 and safety > 1.0:
+            out.append((a / safety, b / safety, c / safety))
+            l_cur = max((1.0 - eps) / safety, 1e-6)
+            u_cur = (1.0 + eps) / safety
+        else:
+            out.append((a, b, c))
+            l_cur = max(1.0 - eps, 1e-6)
+            u_cur = 1.0 + eps
+    return tuple(out)
+
+
+def polar_express_polar(
+    G: Tensor,
+    steps: int = 5,
+    lower_bound: float = 2e-3,
+    safety: float = 1.01,
+    eps: float = 1e-7,
+    compute_dtype: Optional[torch.dtype] = None,
+) -> Tensor:
+    """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
+
+    Same O(steps) Tensor-Core GEMM cost as `newton_schulz_polar`, but converges uniformly to
+    exact 1.0 across [lower_bound, 1.0] instead of oscillating in [0.68, 1.13].
+    Supports 2D (M, N) or batched (*, M, N).
+    """
+    assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
+    coeffs = polar_express_coeffs(steps=steps, lower_bound=lower_bound, safety=safety)
+    orig_dtype = G.dtype
+    dt = compute_dtype if compute_dtype is not None else (
+        torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
+    )
+    X = G.to(dt)
+    transposed = X.shape[-2] > X.shape[-1]
+    if transposed:
+        X = X.transpose(-2, -1)
+    # Divide by Frobenius norm * safety so spectral norm is strictly <= 1 / safety <= 1.0
+    norm = X.flatten(-2).norm(dim=-1).unsqueeze(-1).unsqueeze(-1).clamp_min(eps)
+    X = X / (norm * safety)
+    for a, b, c in coeffs:
         A = X @ X.transpose(-2, -1)
         B = b * A + c * (A @ A)
         X = a * X + B @ X

@@ -8,6 +8,7 @@ from __future__ import annotations
 from .autograd import (
     PolarFactorFunction,
     ThinSVDFunction,
+    gram_eigh_polar_raw,
     gram_eigh_svd_raw,
     polar_backward_pytorch,
     svd_backward_pytorch,
@@ -20,6 +21,8 @@ from .dispatch import (
     newton_schulz_invsqrt,
     newton_schulz_polar,
     polar,
+    polar_express_coeffs,
+    polar_express_polar,
     svd,
 )
 from .hardware import (
@@ -63,12 +66,15 @@ __all__ = [
     "batched_polar",
     "batched_procrustes",
     "newton_schulz_polar",
+    "polar_express_coeffs",
+    "polar_express_polar",
     "newton_schulz_invsqrt",
     "ThinSVDFunction",
     "PolarFactorFunction",
     "svd_backward_pytorch",
     "polar_backward_pytorch",
     "gram_eigh_svd_raw",
+    "gram_eigh_polar_raw",
     "torch_svd_safe",
     # Orthogonal / Spectral modules
     "OrthogonalLinear",

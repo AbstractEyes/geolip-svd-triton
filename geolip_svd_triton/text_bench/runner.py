@@ -50,6 +50,7 @@ class ArmSpec:
     momentum: float = 0.95
     nesterov: bool = True
     ns_steps: int = 5
+    polar_lower_bound: float = 2e-3
     block_n: int = 8
     spectral_gamma: float = 0.25
     spectral_tau: float = 0.1
@@ -71,6 +72,7 @@ class ArmSpec:
             momentum=self.momentum,
             nesterov=self.nesterov,
             ns_steps=self.ns_steps,
+            polar_lower_bound=self.polar_lower_bound,
             block_n=self.block_n,
             spectral_gamma=self.spectral_gamma,
             spectral_tau=self.spectral_tau,

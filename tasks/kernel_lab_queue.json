@@ -214,6 +214,62 @@
           {"name": "spec_clip_002_45m", "mode": "spectral_clip", "lr": 0.003, "adamw_lr": 0.0006, "spectral_tau": 0.02, "seed": 42}
         ]
       }
+    },
+    {
+      "task_id": "15_bench_medium_triton_bwd_n8_64",
+      "type": "bench_medium_bwd",
+      "params": {
+        "ns": [8, 12, 16, 24, 32, 48, 64],
+        "B": 256,
+        "M": 256,
+        "dtypes": ["fp32", "fp64"],
+        "warmup": 5,
+        "iters": 20
+      }
+    },
+    {
+      "task_id": "16_bench_svae_and_ortho_e2e",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": ["fp64", "fp32"],
+        "warmup": 3,
+        "iters": 12
+      }
+    },
+    {
+      "task_id": "17_bench_polar_express_vs_ns5_v3",
+      "type": "bench_polar_vs_ns5",
+      "params": {
+        "shapes": [[512, 512], [640, 640], [1792, 640], [1024, 1024]],
+        "block_ns": [8, 16, 32, 64],
+        "warmup": 5,
+        "iters": 20
+      }
+    },
+    {
+      "task_id": "18_wikitext103_polar_express_and_readout_small45m",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "small_45m",
+        "seq_len": 512,
+        "micro_batch_size": 32,
+        "grad_accum_steps": 2,
+        "steps": 500,
+        "warmup_steps": 50,
+        "eval_interval": 100,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {"name": "polar_exp5_45m", "mode": "polar_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 5, "polar_lower_bound": 0.002, "seed": 42},
+          {"name": "polar_exp6_45m", "mode": "polar_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.001, "seed": 42},
+          {"name": "muon_ns8_readout_adamw_45m", "mode": "muon_ns5", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 8, "exclude_residual_readout": true, "seed": 42},
+          {"name": "polar_exp6_readout_adamw_45m", "mode": "polar_express", "lr": 0.003, "adamw_lr": 0.0006, "ns_steps": 6, "polar_lower_bound": 0.001, "exclude_residual_readout": true, "seed": 42},
+          {"name": "polar_exp5_lr004_45m", "mode": "polar_express", "lr": 0.004, "adamw_lr": 0.0006, "ns_steps": 5, "polar_lower_bound": 0.002, "seed": 42}
+        ]
+      }
     }
   ]
 }

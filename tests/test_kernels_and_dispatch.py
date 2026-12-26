@@ -160,3 +160,56 @@ def test_ortho_modules_gradients_and_invariants():
         assert M_out.shape == shape
         M_out.pow(2).mean().backward()
         assert M_in.grad is not None and torch.isfinite(M_in.grad).all()
+
+
+def test_polar_express_convergence_and_batching():
+    """Polar Express must converge tightly to singular values 1.0 across ill-conditioned spectra."""
+    from geolip_svd_triton import polar_express_coeffs, polar_express_polar
+
+    c5 = polar_express_coeffs(steps=5, lower_bound=2e-3)
+    c6 = polar_express_coeffs(steps=6, lower_bound=1e-3)
+    assert len(c5) == 5 and len(c6) == 6
+
+    torch.manual_seed(123)
+    # Build ill-conditioned matrix (kappa = 200)
+    U, _ = torch.linalg.qr(torch.randn((64, 32), dtype=torch.float64))
+    V, _ = torch.linalg.qr(torch.randn((32, 32), dtype=torch.float64))
+    s = torch.logspace(0.0, -2.3, 32, dtype=torch.float64)
+    G = (U * s.unsqueeze(0) @ V.T).float()
+    Q_exact = (U @ V.T).float()
+
+    Q5 = polar_express_polar(G, steps=5, lower_bound=2e-3)
+    Q6 = polar_express_polar(G, steps=6, lower_bound=1e-3)
+    cos5 = torch.nn.functional.cosine_similarity(Q5.flatten(), Q_exact.flatten(), dim=0).item()
+    cos6 = torch.nn.functional.cosine_similarity(Q6.flatten(), Q_exact.flatten(), dim=0).item()
+    s6 = torch.linalg.svdvals(Q6.double())
+    assert cos5 > 0.999, f"PolarExpress-5 cosine too low: {cos5}"
+    assert cos6 > 0.9999, f"PolarExpress-6 cosine too low: {cos6}"
+    assert (s6 - 1.0).abs().max().item() < 5e-3, f"PolarExpress-6 sv deviation: {(s6 - 1.0).abs().max().item()}"
+
+    # Batched tall & wide parity
+    G_b = torch.randn((3, 24, 48), dtype=torch.float32)
+    Q_b = polar_express_polar(G_b, steps=5, lower_bound=2e-3)
+    Q_single = torch.stack([polar_express_polar(G_b[i], steps=5, lower_bound=2e-3) for i in range(3)], dim=0)
+    assert (Q_b - Q_single).abs().max().item() < 1e-5
+
+
+def test_sort_free_polar_and_new_benchmark_smoke():
+    """Verify gram_eigh_polar_raw, triton_block_jacobi_polar (CPU fallback), and Wave 5 benchmark helpers."""
+    from geolip_svd_triton import gram_eigh_polar_raw
+    from geolip_svd_triton.benchmarks import run_medium_bwd_benchmark
+    from geolip_svd_triton.kernels import triton_block_jacobi_polar
+
+    torch.manual_seed(55)
+    A = torch.randn((4, 32, 12), dtype=torch.float64)
+    U, _, Vh = torch.linalg.svd(A, full_matrices=False)
+    Q_ref = torch.bmm(U, Vh)
+
+    Q_gram = gram_eigh_polar_raw(A, compute_dtype=torch.float64)
+    Q_blk = triton_block_jacobi_polar(A, compute_dtype=torch.float64)
+    assert (Q_gram - Q_ref).abs().max().item() < 1e-11
+    assert (Q_blk - Q_ref).abs().max().item() < 1e-11
+
+    res = run_medium_bwd_benchmark(ns=(12,), B=2, M=16, dtypes=("fp32",), warmup=1, iters=1)
+    assert res["passed"] is True
+
