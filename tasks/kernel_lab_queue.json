@@ -227,6 +227,174 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "43_wikitext103_large150m_seed43_replication",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 500,
+        "warmup_steps": 50,
+        "eval_interval": 100,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "muon_ns8_150m_s43",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 8,
+            "seed": 43
+          },
+          {
+            "name": "spec_exp6_hyb_150m_s43",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.002,
+            "poly_deg": 8,
+            "poly_lo": 0.001,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "bf16",
+            "seed": 43
+          },
+          {
+            "name": "spec_exp6_d12_hyb_150m_s43",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "bf16",
+            "seed": 43
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "44_wikitext103_small45m_1500s_deg12_and_s43",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "small_45m",
+        "seq_len": 512,
+        "micro_batch_size": 32,
+        "grad_accum_steps": 2,
+        "steps": 1500,
+        "warmup_steps": 100,
+        "eval_interval": 250,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "spec_exp6_d12_hyb_g010_1500s",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "bf16",
+            "seed": 42
+          },
+          {
+            "name": "spec_exp6_d12_hyb_g015_1500s",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.15,
+            "compute_dtype": "bf16",
+            "seed": 42
+          },
+          {
+            "name": "muon_ns8_1500s_s43",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 8,
+            "seed": 43
+          },
+          {
+            "name": "spec_exp6_d12_hyb_g010_1500s_s43",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "bf16",
+            "seed": 43
+          }
+        ]
+      }
+    },
+    {
+      "task_id": "45_wikitext103_large150m_1000s_horizon",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 1000,
+        "warmup_steps": 100,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "muon_ns8_150m_1000s",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 8,
+            "seed": 42
+          },
+          {
+            "name": "spec_exp6_d12_hyb_150m_1000s",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "bf16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
