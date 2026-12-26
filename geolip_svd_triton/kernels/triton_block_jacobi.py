@@ -55,9 +55,13 @@ try:
             tl.store(Vh_ptr + g_base + r * N + offs, row_init, mask=mask)
 
         # Cyclic Jacobi sweeps: G <- J^T G J, Vh <- J^T Vh
-        # Running with num_warps=1 means all 32 lanes share identical scalar `abs_off > thresh`,
-        # so the conditional branch skips 14 memory ops on already-converged pairs with zero divergence!
-        for _ in range(0, JACOBI_ITERS):
+        # Single-load Rutishauser symmetric update:
+        #   Eliminates strided column loads (cp, cq) and explicit off-diagonal zero stores by
+        #   exploiting G symmetry (col p = rp_new, col q = rq_new, G'_pp = g_pp - t*g_pq, G'_qq = g_qq + t*g_pq).
+        #   Early-exits immediately once an entire sweep has zero pairs above threshold (~4-5 sweeps in fp32, ~5-6 in fp64).
+        sweep = tl.zeros([], dtype=tl.int32)
+        while sweep < JACOBI_ITERS:
+            rotations = tl.zeros([], dtype=tl.int32)
             for p in range(0, N - 1):
                 for q in range(p + 1, N):
                     g_pp = tl.load(G_ptr + g_base + p * N + p).to(DTYPE)
@@ -67,32 +71,36 @@ try:
 
                     thresh = tl.maximum(EPS * tl.sqrt(tl.maximum(g_pp * g_qq, 0.0)), EPS)
                     if abs_off > thresh:
+                        rotations = tl.full([], 1, dtype=tl.int32)
                         tau = (g_qq - g_pp) / (2.0 * g_pq)
                         t = tl.where(tau >= 0.0, 1.0, -1.0) / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
                         c = 1.0 / tl.sqrt(1.0 + t * t)
                         s = t * c
 
-                        # Left multiply: rows p, q of G <- J^T @ G
+                        # Load contiguous rows p, q ONCE (zero strided column reads!)
                         rp = tl.load(G_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
                         rq = tl.load(G_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
-                        tl.store(G_ptr + g_base + p * N + offs, c * rp - s * rq, mask=mask)
-                        tl.store(G_ptr + g_base + q * N + offs, s * rp + c * rq, mask=mask)
+                        rp_new = c * rp - s * rq
+                        rq_new = s * rp + c * rq
 
-                        # Right multiply: cols p, q of G <- (J^T G) @ J
-                        cp = tl.load(G_ptr + g_base + offs * N + p, mask=mask, other=0.0).to(DTYPE)
-                        cq = tl.load(G_ptr + g_base + offs * N + q, mask=mask, other=0.0).to(DTYPE)
-                        tl.store(G_ptr + g_base + offs * N + p, c * cp - s * cq, mask=mask)
-                        tl.store(G_ptr + g_base + offs * N + q, s * cp + c * cq, mask=mask)
+                        # Fold exact Rutishauser diagonal & zero off-diagonal into rp_new / rq_new
+                        g_pp_new = g_pp - t * g_pq
+                        g_qq_new = g_qq + t * g_pq
+                        rp_new = tl.where(offs == p, g_pp_new, tl.where(offs == q, zero_s, rp_new))
+                        rq_new = tl.where(offs == q, g_qq_new, tl.where(offs == p, zero_s, rq_new))
 
-                        # Enforce exact zero off-diagonal on (p, q) & (q, p)
-                        tl.store(G_ptr + g_base + p * N + q, zero_s)
-                        tl.store(G_ptr + g_base + q * N + p, zero_s)
+                        # Store both rows and mirrored columns (preserves exact symmetry)
+                        tl.store(G_ptr + g_base + p * N + offs, rp_new, mask=mask)
+                        tl.store(G_ptr + g_base + q * N + offs, rq_new, mask=mask)
+                        tl.store(G_ptr + g_base + offs * N + p, rp_new, mask=mask)
+                        tl.store(G_ptr + g_base + offs * N + q, rq_new, mask=mask)
 
                         # Update Vh rows p, q (contiguous!)
                         vp = tl.load(Vh_ptr + g_base + p * N + offs, mask=mask, other=0.0).to(DTYPE)
                         vq = tl.load(Vh_ptr + g_base + q * N + offs, mask=mask, other=0.0).to(DTYPE)
                         tl.store(Vh_ptr + g_base + p * N + offs, c * vp - s * vq, mask=mask)
                         tl.store(Vh_ptr + g_base + q * N + offs, s * vp + c * vq, mask=mask)
+            sweep = tl.where(rotations > 0, sweep + 1, JACOBI_ITERS)
 
         # Extract singular values from diagonal of G (descending sort runs in O(N log N) outside kernel)
         for i in range(0, N):
@@ -105,7 +113,7 @@ except ImportError:
 
 
 def default_block_jacobi_iters(n: int, compute_dtype: torch.dtype) -> int:
-    """Calibrated sweep counts for deep-N cyclic Jacobi (quadratic convergence ~4-6 sweeps)."""
+    """Calibrated max sweep counts for deep-N cyclic Jacobi (early-exit stops at convergence)."""
     if n <= 8:
         return 8 if compute_dtype == torch.float64 else 10
     if n <= 16:
@@ -132,6 +140,7 @@ def block_jacobi_svd_reference(
         Vh = torch.eye(N, device=A.device, dtype=compute_dtype).unsqueeze(0).expand(B, -1, -1).clone()
 
         for _ in range(iters):
+            any_rot = False
             for p in range(N - 1):
                 for q in range(p + 1, N):
                     g_pp = G[:, p, p]
@@ -140,6 +149,9 @@ def block_jacobi_svd_reference(
                     abs_off = g_pq.abs()
                     thresh = torch.maximum(eps * torch.sqrt((g_pp * g_qq).clamp_min(0.0)), torch.full_like(abs_off, eps))
                     do_rot = abs_off > thresh
+                    if not bool(do_rot.any().item()):
+                        continue
+                    any_rot = True
 
                     safe_pq = torch.where(do_rot, g_pq, torch.ones_like(g_pq))
                     tau = torch.where(do_rot, (g_qq - g_pp) / (2.0 * safe_pq), torch.zeros_like(g_pq))
@@ -153,21 +165,24 @@ def block_jacobi_svd_reference(
 
                     rp = G[:, p, :].clone()
                     rq = G[:, q, :].clone()
-                    G[:, p, :] = c * rp - s * rq
-                    G[:, q, :] = s * rp + c * rq
+                    rp_new = c * rp - s * rq
+                    rq_new = s * rp + c * rq
+                    rp_new[:, p] = torch.where(do_rot, g_pp - t * g_pq, g_pp)
+                    rp_new[:, q] = torch.where(do_rot, torch.zeros_like(g_pq), g_pq)
+                    rq_new[:, p] = torch.where(do_rot, torch.zeros_like(g_pq), g_pq)
+                    rq_new[:, q] = torch.where(do_rot, g_qq + t * g_pq, g_qq)
 
-                    cp = G[:, :, p].clone()
-                    cq = G[:, :, q].clone()
-                    G[:, :, p] = c * cp - s * cq
-                    G[:, :, q] = s * cp + c * cq
-
-                    G[:, p, q] = torch.where(do_rot, torch.zeros_like(g_pq), g_pq)
-                    G[:, q, p] = torch.where(do_rot, torch.zeros_like(g_pq), g_pq)
+                    G[:, p, :] = rp_new
+                    G[:, q, :] = rq_new
+                    G[:, :, p] = rp_new
+                    G[:, :, q] = rq_new
 
                     vp = Vh[:, p, :].clone()
                     vq = Vh[:, q, :].clone()
                     Vh[:, p, :] = c * vp - s * vq
                     Vh[:, q, :] = s * vp + c * vq
+            if not any_rot:
+                break
 
         S = torch.sqrt(G.diagonal(dim1=-2, dim2=-1).clamp_min(0.0))
         S, perm = torch.sort(S, dim=-1, descending=True)

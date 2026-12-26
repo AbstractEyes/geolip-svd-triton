@@ -171,26 +171,36 @@ def test_polar_express_convergence_and_batching():
     assert len(c5) == 5 and len(c6) == 6
 
     torch.manual_seed(123)
-    # Build ill-conditioned matrix (kappa = 200)
-    U, _ = torch.linalg.qr(torch.randn((64, 32), dtype=torch.float64))
-    V, _ = torch.linalg.qr(torch.randn((32, 32), dtype=torch.float64))
-    s = torch.logspace(0.0, -2.3, 32, dtype=torch.float64)
+    # Build ill-conditioned matrix (128x128, kappa = 500)
+    U, _ = torch.linalg.qr(torch.randn((128, 128), dtype=torch.float64))
+    V, _ = torch.linalg.qr(torch.randn((128, 128), dtype=torch.float64))
+    s = torch.logspace(0.0, -2.7, 128, dtype=torch.float64)
     G = (U * s.unsqueeze(0) @ V.T).float()
     Q_exact = (U @ V.T).float()
 
-    Q5 = polar_express_polar(G, steps=5, lower_bound=2e-3)
-    Q6 = polar_express_polar(G, steps=6, lower_bound=1e-3)
+    Q5 = polar_express_polar(G, steps=5, lower_bound=2e-3, schatten8_norm=True)
+    Q6 = polar_express_polar(G, steps=6, lower_bound=1e-3, schatten8_norm=True)
+    Q5_frob = polar_express_polar(G, steps=5, lower_bound=2e-3, schatten8_norm=False)
     cos5 = torch.nn.functional.cosine_similarity(Q5.flatten(), Q_exact.flatten(), dim=0).item()
+    cos5_frob = torch.nn.functional.cosine_similarity(Q5_frob.flatten(), Q_exact.flatten(), dim=0).item()
     cos6 = torch.nn.functional.cosine_similarity(Q6.flatten(), Q_exact.flatten(), dim=0).item()
     s6 = torch.linalg.svdvals(Q6.double())
-    assert cos5 > 0.999, f"PolarExpress-5 cosine too low: {cos5}"
-    assert cos6 > 0.9999, f"PolarExpress-6 cosine too low: {cos6}"
-    assert (s6 - 1.0).abs().max().item() < 5e-3, f"PolarExpress-6 sv deviation: {(s6 - 1.0).abs().max().item()}"
+    assert cos5 > cos5_frob + 1e-3 and cos5 > 0.9995, f"Schatten-8 PE-5 should strongly beat Frob PE-5: {cos5} vs {cos5_frob}"
+    assert cos6 > 0.99999, f"Schatten-8 PE-6 cosine too low: {cos6}"
+    assert (s6 - 1.0).abs().max().item() < 2e-3, f"PolarExpress-6 sv deviation: {(s6 - 1.0).abs().max().item()}"
+
+    # Schatten-8 on Newton-Schulz also tightens spectrum with 0 extra GEMMs
+    Q_ns5_s8 = newton_schulz_polar(G, steps=5, schatten8_norm=True)
+    Q_ns5_fb = newton_schulz_polar(G, steps=5, schatten8_norm=False)
+    assert (
+        torch.nn.functional.cosine_similarity(Q_ns5_s8.flatten(), Q_exact.flatten(), dim=0).item()
+        > torch.nn.functional.cosine_similarity(Q_ns5_fb.flatten(), Q_exact.flatten(), dim=0).item()
+    )
 
     # Batched tall & wide parity
     G_b = torch.randn((3, 24, 48), dtype=torch.float32)
-    Q_b = polar_express_polar(G_b, steps=5, lower_bound=2e-3)
-    Q_single = torch.stack([polar_express_polar(G_b[i], steps=5, lower_bound=2e-3) for i in range(3)], dim=0)
+    Q_b = polar_express_polar(G_b, steps=5, lower_bound=2e-3, schatten8_norm=True)
+    Q_single = torch.stack([polar_express_polar(G_b[i], steps=5, lower_bound=2e-3, schatten8_norm=True) for i in range(3)], dim=0)
     assert (Q_b - Q_single).abs().max().item() < 1e-5
 
 

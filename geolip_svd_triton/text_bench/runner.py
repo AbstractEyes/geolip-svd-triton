@@ -51,6 +51,7 @@ class ArmSpec:
     nesterov: bool = True
     ns_steps: int = 5
     polar_lower_bound: float = 2e-3
+    schatten8_norm: Optional[bool] = None
     block_n: int = 8
     spectral_gamma: float = 0.25
     spectral_tau: float = 0.1
@@ -73,6 +74,7 @@ class ArmSpec:
             nesterov=self.nesterov,
             ns_steps=self.ns_steps,
             polar_lower_bound=self.polar_lower_bound,
+            schatten8_norm=self.schatten8_norm,
             block_n=self.block_n,
             spectral_gamma=self.spectral_gamma,
             spectral_tau=self.spectral_tau,

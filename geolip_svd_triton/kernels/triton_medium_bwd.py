@@ -313,9 +313,176 @@ try:
 
         tl.store(M_eff_ptr + nn_idx, M_eff, mask=nn_mask)
 
+    @triton.jit
+    def _tiled_polar_bwd_fp64_kernel(
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        dQ_ptr,
+        dA_ptr,
+        M,
+        N,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        """Single-kernel IEEE-FP64 DMMA fused Polar backward for tall (B, M, N), N in 9..32."""
+        bid = tl.program_id(0).to(tl.int64)
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        n_offs = tl.arange(0, BLOCK_N)
+        n_mask = n_offs < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+
+        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
+        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float64)
+
+        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+        Vt = tl.load(
+            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+            mask=nn_mask,
+            other=0.0,
+        ).to(tl.float64)
+        V = tl.trans(Vt)
+
+        P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            P = tl.dot(tl.trans(U_t), dQ_t, acc=P)
+
+        B_mat = tl.dot(P, V)
+        s_sum = tl.maximum(S[:, None] + S[None, :], S_MIN)
+        K_pol = (B_mat - tl.trans(B_mat)) / s_sum
+        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
+        M_pol = K_pol - B_mat * inv_s[None, :]
+        W_pol = tl.dot(M_pol, Vt)
+        Z_pol = tl.dot(V * inv_s[None, :], Vt)
+
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            dA_t = tl.dot(U_t, W_pol)
+            dA_t = tl.dot(dQ_t, Z_pol, acc=dA_t)
+            tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _tiled_svd_bwd_fp64_kernel(
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        dU_ptr,
+        dS_ptr,
+        dVh_ptr,
+        dA_ptr,
+        M,
+        N,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_DU: tl.constexpr,
+        HAS_DS: tl.constexpr,
+        HAS_DVH: tl.constexpr,
+        GAP_EPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        """Single-kernel IEEE-FP64 DMMA fused thin-SVD backward for tall (B, M, N), N in 9..32."""
+        bid = tl.program_id(0).to(tl.int64)
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        n_offs = tl.arange(0, BLOCK_N)
+        n_mask = n_offs < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        diag_mask = (n_offs[:, None] == n_offs[None, :]) & n_mask[:, None]
+        off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
+
+        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
+        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float64)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+        one_2d = tl.full([BLOCK_N, BLOCK_N], 1.0, dtype=tl.float64)
+
+        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+        Vt = tl.load(
+            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+            mask=nn_mask,
+            other=0.0,
+        ).to(tl.float64)
+        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
+
+        s2 = S * S
+        diff = s2[None, :] - s2[:, None]
+        if GAP_EPS > 0.0:
+            F_mat = tl.where(off_mask, diff / (diff * diff + GAP_EPS * GAP_EPS), zero_2d)
+        else:
+            valid_gap = off_mask & (tl.abs(diff) > (S_MIN * S_MIN))
+            safe_diff = tl.where(valid_gap, diff, one_2d)
+            F_mat = tl.where(valid_gap, one_2d / safe_diff, zero_2d)
+
+        if HAS_DS:
+            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+            K = tl.where(diag_mask, dS[:, None], zero_2d)
+        else:
+            K = zero_2d
+
+        if HAS_DU:
+            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
+            K = K + (F_mat * (C_U - tl.trans(C_U))) * S[None, :]
+
+        if HAS_DVH:
+            dVt = tl.load(
+                dVh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+                mask=nn_mask,
+                other=0.0,
+            ).to(tl.float64)
+            C_V = tl.dot(Vt, tl.trans(dVt))
+            K = K + S[:, None] * (F_mat * (C_V - tl.trans(C_V)))
+
+        if HAS_DU:
+            M_eff = K - C_U * inv_s[None, :]
+            W = tl.dot(M_eff, Vt)
+            Z = inv_s[:, None] * Vt
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dA_t = tl.dot(U_t, W)
+                dA_t = tl.dot(dU_t, Z, acc=dA_t)
+                tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
+        else:
+            W = tl.dot(K, Vt)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dA_t = tl.dot(U_t, W)
+                tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
+
     HAS_TRITON_MEDIUM_BWD = True
 except ImportError:
     pass
+
+
+# Runtime probe flag for fp64 tl.dot support (native DMMA on A100 sm_80; gracefully falls back if unsupported)
+_FP64_TILED_DOT_OK: Optional[bool] = None
 
 
 def triton_medium_polar_bwd(
@@ -326,7 +493,8 @@ def triton_medium_polar_bwd(
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 64,
 ) -> Tensor:
-    """Fused Triton Polar backward for tall (B, M, N), N in 9..64 (single-kernel in fp32 N<=32)."""
+    """Fused Triton Polar backward for tall (B, M, N), N in 9..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
+    global _FP64_TILED_DOT_OK
     assert HAS_TRITON_MEDIUM_BWD and U.is_cuda, "Triton medium Polar backward requires CUDA + Triton."
     B, M, N = U.shape
     if not (2 <= N <= 64):
@@ -334,15 +502,16 @@ def triton_medium_polar_bwd(
 
     _, s_min, _ = dtype_tolerances(compute_dtype)
 
-    # Path 1: Single-kernel 2D-tiled IEEE-FP32 Polar backward (0 intermediate allocations!)
-    if compute_dtype == torch.float32 and N <= 32:
+    # Path 1A: Single-kernel 2D-tiled IEEE-FP32 Polar backward (N <= 64, 0 intermediate allocations!)
+    if compute_dtype == torch.float32 and N <= 64:
         U_c = U.contiguous()
         S_c = S.contiguous()
         Vh_c = Vh.contiguous()
         dQ_c = dQ.contiguous()
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
-        eff_block_m = 64 if block_m >= 64 else 32
+        eff_block_m = 32 if block_n >= 64 else (64 if block_m >= 64 else 32)
+        n_warps = 8 if block_n >= 64 else 4
         _tiled_polar_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -354,11 +523,40 @@ def triton_medium_polar_bwd(
             BLOCK_M=eff_block_m,
             BLOCK_N=block_n,
             S_MIN=s_min,
-            num_warps=4,
+            num_warps=n_warps,
         )
         return dA
 
-    # Path 2: Fused N x N coupling kernel + cuBLAS GEMMs + baddbmm (fp64 or N=33..64)
+    # Path 1B: Single-kernel 2D-tiled IEEE-FP64 DMMA Polar backward (N <= 32, automatic fallback)
+    if compute_dtype == torch.float64 and N <= 32 and _FP64_TILED_DOT_OK is not False:
+        try:
+            U_c = U.contiguous()
+            S_c = S.contiguous()
+            Vh_c = Vh.contiguous()
+            dQ_c = dQ.contiguous()
+            dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
+            block_n = max(16, triton.next_power_of_2(N))
+            eff_block_m = 32
+            n_warps = 8 if block_n >= 32 else 4
+            _tiled_polar_bwd_fp64_kernel[(B,)](
+                U_c,
+                S_c,
+                Vh_c,
+                dQ_c,
+                dA,
+                M,
+                N,
+                BLOCK_M=eff_block_m,
+                BLOCK_N=block_n,
+                S_MIN=s_min,
+                num_warps=n_warps,
+            )
+            _FP64_TILED_DOT_OK = True
+            return dA
+        except Exception:
+            _FP64_TILED_DOT_OK = False
+
+    # Path 2: Fused N x N coupling kernel + cuBLAS GEMMs + baddbmm (fp64 N=33..64 or fallback)
     orig_dtype = U.dtype
     tl_dt = tl.float64 if compute_dtype == torch.float64 else tl.float32
     block_n = max(16, triton.next_power_of_2(N))
@@ -405,7 +603,8 @@ def triton_medium_svd_bwd(
     block_m: int = 64,
     gap_eps: Optional[float] = None,
 ) -> Tensor:
-    """Fused Triton thin-SVD backward for tall (B, M, N), N in 9..64 (single-kernel in fp32 N<=32)."""
+    """Fused Triton thin-SVD backward for tall (B, M, N), N in 9..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
+    global _FP64_TILED_DOT_OK
     assert HAS_TRITON_MEDIUM_BWD and U.is_cuda, "Triton medium SVD backward requires CUDA + Triton."
     B, M, N = U.shape
     if not (2 <= N <= 64):
@@ -417,8 +616,8 @@ def triton_medium_svd_bwd(
     has_ds = dS is not None
     has_dvh = dVh is not None
 
-    # Path 1: Single-kernel 2D-tiled IEEE-FP32 SVD backward (0 intermediate allocations!)
-    if compute_dtype == torch.float32 and N <= 32:
+    # Path 1A: Single-kernel 2D-tiled IEEE-FP32 SVD backward (N <= 64, 0 intermediate allocations!)
+    if compute_dtype == torch.float32 and N <= 64:
         U_c = U.contiguous()
         S_c = S.contiguous()
         Vh_c = Vh.contiguous()
@@ -427,7 +626,8 @@ def triton_medium_svd_bwd(
         dVh_c = dVh.contiguous() if has_dvh else Vh_c
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
-        eff_block_m = 64 if block_m >= 64 else 32
+        eff_block_m = 32 if block_n >= 64 else (64 if block_m >= 64 else 32)
+        n_warps = 8 if block_n >= 64 else 4
         _tiled_svd_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -445,11 +645,48 @@ def triton_medium_svd_bwd(
             HAS_DVH=has_dvh,
             GAP_EPS=eff_gap,
             S_MIN=s_min,
-            num_warps=4,
+            num_warps=n_warps,
         )
         return dA
 
-    # Path 2: Fused N x N coupling kernel + cuBLAS GEMMs + baddbmm (fp64 or N=33..64)
+    # Path 1B: Single-kernel 2D-tiled IEEE-FP64 DMMA SVD backward (N <= 32, automatic fallback)
+    if compute_dtype == torch.float64 and N <= 32 and _FP64_TILED_DOT_OK is not False:
+        try:
+            U_c = U.contiguous()
+            S_c = S.contiguous()
+            Vh_c = Vh.contiguous()
+            dU_c = dU.contiguous() if has_du else U_c
+            dS_c = dS.contiguous() if has_ds else S_c
+            dVh_c = dVh.contiguous() if has_dvh else Vh_c
+            dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
+            block_n = max(16, triton.next_power_of_2(N))
+            eff_block_m = 32
+            n_warps = 8 if block_n >= 32 else 4
+            _tiled_svd_bwd_fp64_kernel[(B,)](
+                U_c,
+                S_c,
+                Vh_c,
+                dU_c,
+                dS_c,
+                dVh_c,
+                dA,
+                M,
+                N,
+                BLOCK_M=eff_block_m,
+                BLOCK_N=block_n,
+                HAS_DU=has_du,
+                HAS_DS=has_ds,
+                HAS_DVH=has_dvh,
+                GAP_EPS=eff_gap,
+                S_MIN=s_min,
+                num_warps=n_warps,
+            )
+            _FP64_TILED_DOT_OK = True
+            return dA
+        except Exception:
+            _FP64_TILED_DOT_OK = False
+
+    # Path 2: Fused N x N coupling kernel + cuBLAS GEMMs + baddbmm (fp64 N=33..64 or fallback)
     orig_dtype = U.dtype
     tl_dt = tl.float64 if compute_dtype == torch.float64 else tl.float32
     block_n = max(16, triton.next_power_of_2(N))

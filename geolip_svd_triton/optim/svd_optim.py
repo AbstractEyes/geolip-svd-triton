@@ -225,6 +225,7 @@ def compute_spectral_direction(
     *,
     ns_steps: int = 5,
     polar_lower_bound: float = 2e-3,
+    schatten8_norm: Optional[bool] = None,
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
@@ -239,9 +240,11 @@ def compute_spectral_direction(
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
 
     if mode == "muon_ns5":
-        delta = newton_schulz_polar(G, steps=ns_steps)
+        use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
+        delta = newton_schulz_polar(G, steps=ns_steps, schatten8_norm=use_s8)
     elif mode == "polar_express":
-        delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound)
+        use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
     elif mode == "polar_svd":
         U, _, Vh = svd(G, method=svd_method, compute_dtype=dt, differentiable=False)
         delta = (U.to(dt) @ Vh.to(dt)).to(G.dtype)
@@ -301,6 +304,7 @@ def compute_spectral_direction_batched(
     *,
     ns_steps: int = 5,
     polar_lower_bound: float = 2e-3,
+    schatten8_norm: Optional[bool] = None,
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
@@ -321,9 +325,11 @@ def compute_spectral_direction_batched(
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
 
     if mode == "muon_ns5":
-        delta = newton_schulz_polar(X_batch, steps=ns_steps)
+        use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
+        delta = newton_schulz_polar(X_batch, steps=ns_steps, schatten8_norm=use_s8)
     elif mode == "polar_express":
-        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound)
+        use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
     elif mode in ("polar_svd", "spectral_power", "spectral_clip"):
         with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
             X_c = X_batch.to(dt)
@@ -343,9 +349,9 @@ def compute_spectral_direction_batched(
                 s_rms = (s * s).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
                 tau_abs = spectral_tau * s_rms
                 w = torch.rsqrt(s * s + tau_abs * tau_abs)
-            else:  # spectral_power: f(s) / s = (s / s_max)^gamma / s
-                s_floor = 1e-5 * s_max
-                shaped = (s / s_max).clamp_min(1e-12).pow(spectral_gamma)
+            else:  # spectral_power: f(s) / s = (s / s_max)^gamma / s (supports gamma < 0 gentle whitening!)
+                s_floor = (1e-4 if spectral_gamma < 0.0 else 1e-5) * s_max
+                shaped = (s / s_max).clamp_min(1e-4 if spectral_gamma < 0.0 else 1e-12).pow(spectral_gamma)
                 w = torch.where(s > s_floor, shaped / s.clamp_min(s_floor), torch.zeros_like(s))
 
             P = torch.bmm(V * w.unsqueeze(1), V.transpose(1, 2))  # (B, N, N)
@@ -407,6 +413,7 @@ class SVDTextOptimizer(Optimizer):
         weight_decay: float = 0.01,
         ns_steps: int = 5,
         polar_lower_bound: float = 2e-3,
+        schatten8_norm: Optional[bool] = None,
         block_n: int = 8,
         spectral_gamma: float = 0.25,
         spectral_tau: float = 0.1,
@@ -431,6 +438,7 @@ class SVDTextOptimizer(Optimizer):
             use_svd=(mode != "adamw"),
             ns_steps=ns_steps,
             polar_lower_bound=polar_lower_bound,
+            schatten8_norm=schatten8_norm,
             block_n=block_n,
             spectral_gamma=spectral_gamma,
             spectral_tau=spectral_tau,
@@ -552,6 +560,7 @@ class SVDTextOptimizer(Optimizer):
                             mode=mode,
                             ns_steps=group["ns_steps"],
                             polar_lower_bound=group.get("polar_lower_bound", 2e-3),
+                            schatten8_norm=group.get("schatten8_norm", None),
                             block_n=group["block_n"],
                             spectral_gamma=group["spectral_gamma"],
                             spectral_tau=group["spectral_tau"],
@@ -581,6 +590,7 @@ class SVDTextOptimizer(Optimizer):
                             mode=mode,
                             ns_steps=group["ns_steps"],
                             polar_lower_bound=group.get("polar_lower_bound", 2e-3),
+                            schatten8_norm=group.get("schatten8_norm", None),
                             block_n=group["block_n"],
                             spectral_gamma=group["spectral_gamma"],
                             spectral_tau=group["spectral_tau"],
