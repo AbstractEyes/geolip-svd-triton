@@ -1,0 +1,76 @@
+"""
+geolip_svd_triton — Fused Triton Thin-SVD & Polar Forward/Backward, Deep-N SVD Kernels,
+Differentiable Orthogonal Modules, and SVD Text Optimizer Crucible.
+"""
+
+from __future__ import annotations
+
+from .autograd import (
+    PolarFactorFunction,
+    ThinSVDFunction,
+    gram_eigh_svd_raw,
+    polar_backward_pytorch,
+    svd_backward_pytorch,
+    torch_svd_safe,
+)
+from .dispatch import (
+    batched_polar,
+    batched_procrustes,
+    batched_svd,
+    newton_schulz_invsqrt,
+    newton_schulz_polar,
+    polar,
+    svd,
+)
+from .hardware import GPUProfile, cleanup_gpu, configure_runtime_env, detect_gpu_profile, get_amp_dtype
+from .optim import (
+    SVDTextOptimizer,
+    VALID_MODES,
+    calibrate_lr_for_parity,
+    compute_spectral_direction,
+    effective_rank,
+    measure_readout_and_last_block_health,
+    measure_step1_update_rms,
+    partition_text_model_params,
+)
+from .ortho import CayleyLinear, OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    # Core differentiable SVD & Polar API
+    "svd",
+    "batched_svd",
+    "polar",
+    "batched_polar",
+    "batched_procrustes",
+    "newton_schulz_polar",
+    "newton_schulz_invsqrt",
+    "ThinSVDFunction",
+    "PolarFactorFunction",
+    "svd_backward_pytorch",
+    "polar_backward_pytorch",
+    "gram_eigh_svd_raw",
+    "torch_svd_safe",
+    # Orthogonal / Spectral modules
+    "OrthogonalLinear",
+    "CayleyLinear",
+    "OPLoRALinear",
+    "SpectralSVDBottleneck",
+    # SVD Text Optimizer & Diagnostics
+    "SVDTextOptimizer",
+    "VALID_MODES",
+    "partition_text_model_params",
+    "compute_spectral_direction",
+    "effective_rank",
+    "measure_step1_update_rms",
+    "calibrate_lr_for_parity",
+    "measure_readout_and_last_block_health",
+    # Hardware & Colab hygiene
+    "GPUProfile",
+    "detect_gpu_profile",
+    "get_amp_dtype",
+    "cleanup_gpu",
+    "configure_runtime_env",
+]

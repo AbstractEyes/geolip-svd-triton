@@ -1,0 +1,162 @@
+"""Tests for kernel references (Block-Jacobi, Hestenes, QR-Hestenes), dispatch, fallbacks, Procrustes, and ortho modules."""
+
+import ast
+import glob
+import os
+
+import pytest
+import torch
+import torch.nn as nn
+
+from geolip_svd_triton import (
+    CayleyLinear,
+    OPLoRALinear,
+    OrthogonalLinear,
+    SpectralSVDBottleneck,
+    batched_polar,
+    batched_procrustes,
+    batched_svd,
+    newton_schulz_polar,
+    torch_svd_safe,
+)
+from geolip_svd_triton.kernels import (
+    block_jacobi_svd_reference,
+    hestenes_svd_reference,
+    qr_hestenes_svd,
+)
+
+
+def test_generated_triton_kernels_parse_cleanly():
+    """AST-verify all generated N=2..8 Triton forward/backward kernel modules."""
+    pkg_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "geolip_svd_triton", "kernels")
+    gen_files = sorted(glob.glob(os.path.join(pkg_dir, "_gen_*.py")))
+    assert len(gen_files) == 4, f"Expected 4 generated kernel files, found {gen_files}"
+    for path in gen_files:
+        with open(path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=path)
+        func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+        assert len(func_names) >= 2, f"No kernels found in {path}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
+def test_torch_svd_safe_no_recursion_across_dtypes(dtype):
+    """Regression test against geolip-core's _torch_svd_fallback infinite recursion bug."""
+    torch.manual_seed(0)
+    A = torch.randn((4, 12, 4), dtype=dtype)
+    U, S, Vh = torch_svd_safe(A, compute_dtype=torch.float64)
+    assert U.dtype == dtype and S.dtype == dtype and Vh.dtype == dtype
+    recon = torch.bmm(U.float() * S.float().unsqueeze(1), Vh.float())
+    tol = 5e-2 if dtype == torch.bfloat16 else (1e-2 if dtype == torch.float16 else 1e-5)
+    assert (recon - A.float()).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("N", [4, 8, 12, 16, 24])
+def test_block_jacobi_reference_fp64_parity(N):
+    torch.manual_seed(50 + N)
+    A = torch.randn((3, max(32, 2 * N), N), dtype=torch.float64)
+    U, S, Vh = block_jacobi_svd_reference(A, compute_dtype=torch.float64)
+    _, S_ref, _ = torch.linalg.svd(A, full_matrices=False)
+    recon = (torch.bmm(U * S.unsqueeze(1), Vh) - A).abs().max().item()
+    s_err = (S - S_ref).abs().max().item()
+    orth = (torch.bmm(U.transpose(1, 2), U) - torch.eye(N, dtype=torch.float64)).abs().max().item()
+    assert recon < 1e-11
+    assert s_err < 1e-11
+    assert orth < 1e-11
+
+
+def test_hestenes_conditioning_beats_gram_at_kappa_1e5():
+    """One-sided Hestenes & QR-Hestenes must drastically outperform Gram-matrix SVD at kappa=1e5 in fp32."""
+    torch.manual_seed(7)
+    B, M, N = 4, 48, 6
+    kappa = 1e5
+    U_t = torch.linalg.qr(torch.randn((B, M, N), dtype=torch.float64)).Q
+    V_t = torch.linalg.qr(torch.randn((B, N, N), dtype=torch.float64)).Q
+    s_true = torch.logspace(0.0, -5.0, N, dtype=torch.float64)
+    A32 = torch.bmm(U_t * s_true.view(1, 1, N), V_t.transpose(1, 2)).float()
+
+    _, S_gram, _ = batched_svd(A32, method="gram_eigh", compute_dtype="fp32", differentiable=False)
+    _, S_hest, _ = hestenes_svd_reference(A32, compute_dtype=torch.float32)
+    _, S_qrh, _ = qr_hestenes_svd(A32, compute_dtype=torch.float32)
+
+    err_gram = (S_gram.double()[:, -1] - s_true[-1]).abs().max().item() / s_true[-1].item()
+    err_hest = (S_hest.double()[:, -1] - s_true[-1]).abs().max().item() / s_true[-1].item()
+    err_qrh = (S_qrh.double()[:, -1] - s_true[-1]).abs().max().item() / s_true[-1].item()
+
+    # Gram squares kappa -> 1e10 > fp32 eps^{-1}, so err_gram is huge; Hestenes stays accurate!
+    assert err_hest < 0.05, f"Hestenes failed at kappa=1e5: {err_hest}"
+    assert err_qrh < 0.05, f"QR-Hestenes failed at kappa=1e5: {err_qrh}"
+    assert err_hest < err_gram * 0.2, f"Expected Hestenes ({err_hest}) << Gram ({err_gram})"
+
+
+def test_batched_procrustes_so_d_and_orthogonality():
+    torch.manual_seed(9)
+    # Construct reflection matrix (det = -1) to test force_proper_rotation=True
+    X = torch.randn((3, 64, 6), dtype=torch.float64)
+    R_true = torch.linalg.qr(torch.randn((3, 6, 6), dtype=torch.float64)).Q
+    # Flip sign of last column on batch 0 so true map is improper (det = -1)
+    R_true[0, :, -1] *= -1
+    Y = torch.bmm(X, R_true)
+
+    aligned, info = batched_procrustes(X, Y, force_proper_rotation=True, compute_dtype="fp64")
+    R_fit = info["rotation"]
+    dets = torch.linalg.det(R_fit)
+    assert info["orth_max_err"] < 1e-12
+    assert (dets > 0.999999).all(), f"Expected SO(d) det=+1, got {dets}"
+
+
+def test_newton_schulz_polar_matches_polar_direction():
+    torch.manual_seed(17)
+    G = torch.randn((64, 32), dtype=torch.float32)
+    Q_ns = newton_schulz_polar(G, steps=5)
+    Q_ex = batched_polar(G.unsqueeze(0), method="torch", compute_dtype="fp64", differentiable=False).squeeze(0).float()
+    cos = torch.nn.functional.cosine_similarity(Q_ns.flatten(), Q_ex.flatten(), dim=0).item()
+    assert cos > 0.95
+
+
+def test_ortho_modules_gradients_and_invariants():
+    torch.manual_seed(21)
+    x = torch.randn((6, 16))
+
+    # 1) OrthogonalLinear (both tall & wide)
+    for out_f in (8, 16, 24):
+        layer = OrthogonalLinear(16, out_f, learned_gain=True, compute_dtype="fp64")
+        y = layer(x)
+        y.pow(2).mean().backward()
+        W = layer.orthogonal_weight().detach().double()
+        eye_sz = min(16, out_f)
+        gram = (W @ W.T) if out_f <= 16 else (W.T @ W)
+        assert (gram - torch.eye(eye_sz, dtype=torch.float64)).abs().max().item() < 1e-6
+        assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+        assert layer.gain.grad is not None and torch.isfinite(layer.gain.grad).all()
+
+    # 2) CayleyLinear — must receive nonzero gradients on a_upper (fixes geolip-core bug!)
+    # Note: ||Q x||^2 is constant for Q in SO(d), so test with a target-alignment MSE loss!
+    cay = CayleyLinear(16)
+    target = torch.randn_like(x)
+    y = cay(x)
+    (y - target).pow(2).mean().backward()
+    assert cay.a_upper.grad is not None and cay.a_upper.grad.abs().max().item() > 1e-3
+    Q = cay.rotation_matrix().detach().double()
+    assert (Q.T @ Q - torch.eye(16, dtype=torch.float64)).abs().max().item() < 1e-6
+    assert abs(torch.linalg.det(Q).item() - 1.0) < 1e-6
+
+    # 3) OPLoRALinear — exact 0.0 birth and zero subspace leak
+    base = nn.Linear(16, 16, bias=False)
+    op = OPLoRALinear(base, rank=4, energy_threshold=0.75)
+    op.eval()
+    assert (op(x) - base(x)).abs().max().item() == 0.0
+    op.train()
+    op(x).pow(2).mean().backward()
+    assert op.lora_B.grad is not None and op.lora_B.grad.abs().max().item() > 0.0
+    with torch.no_grad():
+        op.lora_B.add_(torch.randn_like(op.lora_B) * 0.05)
+    assert op.subspace_leak() < 1e-6
+
+    # 4) SpectralSVDBottleneck — works on both 3D (B, V, D) and 4D (B, P, V, D)
+    spec = SpectralSVDBottleneck(D=6, compute_dtype="fp64")
+    for shape in [(3, 12, 6), (2, 4, 12, 6)]:
+        M_in = torch.randn(shape, requires_grad=True)
+        M_out, S0, S1 = spec(M_in)
+        assert M_out.shape == shape
+        M_out.pow(2).mean().backward()
+        assert M_in.grad is not None and torch.isfinite(M_in.grad).all()

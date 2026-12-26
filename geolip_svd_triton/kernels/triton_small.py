@@ -1,0 +1,184 @@
+"""
+triton_small.py — Python wrappers for register-resident fused Triton thin-SVD forward,
+fused thin-SVD backward, and singularity-free Polar backward (N = 2..8).
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+from torch import Tensor
+
+from ._gen_fwd_n2_6 import FWD_KERNELS as _FWD_2_6, HAS_TRITON_FWD as _HAS_FWD_2_6
+from ._gen_fwd_n7_8 import FWD_KERNELS as _FWD_7_8, HAS_TRITON_FWD as _HAS_FWD_7_8
+from ._gen_bwd_n2_6 import (
+    HAS_TRITON_BWD as _HAS_BWD_2_6,
+    POLAR_BWD_KERNELS as _POL_BWD_2_6,
+    SVD_BWD_KERNELS as _SVD_BWD_2_6,
+)
+from ._gen_bwd_n7_8 import (
+    HAS_TRITON_BWD as _HAS_BWD_7_8,
+    POLAR_BWD_KERNELS as _POL_BWD_7_8,
+    SVD_BWD_KERNELS as _SVD_BWD_7_8,
+)
+
+HAS_TRITON_SMALL = bool(_HAS_FWD_2_6 and _HAS_FWD_7_8 and _HAS_BWD_2_6 and _HAS_BWD_7_8)
+
+FWD_KERNELS = {**_FWD_2_6, **_FWD_7_8}
+SVD_BWD_KERNELS = {**_SVD_BWD_2_6, **_SVD_BWD_7_8}
+POLAR_BWD_KERNELS = {**_POL_BWD_2_6, **_POL_BWD_7_8}
+
+DEFAULT_SMALL_JACOBI_ITERS = {
+    2: 1,
+    3: 6,
+    4: 6,
+    5: 6,
+    6: 12,
+    7: 14,
+    8: 16,
+}
+
+
+def _tl_dtype(compute_dtype: torch.dtype):
+    import triton.language as tl
+
+    if compute_dtype == torch.float64:
+        return tl.float64
+    if compute_dtype == torch.float32:
+        return tl.float32
+    raise TypeError(f"compute_dtype must be float32 or float64, got {compute_dtype}")
+
+
+def dtype_tolerances(compute_dtype: torch.dtype) -> Tuple[float, float, float]:
+    """Return (rot_eps, s_min, default_gap_eps) tailored to fp32 vs fp64."""
+    if compute_dtype == torch.float64:
+        return 1e-30, 1e-15, 1e-12
+    return 1e-12, 1e-7, 1e-6
+
+
+def triton_small_svd_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    block_m: int = 128,
+    jacobi_iters: Optional[int] = None,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Launch register-resident Triton thin-SVD forward for tall A (B, M, N), N in 2..8.
+
+    Supports fp16/bf16/fp32/fp64 input A with fused upcast into compute_dtype and direct
+    store in A.dtype (zero extra tensor copies).
+    """
+    assert HAS_TRITON_SMALL and A.is_cuda, "Triton small-N forward requires CUDA + Triton."
+    assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
+    B, M, N = A.shape
+    if N not in FWD_KERNELS:
+        raise ValueError(f"Register-resident forward supports N=2..8, got N={N}")
+
+    A_c = A.contiguous()
+    U = torch.empty((B, M, N), dtype=A.dtype, device=A.device)
+    S = torch.empty((B, N), dtype=A.dtype, device=A.device)
+    Vh = torch.empty((B, N, N), dtype=A.dtype, device=A.device)
+
+    rot_eps, s_min, _ = dtype_tolerances(compute_dtype)
+    iters = DEFAULT_SMALL_JACOBI_ITERS[N] if jacobi_iters is None else int(jacobi_iters)
+
+    FWD_KERNELS[N][(B,)](
+        A_c,
+        U,
+        S,
+        Vh,
+        M,
+        iters,
+        BLOCK_M=block_m,
+        DTYPE=_tl_dtype(compute_dtype),
+        EPS=rot_eps,
+        S_MIN=s_min,
+    )
+    return U, S, Vh
+
+
+def triton_small_svd_bwd(
+    U: Tensor,
+    S: Tensor,
+    Vh: Tensor,
+    dU: Optional[Tensor],
+    dS: Optional[Tensor],
+    dVh: Optional[Tensor],
+    compute_dtype: torch.dtype = torch.float64,
+    block_m: int = 128,
+    gap_eps: Optional[float] = None,
+) -> Tensor:
+    """Launch register-resident fused Triton thin-SVD backward for tall (B, M, N), N in 2..8."""
+    assert HAS_TRITON_SMALL and U.is_cuda, "Triton small-N backward requires CUDA + Triton."
+    B, M, N = U.shape
+    if N not in SVD_BWD_KERNELS:
+        raise ValueError(f"Register-resident SVD backward supports N=2..8, got N={N}")
+
+    U_c = U.contiguous()
+    S_c = S.contiguous()
+    Vh_c = Vh.contiguous()
+
+    has_du = dU is not None
+    has_ds = dS is not None
+    has_dvh = dVh is not None
+    dU_c = dU.contiguous() if has_du else U_c
+    dS_c = dS.contiguous() if has_ds else S_c
+    dVh_c = dVh.contiguous() if has_dvh else Vh_c
+
+    dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
+    _, s_min, default_gap = dtype_tolerances(compute_dtype)
+    eff_gap = default_gap if gap_eps is None else float(gap_eps)
+
+    SVD_BWD_KERNELS[N][(B,)](
+        U_c,
+        S_c,
+        Vh_c,
+        dU_c,
+        dS_c,
+        dVh_c,
+        dA,
+        M,
+        BLOCK_M=block_m,
+        HAS_DU=has_du,
+        HAS_DS=has_ds,
+        HAS_DVH=has_dvh,
+        DTYPE=_tl_dtype(compute_dtype),
+        GAP_EPS=eff_gap,
+        S_MIN=s_min,
+    )
+    return dA
+
+
+def triton_small_polar_bwd(
+    U: Tensor,
+    S: Tensor,
+    Vh: Tensor,
+    dQ: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    block_m: int = 128,
+) -> Tensor:
+    """Launch singularity-free Triton Polar backward (Q = U V^T) for tall (B, M, N), N in 2..8."""
+    assert HAS_TRITON_SMALL and U.is_cuda, "Triton Polar backward requires CUDA + Triton."
+    B, M, N = U.shape
+    if N not in POLAR_BWD_KERNELS:
+        raise ValueError(f"Register-resident Polar backward supports N=2..8, got N={N}")
+
+    U_c = U.contiguous()
+    S_c = S.contiguous()
+    Vh_c = Vh.contiguous()
+    dQ_c = dQ.contiguous()
+    dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
+
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    POLAR_BWD_KERNELS[N][(B,)](
+        U_c,
+        S_c,
+        Vh_c,
+        dQ_c,
+        dA,
+        M,
+        BLOCK_M=block_m,
+        DTYPE=_tl_dtype(compute_dtype),
+        S_MIN=s_min,
+    )
+    return dA

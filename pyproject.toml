@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geolip-svd-triton"
+version = "0.1.0"
+description = "Experimental Triton forward/backward thin-SVD & Polar kernels (N=2..32+), orthogonalization layers, SVD text-model optimizers, and reusable Colab notebooks for GeoLIP."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "AbstractPhil"},
+]
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+triton = ["triton>=3.0.0"]
+colab = [
+    "datasets>=2.18.0",
+    "huggingface_hub>=0.23.0",
+    "tqdm>=4.66.0",
+    "matplotlib>=3.8.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["geolip_svd_triton*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
