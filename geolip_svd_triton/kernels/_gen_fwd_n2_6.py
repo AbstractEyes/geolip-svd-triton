@@ -24,15 +24,26 @@ try:
         WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 2
-        # Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).
+        # Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).
+        a_max = tl.zeros([], dtype=DTYPE)
+        for block_start in range(0, M, BLOCK_M):
+            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+            a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a0), axis=0))
+            a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a1), axis=0))
+        has_scale = a_max > 0.0
+        safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))
+        inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))
+        # Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).
         g0_0 = tl.zeros([], dtype=DTYPE); g0_1 = tl.zeros([], dtype=DTYPE)
         g1_1 = tl.zeros([], dtype=DTYPE)
         for block_start in range(0, M, BLOCK_M):
             offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+            a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
             g0_0 += tl.sum(a0 * a0); g0_1 += tl.sum(a0 * a1)
             g1_1 += tl.sum(a1 * a1)
         # Initialize V = I_2 (column-major: v_r_c = V[r, c]).
@@ -47,7 +58,7 @@ try:
         ng1 = s*s*g0_0 + 2.0*s*c*g0_1 + c*c*g1_1
         g0_0 = ng0; g1_1 = ng1
         v0_0 = c; v0_1 = s; v1_0 = -s; v1_1 = c
-        # Singular values.
+        # Normalized singular values (O(1) scale).
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         if WRITE_USV:
@@ -56,19 +67,21 @@ try:
             tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
             tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
             s_base = bid * 2; vh_base = bid * 4
-            tl.store(S_ptr + s_base + 0, s0)
-            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(S_ptr + s_base + 0, s0 * a_max)
+            tl.store(S_ptr + s_base + 1, s1 * a_max)
             tl.store(Vh_ptr + vh_base + 0, v0_0)
             tl.store(Vh_ptr + vh_base + 1, v1_0)
             tl.store(Vh_ptr + vh_base + 2, v0_1)
             tl.store(Vh_ptr + vh_base + 3, v1_1)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
+        sn_max = tl.maximum(s0, s1)
+        s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))
+        inv_s0 = tl.where(has_scale & (s0 > s_floor), 1.0 / tl.maximum(s0, s_floor), 0.0)
+        inv_s1 = tl.where(has_scale & (s1 > s_floor), 1.0 / tl.maximum(s1, s_floor), 0.0)
         if WRITE_USV:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 u0 = (a0 * v0_0 + a1 * v1_0) * inv_s0
                 u1 = (a0 * v0_1 + a1 * v1_1) * inv_s1
                 tl.store(U_ptr + base + row_idx * 2 + 0, u0, mask=mask)
@@ -82,8 +95,8 @@ try:
             p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 tl.store(Q_ptr + base + row_idx * 2 + 0, a0 * p0_0 + a1 * p0_1, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 2 + 1, a0 * p0_1 + a1 * p1_1, mask=mask)
 
@@ -95,17 +108,30 @@ try:
         WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 3
-        # Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).
+        # Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).
+        a_max = tl.zeros([], dtype=DTYPE)
+        for block_start in range(0, M, BLOCK_M):
+            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+            a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a0), axis=0))
+            a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a1), axis=0))
+            a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a2), axis=0))
+        has_scale = a_max > 0.0
+        safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))
+        inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))
+        # Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).
         g0_0 = tl.zeros([], dtype=DTYPE); g0_1 = tl.zeros([], dtype=DTYPE); g0_2 = tl.zeros([], dtype=DTYPE)
         g1_1 = tl.zeros([], dtype=DTYPE); g1_2 = tl.zeros([], dtype=DTYPE)
         g2_2 = tl.zeros([], dtype=DTYPE)
         for block_start in range(0, M, BLOCK_M):
             offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+            a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
             g0_0 += tl.sum(a0 * a0); g0_1 += tl.sum(a0 * a1); g0_2 += tl.sum(a0 * a2)
             g1_1 += tl.sum(a1 * a1); g1_2 += tl.sum(a1 * a2)
             g2_2 += tl.sum(a2 * a2)
@@ -156,7 +182,7 @@ try:
             nv2_1 = c*v2_1 - s*v2_2; nv2_2 = s*v2_1 + c*v2_2
             v0_1 = nv0_1; v0_2 = nv0_2; v1_1 = nv1_1; v1_2 = nv1_2
             v2_1 = nv2_1; v2_2 = nv2_2
-        # Singular values.
+        # Normalized singular values (O(1) scale).
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
@@ -177,9 +203,9 @@ try:
             tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
             tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
             s_base = bid * 3; vh_base = bid * 9
-            tl.store(S_ptr + s_base + 0, s0)
-            tl.store(S_ptr + s_base + 1, s1)
-            tl.store(S_ptr + s_base + 2, s2)
+            tl.store(S_ptr + s_base + 0, s0 * a_max)
+            tl.store(S_ptr + s_base + 1, s1 * a_max)
+            tl.store(S_ptr + s_base + 2, s2 * a_max)
             tl.store(Vh_ptr + vh_base + 0, v0_0)
             tl.store(Vh_ptr + vh_base + 1, v1_0)
             tl.store(Vh_ptr + vh_base + 2, v2_0)
@@ -189,15 +215,17 @@ try:
             tl.store(Vh_ptr + vh_base + 6, v0_2)
             tl.store(Vh_ptr + vh_base + 7, v1_2)
             tl.store(Vh_ptr + vh_base + 8, v2_2)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
+        sn_max = tl.maximum(tl.maximum(s0, s1), s2)
+        s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))
+        inv_s0 = tl.where(has_scale & (s0 > s_floor), 1.0 / tl.maximum(s0, s_floor), 0.0)
+        inv_s1 = tl.where(has_scale & (s1 > s_floor), 1.0 / tl.maximum(s1, s_floor), 0.0)
+        inv_s2 = tl.where(has_scale & (s2 > s_floor), 1.0 / tl.maximum(s2, s_floor), 0.0)
         if WRITE_USV:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0) * inv_s0
                 u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1) * inv_s1
                 u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2) * inv_s2
@@ -217,9 +245,9 @@ try:
             p2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 tl.store(Q_ptr + base + row_idx * 3 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 3 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 3 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2, mask=mask)
@@ -232,19 +260,34 @@ try:
         WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 4
-        # Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).
+        # Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).
+        a_max = tl.zeros([], dtype=DTYPE)
+        for block_start in range(0, M, BLOCK_M):
+            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+            a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a0), axis=0))
+            a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a1), axis=0))
+            a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a2), axis=0))
+            a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a3), axis=0))
+        has_scale = a_max > 0.0
+        safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))
+        inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))
+        # Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).
         g0_0 = tl.zeros([], dtype=DTYPE); g0_1 = tl.zeros([], dtype=DTYPE); g0_2 = tl.zeros([], dtype=DTYPE); g0_3 = tl.zeros([], dtype=DTYPE)
         g1_1 = tl.zeros([], dtype=DTYPE); g1_2 = tl.zeros([], dtype=DTYPE); g1_3 = tl.zeros([], dtype=DTYPE)
         g2_2 = tl.zeros([], dtype=DTYPE); g2_3 = tl.zeros([], dtype=DTYPE)
         g3_3 = tl.zeros([], dtype=DTYPE)
         for block_start in range(0, M, BLOCK_M):
             offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+            a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
             g0_0 += tl.sum(a0 * a0); g0_1 += tl.sum(a0 * a1); g0_2 += tl.sum(a0 * a2); g0_3 += tl.sum(a0 * a3)
             g1_1 += tl.sum(a1 * a1); g1_2 += tl.sum(a1 * a2); g1_3 += tl.sum(a1 * a3)
             g2_2 += tl.sum(a2 * a2); g2_3 += tl.sum(a2 * a3)
@@ -351,7 +394,7 @@ try:
             nv3_2 = c*v3_2 - s*v3_3; nv3_3 = s*v3_2 + c*v3_3
             v0_2 = nv0_2; v0_3 = nv0_3; v1_2 = nv1_2; v1_3 = nv1_3
             v2_2 = nv2_2; v2_3 = nv2_3; v3_2 = nv3_2; v3_3 = nv3_3
-        # Singular values.
+        # Normalized singular values (O(1) scale).
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
@@ -394,10 +437,10 @@ try:
             tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
             tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
             s_base = bid * 4; vh_base = bid * 16
-            tl.store(S_ptr + s_base + 0, s0)
-            tl.store(S_ptr + s_base + 1, s1)
-            tl.store(S_ptr + s_base + 2, s2)
-            tl.store(S_ptr + s_base + 3, s3)
+            tl.store(S_ptr + s_base + 0, s0 * a_max)
+            tl.store(S_ptr + s_base + 1, s1 * a_max)
+            tl.store(S_ptr + s_base + 2, s2 * a_max)
+            tl.store(S_ptr + s_base + 3, s3 * a_max)
             tl.store(Vh_ptr + vh_base + 0, v0_0)
             tl.store(Vh_ptr + vh_base + 1, v1_0)
             tl.store(Vh_ptr + vh_base + 2, v2_0)
@@ -414,17 +457,19 @@ try:
             tl.store(Vh_ptr + vh_base + 13, v1_3)
             tl.store(Vh_ptr + vh_base + 14, v2_3)
             tl.store(Vh_ptr + vh_base + 15, v3_3)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
+        sn_max = tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3)
+        s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))
+        inv_s0 = tl.where(has_scale & (s0 > s_floor), 1.0 / tl.maximum(s0, s_floor), 0.0)
+        inv_s1 = tl.where(has_scale & (s1 > s_floor), 1.0 / tl.maximum(s1, s_floor), 0.0)
+        inv_s2 = tl.where(has_scale & (s2 > s_floor), 1.0 / tl.maximum(s2, s_floor), 0.0)
+        inv_s3 = tl.where(has_scale & (s3 > s_floor), 1.0 / tl.maximum(s3, s_floor), 0.0)
         if WRITE_USV:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0) * inv_s0
                 u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1) * inv_s1
                 u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2) * inv_s2
@@ -451,10 +496,10 @@ try:
             p3_3 = v3_0 * inv_s0 * v3_0 + v3_1 * inv_s1 * v3_1 + v3_2 * inv_s2 * v3_2 + v3_3 * inv_s3 * v3_3
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 tl.store(Q_ptr + base + row_idx * 4 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 4 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 4 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3, mask=mask)
@@ -468,9 +513,26 @@ try:
         WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 5
-        # Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).
+        # Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).
+        a_max = tl.zeros([], dtype=DTYPE)
+        for block_start in range(0, M, BLOCK_M):
+            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+            a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a0), axis=0))
+            a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a1), axis=0))
+            a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a2), axis=0))
+            a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a3), axis=0))
+            a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a4), axis=0))
+        has_scale = a_max > 0.0
+        safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))
+        inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))
+        # Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).
         g0_0 = tl.zeros([], dtype=DTYPE); g0_1 = tl.zeros([], dtype=DTYPE); g0_2 = tl.zeros([], dtype=DTYPE); g0_3 = tl.zeros([], dtype=DTYPE); g0_4 = tl.zeros([], dtype=DTYPE)
         g1_1 = tl.zeros([], dtype=DTYPE); g1_2 = tl.zeros([], dtype=DTYPE); g1_3 = tl.zeros([], dtype=DTYPE); g1_4 = tl.zeros([], dtype=DTYPE)
         g2_2 = tl.zeros([], dtype=DTYPE); g2_3 = tl.zeros([], dtype=DTYPE); g2_4 = tl.zeros([], dtype=DTYPE)
@@ -478,11 +540,11 @@ try:
         g4_4 = tl.zeros([], dtype=DTYPE)
         for block_start in range(0, M, BLOCK_M):
             offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+            a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
             g0_0 += tl.sum(a0 * a0); g0_1 += tl.sum(a0 * a1); g0_2 += tl.sum(a0 * a2); g0_3 += tl.sum(a0 * a3); g0_4 += tl.sum(a0 * a4)
             g1_1 += tl.sum(a1 * a1); g1_2 += tl.sum(a1 * a2); g1_3 += tl.sum(a1 * a3); g1_4 += tl.sum(a1 * a4)
             g2_2 += tl.sum(a2 * a2); g2_3 += tl.sum(a2 * a3); g2_4 += tl.sum(a2 * a4)
@@ -685,7 +747,7 @@ try:
             v0_3 = nv0_3; v0_4 = nv0_4; v1_3 = nv1_3; v1_4 = nv1_4
             v2_3 = nv2_3; v2_4 = nv2_4; v3_3 = nv3_3; v3_4 = nv3_4
             v4_3 = nv4_3; v4_4 = nv4_4
-        # Singular values.
+        # Normalized singular values (O(1) scale).
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
@@ -763,11 +825,11 @@ try:
             tv = v3_3; v3_3 = tl.where(do_swap, v3_4, v3_3); v3_4 = tl.where(do_swap, tv, v3_4)
             tv = v4_3; v4_3 = tl.where(do_swap, v4_4, v4_3); v4_4 = tl.where(do_swap, tv, v4_4)
             s_base = bid * 5; vh_base = bid * 25
-            tl.store(S_ptr + s_base + 0, s0)
-            tl.store(S_ptr + s_base + 1, s1)
-            tl.store(S_ptr + s_base + 2, s2)
-            tl.store(S_ptr + s_base + 3, s3)
-            tl.store(S_ptr + s_base + 4, s4)
+            tl.store(S_ptr + s_base + 0, s0 * a_max)
+            tl.store(S_ptr + s_base + 1, s1 * a_max)
+            tl.store(S_ptr + s_base + 2, s2 * a_max)
+            tl.store(S_ptr + s_base + 3, s3 * a_max)
+            tl.store(S_ptr + s_base + 4, s4 * a_max)
             tl.store(Vh_ptr + vh_base + 0, v0_0)
             tl.store(Vh_ptr + vh_base + 1, v1_0)
             tl.store(Vh_ptr + vh_base + 2, v2_0)
@@ -793,19 +855,21 @@ try:
             tl.store(Vh_ptr + vh_base + 22, v2_4)
             tl.store(Vh_ptr + vh_base + 23, v3_4)
             tl.store(Vh_ptr + vh_base + 24, v4_4)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
+        sn_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4)
+        s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))
+        inv_s0 = tl.where(has_scale & (s0 > s_floor), 1.0 / tl.maximum(s0, s_floor), 0.0)
+        inv_s1 = tl.where(has_scale & (s1 > s_floor), 1.0 / tl.maximum(s1, s_floor), 0.0)
+        inv_s2 = tl.where(has_scale & (s2 > s_floor), 1.0 / tl.maximum(s2, s_floor), 0.0)
+        inv_s3 = tl.where(has_scale & (s3 > s_floor), 1.0 / tl.maximum(s3, s_floor), 0.0)
+        inv_s4 = tl.where(has_scale & (s4 > s_floor), 1.0 / tl.maximum(s4, s_floor), 0.0)
         if WRITE_USV:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0) * inv_s0
                 u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1) * inv_s1
                 u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2) * inv_s2
@@ -840,11 +904,11 @@ try:
             p4_4 = v4_0 * inv_s0 * v4_0 + v4_1 * inv_s1 * v4_1 + v4_2 * inv_s2 * v4_2 + v4_3 * inv_s3 * v4_3 + v4_4 * inv_s4 * v4_4
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 tl.store(Q_ptr + base + row_idx * 5 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3 + a4 * p0_4, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 5 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3 + a4 * p1_4, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 5 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3 + a4 * p2_4, mask=mask)
@@ -859,9 +923,28 @@ try:
         WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 6
-        # Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).
+        # Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).
+        a_max = tl.zeros([], dtype=DTYPE)
+        for block_start in range(0, M, BLOCK_M):
+            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+            a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a0), axis=0))
+            a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a1), axis=0))
+            a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a2), axis=0))
+            a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a3), axis=0))
+            a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a4), axis=0))
+            a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+            a_max = tl.maximum(a_max, tl.max(tl.abs(a5), axis=0))
+        has_scale = a_max > 0.0
+        safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))
+        inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))
+        # Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).
         g0_0 = tl.zeros([], dtype=DTYPE); g0_1 = tl.zeros([], dtype=DTYPE); g0_2 = tl.zeros([], dtype=DTYPE); g0_3 = tl.zeros([], dtype=DTYPE); g0_4 = tl.zeros([], dtype=DTYPE); g0_5 = tl.zeros([], dtype=DTYPE)
         g1_1 = tl.zeros([], dtype=DTYPE); g1_2 = tl.zeros([], dtype=DTYPE); g1_3 = tl.zeros([], dtype=DTYPE); g1_4 = tl.zeros([], dtype=DTYPE); g1_5 = tl.zeros([], dtype=DTYPE)
         g2_2 = tl.zeros([], dtype=DTYPE); g2_3 = tl.zeros([], dtype=DTYPE); g2_4 = tl.zeros([], dtype=DTYPE); g2_5 = tl.zeros([], dtype=DTYPE)
@@ -870,12 +953,12 @@ try:
         g5_5 = tl.zeros([], dtype=DTYPE)
         for block_start in range(0, M, BLOCK_M):
             offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+            a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
+            a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE) * inv_scale
             g0_0 += tl.sum(a0 * a0); g0_1 += tl.sum(a0 * a1); g0_2 += tl.sum(a0 * a2); g0_3 += tl.sum(a0 * a3); g0_4 += tl.sum(a0 * a4); g0_5 += tl.sum(a0 * a5)
             g1_1 += tl.sum(a1 * a1); g1_2 += tl.sum(a1 * a2); g1_3 += tl.sum(a1 * a3); g1_4 += tl.sum(a1 * a4); g1_5 += tl.sum(a1 * a5)
             g2_2 += tl.sum(a2 * a2); g2_3 += tl.sum(a2 * a3); g2_4 += tl.sum(a2 * a4); g2_5 += tl.sum(a2 * a5)
@@ -1205,7 +1288,7 @@ try:
             v0_4 = nv0_4; v0_5 = nv0_5; v1_4 = nv1_4; v1_5 = nv1_5
             v2_4 = nv2_4; v2_5 = nv2_5; v3_4 = nv3_4; v3_5 = nv3_5
             v4_4 = nv4_4; v4_5 = nv4_5; v5_4 = nv5_4; v5_5 = nv5_5
-        # Singular values.
+        # Normalized singular values (O(1) scale).
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
@@ -1334,12 +1417,12 @@ try:
             tv = v4_4; v4_4 = tl.where(do_swap, v4_5, v4_4); v4_5 = tl.where(do_swap, tv, v4_5)
             tv = v5_4; v5_4 = tl.where(do_swap, v5_5, v5_4); v5_5 = tl.where(do_swap, tv, v5_5)
             s_base = bid * 6; vh_base = bid * 36
-            tl.store(S_ptr + s_base + 0, s0)
-            tl.store(S_ptr + s_base + 1, s1)
-            tl.store(S_ptr + s_base + 2, s2)
-            tl.store(S_ptr + s_base + 3, s3)
-            tl.store(S_ptr + s_base + 4, s4)
-            tl.store(S_ptr + s_base + 5, s5)
+            tl.store(S_ptr + s_base + 0, s0 * a_max)
+            tl.store(S_ptr + s_base + 1, s1 * a_max)
+            tl.store(S_ptr + s_base + 2, s2 * a_max)
+            tl.store(S_ptr + s_base + 3, s3 * a_max)
+            tl.store(S_ptr + s_base + 4, s4 * a_max)
+            tl.store(S_ptr + s_base + 5, s5 * a_max)
             tl.store(Vh_ptr + vh_base + 0, v0_0)
             tl.store(Vh_ptr + vh_base + 1, v1_0)
             tl.store(Vh_ptr + vh_base + 2, v2_0)
@@ -1376,21 +1459,23 @@ try:
             tl.store(Vh_ptr + vh_base + 33, v3_5)
             tl.store(Vh_ptr + vh_base + 34, v4_5)
             tl.store(Vh_ptr + vh_base + 35, v5_5)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
-        inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
+        sn_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4), s5)
+        s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))
+        inv_s0 = tl.where(has_scale & (s0 > s_floor), 1.0 / tl.maximum(s0, s_floor), 0.0)
+        inv_s1 = tl.where(has_scale & (s1 > s_floor), 1.0 / tl.maximum(s1, s_floor), 0.0)
+        inv_s2 = tl.where(has_scale & (s2 > s_floor), 1.0 / tl.maximum(s2, s_floor), 0.0)
+        inv_s3 = tl.where(has_scale & (s3 > s_floor), 1.0 / tl.maximum(s3, s_floor), 0.0)
+        inv_s4 = tl.where(has_scale & (s4 > s_floor), 1.0 / tl.maximum(s4, s_floor), 0.0)
+        inv_s5 = tl.where(has_scale & (s5 > s_floor), 1.0 / tl.maximum(s5, s_floor), 0.0)
         if WRITE_USV:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0 + a5 * v5_0) * inv_s0
                 u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1 + a5 * v5_1) * inv_s1
                 u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2 + a5 * v5_2) * inv_s2
@@ -1434,12 +1519,12 @@ try:
             p5_5 = v5_0 * inv_s0 * v5_0 + v5_1 * inv_s1 * v5_1 + v5_2 * inv_s2 * v5_2 + v5_3 * inv_s3 * v5_3 + v5_4 * inv_s4 * v5_4 + v5_5 * inv_s5 * v5_5
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE) * inv_scale
+                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE) * inv_scale
                 tl.store(Q_ptr + base + row_idx * 6 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3 + a4 * p0_4 + a5 * p0_5, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 6 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3 + a4 * p1_4 + a5 * p1_5, mask=mask)
                 tl.store(Q_ptr + base + row_idx * 6 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3 + a4 * p2_4 + a5 * p2_5, mask=mask)

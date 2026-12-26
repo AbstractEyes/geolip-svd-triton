@@ -45,6 +45,7 @@ from .kernels import (
     triton_small_svd_bwd,
     triton_small_svd_fwd,
 )
+from .kernels.triton_small import scale_floor_abs
 
 
 def resolve_compute_dtype(compute_dtype: str | torch.dtype) -> torch.dtype:
@@ -72,35 +73,103 @@ def torch_svd_safe(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tup
 
 
 def gram_eigh_svd_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tuple[Tensor, Tensor, Tensor]:
-    """Thin SVD via Gram matrix G = A^T A + torch.linalg.eigh (tall A: B, M, N)."""
+    """Thin SVD via per-matrix max(|A|) pre-scaled Gram matrix G = A_n^T A_n + torch.linalg.eigh (tall A: B, M, N)."""
     orig_dtype = A.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype)
-        G = torch.bmm(A_c.transpose(1, 2), A_c)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
+        G = torch.bmm(A_n.transpose(1, 2), A_n)
         evals, V = torch.linalg.eigh(G)
         evals = evals.flip(-1)
         V = V.flip(-1)
-        S = torch.sqrt(evals.clamp_min(0.0))
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        U = torch.bmm(A_c, V) * inv_s.unsqueeze(1)
+        S_n = torch.sqrt(evals.clamp_min(0.0))
+        s_n_max = S_n.amax(dim=-1, keepdim=True)
+        s_floor = torch.maximum(s_min * s_n_max, torch.full_like(s_n_max, s_min))
+        inv_sn = torch.where((S_n > s_floor) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        U = torch.bmm(A_n, V) * inv_sn.unsqueeze(1)
         Vh = V.transpose(-2, -1).contiguous()
+        S = S_n * scale.squeeze(-1)
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
 
 def gram_eigh_polar_raw(A: Tensor, compute_dtype: torch.dtype = torch.float64) -> Tensor:
-    """Sort-free, U-free Polar factor Q = A (V S^{-1} V^T) via Gram matrix G = A^T A + eigh."""
+    """Sort-free, U-free Polar factor Q = A_n (V S_n^{-1} V^T) via pre-scaled Gram matrix G = A_n^T A_n + eigh."""
     orig_dtype = A.dtype
     _, s_min, _ = dtype_tolerances(compute_dtype)
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype)
-        G = torch.bmm(A_c.transpose(1, 2), A_c)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
+        G = torch.bmm(A_n.transpose(1, 2), A_n)
         evals, V = torch.linalg.eigh(G)
-        S = torch.sqrt(evals.clamp_min(0.0))
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        P = torch.bmm(V * inv_s.unsqueeze(1), V.transpose(-2, -1))
-        Q = torch.bmm(A_c, P)
+        S_n = torch.sqrt(evals.clamp_min(0.0))
+        s_n_max = S_n.amax(dim=-1, keepdim=True)
+        s_floor = torch.maximum(s_min * s_n_max, torch.full_like(s_n_max, s_min))
+        inv_sn = torch.where((S_n > s_floor) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        P = torch.bmm(V * inv_sn.unsqueeze(1), V.transpose(-2, -1))
+        Q = torch.bmm(A_n, P)
     return Q.to(orig_dtype)
+
+
+def certify_or_repair_svd(
+    A: Tensor,
+    U: Tensor,
+    S: Tensor,
+    Vh: Tensor,
+    *,
+    compute_dtype: torch.dtype = torch.float64,
+    guard: Optional[Tensor] = None,
+    repair_bad: bool = False,
+    orth_tol: Optional[float] = None,
+    cond_ratio: Optional[float] = None,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Verify U^T U ~= I, conditioning, and finiteness; optionally latch a CUDA-Graph guard or selectively repair bad rows.
+
+    - `guard` (0-D bool tensor on A.device): updated in-place via `guard.logical_or_(bad.any())`
+      with ZERO host synchronization (CUDA Graph safe).
+    - `repair_bad=True`: in eager mode, runs `torch.linalg.svd` ONLY on flagged rows `A[bad]`.
+    Returns `(U, S, Vh, bad_mask)`.
+    """
+    B, M, N = A.shape
+    eff_orth = (1e-11 if compute_dtype == torch.float64 else 5e-5) if orth_tol is None else float(orth_tol)
+    eff_cond = (1e-6 if compute_dtype == torch.float64 else 1e-2) if cond_ratio is None else float(cond_ratio)
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
+        U_c = U.to(compute_dtype)
+        S_c = S.to(compute_dtype)
+        Vh_c = Vh.to(compute_dtype)
+        finite = (
+            torch.isfinite(S_c).all(dim=-1)
+            & torch.isfinite(U_c).all(dim=(1, 2))
+            & torch.isfinite(Vh_c).all(dim=(1, 2))
+        )
+        eye = torch.eye(N, device=A.device, dtype=compute_dtype).unsqueeze(0)
+        utu_err = (torch.bmm(U_c.transpose(1, 2), U_c) - eye).abs().amax(dim=(1, 2))
+        s_max = S_c.amax(dim=-1)
+        s_min_val = S_c.amin(dim=-1)
+        nonzero = A.abs().amax(dim=(1, 2)) > 0.0
+        bad_orth = nonzero & (utu_err > eff_orth)
+        bad_cond = nonzero & (s_max > 0.0) & (s_min_val <= eff_cond * s_max)
+        bad = (~finite) | bad_orth | bad_cond
+
+        if guard is not None:
+            guard.logical_or_(bad.any())
+
+        if repair_bad and bool(bad.any().item()):
+            idx = torch.nonzero(bad, as_tuple=False).squeeze(-1)
+            U_rep, S_rep, Vh_rep = torch_svd_safe(A.index_select(0, idx), compute_dtype=compute_dtype)
+            U = U.clone()
+            S = S.clone()
+            Vh = Vh.clone()
+            U.index_copy_(0, idx, U_rep)
+            S.index_copy_(0, idx, S_rep)
+            Vh.index_copy_(0, idx, Vh_rep)
+    return U, S, Vh, bad
 
 
 def _forward_tall_raw(
@@ -160,6 +229,12 @@ def _forward_tall_raw(
     return torch_svd_safe(A, compute_dtype=compute_dtype)
 
 
+def _clamped_recip(x: Tensor, floor: Tensor) -> Tensor:
+    """Overflow/underflow-proof regularized reciprocal: exact 1/x for |x| >= floor, linear to 0 inside."""
+    h = torch.maximum(x.abs(), floor)
+    return (x / h) / h
+
+
 def svd_backward_pytorch(
     U: Tensor,
     S: Tensor,
@@ -170,26 +245,43 @@ def svd_backward_pytorch(
     compute_dtype: torch.dtype = torch.float64,
     gap_eps: Optional[float] = None,
 ) -> Tensor:
-    """Exact analytic thin-SVD backward in PyTorch (works for any N, CPU & CUDA, fp32 & fp64)."""
+    """Exact overflow/underflow-proof factored sum-difference thin-SVD backward in PyTorch.
+
+    Uses K_ij = 0.5*(A_ij + B_ij)*r(s_j - s_i) + 0.5*(A_ij - B_ij)*r_sum(s_j, s_i),
+    which never squares S (safe across 10^(+-20) in fp32 and 10^(+-100) in fp64) and
+    preserves the exact finite sum term 1/(s_j + s_i) even at singular-value ties s_i == s_j.
+    """
     orig_dtype = U.dtype
     B, M, N = U.shape
-    _, s_min, default_gap = dtype_tolerances(compute_dtype)
-    eff_gap = default_gap if gap_eps is None else float(gap_eps)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
 
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         U_c = U.to(compute_dtype)
         S_c = S.to(compute_dtype)
-        V_c = Vh.to(compute_dtype).transpose(-2, -1)  # (B, N, N)
-        inv_s = torch.where(S_c > s_min, 1.0 / S_c.clamp_min(s_min), torch.zeros_like(S_c))
+        Vt_c = Vh.to(compute_dtype)
+        V_c = Vt_c.transpose(-2, -1)  # (B, N, N)
 
-        # Skew-symmetric Lorentzian spectral-gap matrix F_ij = (s_j^2 - s_i^2) / ((s_j^2 - s_i^2)^2 + gap_eps^2)
-        s2 = S_c * S_c
-        diff = s2.unsqueeze(-2) - s2.unsqueeze(-1)  # (B, N, N): entry (i, j) = s_j^2 - s_i^2
-        if eff_gap > 0.0:
-            F_mat = diff / (diff * diff + eff_gap * eff_gap)
+        s_max = S_c.amax(dim=-1, keepdim=True)  # (B, 1)
+        scale_ok = s_max > s_abs_min
+        if gap_eps is None:
+            t_floor = (default_rtol * s_max).clamp_min(s_abs_min)
+        elif gap_eps == 0.0:
+            t_floor = torch.full_like(s_max, s_abs_min)
         else:
-            F_mat = torch.where(diff.abs() > s_min * s_min, 1.0 / torch.where(diff != 0, diff, torch.ones_like(diff)), torch.zeros_like(diff))
-        F_mat.diagonal(dim1=-2, dim2=-1).zero_()
+            t_floor = torch.maximum(default_rtol * s_max, torch.full_like(s_max, float(gap_eps))).clamp_min(s_abs_min)
+
+        inv_s = torch.where(scale_ok, _clamped_recip(S_c, t_floor), torch.zeros_like(S_c))
+
+        # Off-diagonal factored reciprocals (ZERO S^2 squaring; half-sum avoids FLT_MAX overflow!)
+        t_mat = t_floor.unsqueeze(-1)
+        ok_mat = scale_ok.unsqueeze(-1)
+        s_diff = S_c.unsqueeze(-2) - S_c.unsqueeze(-1)
+        half_sum = 0.5 * S_c.unsqueeze(-2) + 0.5 * S_c.unsqueeze(-1)
+        r_diff = torch.where(ok_mat, _clamped_recip(s_diff, t_mat), torch.zeros_like(s_diff))
+        r_sum = torch.where(ok_mat, 0.5 * _clamped_recip(half_sum, 0.5 * t_mat), torch.zeros_like(half_sum))
+        r_diff.diagonal(dim1=-2, dim2=-1).zero_()
+        r_sum.diagonal(dim1=-2, dim2=-1).zero_()
 
         K = torch.zeros((B, N, N), dtype=compute_dtype, device=U.device)
         if dS is not None:
@@ -197,19 +289,21 @@ def svd_backward_pytorch(
 
         C_U = None
         dU_c = None
+        A_skew = torch.zeros((B, N, N), dtype=compute_dtype, device=U.device)
         if dU is not None:
             dU_c = dU.to(compute_dtype)
             C_U = torch.bmm(U_c.transpose(-2, -1), dU_c)
-            M_U = F_mat * (C_U - C_U.transpose(-2, -1))
-            K = K + M_U * S_c.unsqueeze(-2)  # right-multiply by diag(S)
+            A_skew = C_U - C_U.transpose(-2, -1)
 
+        B_skew = torch.zeros((B, N, N), dtype=compute_dtype, device=U.device)
         if dVh is not None:
             dV_c = dVh.to(compute_dtype).transpose(-2, -1)
             C_V = torch.bmm(V_c.transpose(-2, -1), dV_c)
-            M_V = F_mat * (C_V - C_V.transpose(-2, -1))
-            K = K + S_c.unsqueeze(-1) * M_V  # left-multiply by diag(S)
+            B_skew = C_V - C_V.transpose(-2, -1)
 
-        Vt_c = V_c.transpose(-2, -1)
+        if dU is not None or dVh is not None:
+            K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+
         if C_U is not None and dU_c is not None:
             M_eff = K - C_U * inv_s.unsqueeze(-2)
             W = torch.bmm(M_eff, Vt_c)
@@ -229,9 +323,10 @@ def polar_backward_pytorch(
     dQ: Tensor,
     compute_dtype: torch.dtype = torch.float64,
 ) -> Tensor:
-    """Exact singularity-free backward for Polar factor Q = U V^T (tall A: B, M, N)."""
+    """Exact scale-invariant singularity-free backward for Polar factor Q = U V^T (tall A: B, M, N)."""
     orig_dtype = U.dtype
-    _, s_min, _ = dtype_tolerances(compute_dtype)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
 
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         U_c = U.to(compute_dtype)
@@ -240,15 +335,23 @@ def polar_backward_pytorch(
         V_c = Vt_c.transpose(-2, -1)
         dQ_c = dQ.to(compute_dtype)
 
-        inv_s = torch.where(S_c > s_min, 1.0 / S_c.clamp_min(s_min), torch.zeros_like(S_c))
+        s_max = S_c.amax(dim=-1, keepdim=True)
+        scale_ok = s_max > s_abs_min
+        t_floor = (default_rtol * s_max).clamp_min(s_abs_min)
+        inv_s = torch.where(scale_ok, _clamped_recip(S_c, t_floor), torch.zeros_like(S_c))
 
         # P = U^T dQ, B = P V = U^T dQ V
         P = torch.bmm(U_c.transpose(-2, -1), dQ_c)
         B_mat = torch.bmm(P, V_c)
 
-        # K_pol[i, j] = (B_ij - B_ji) / max(s_i + s_j, s_min) — 0 on diagonal, NO singularity at s_i == s_j!
-        s_sum = (S_c.unsqueeze(-1) + S_c.unsqueeze(-2)).clamp_min(s_min)
-        K_pol = (B_mat - B_mat.transpose(-2, -1)) / s_sum
+        # Half-sum scale-invariant K_pol[i, j] = (B_ij - B_ji) / (s_i + s_j) — NO singularity at s_i == s_j!
+        half_sum = 0.5 * S_c.unsqueeze(-1) + 0.5 * S_c.unsqueeze(-2)
+        r_sum = torch.where(
+            scale_ok.unsqueeze(-1),
+            0.5 * _clamped_recip(half_sum, 0.5 * t_floor.unsqueeze(-1)),
+            torch.zeros_like(half_sum),
+        )
+        K_pol = (B_mat - B_mat.transpose(-2, -1)) * r_sum
 
         M_pol = K_pol - B_mat * inv_s.unsqueeze(-2)
         W_pol = torch.bmm(M_pol, Vt_c)
@@ -319,6 +422,8 @@ class ThinSVDFunction(torch.autograd.Function):
         block_m: int = 128,
         jacobi_iters: Optional[int] = None,
         gap_eps: Optional[float] = None,
+        guard: Optional[Tensor] = None,
+        repair_bad: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         assert A.ndim == 3, f"Expected 3D (B, M, N), got {A.shape}"
         B, M, N = A.shape
@@ -332,6 +437,16 @@ class ThinSVDFunction(torch.autograd.Function):
             block_m=block_m,
             jacobi_iters=jacobi_iters,
         )
+        if guard is not None or repair_bad:
+            U_w, S_w, Vh_w, _ = certify_or_repair_svd(
+                A_work,
+                U_w,
+                S_w,
+                Vh_w,
+                compute_dtype=compute_dtype,
+                guard=guard,
+                repair_bad=repair_bad,
+            )
 
         ctx.save_for_backward(U_w, S_w, Vh_w)
         ctx.transposed = transposed
@@ -363,7 +478,7 @@ class ThinSVDFunction(torch.autograd.Function):
                 dtype=U_w.dtype,
                 device=U_w.device,
             )
-            return dA, None, None, None, None, None, None
+            return dA, None, None, None, None, None, None, None, None
 
         dA_w = _backward_tall_dispatch(
             U_w, S_w, Vh_w, dU_w, dS, dVh_w,
@@ -373,7 +488,7 @@ class ThinSVDFunction(torch.autograd.Function):
             gap_eps=ctx.gap_eps,
         )
         dA = dA_w.transpose(-2, -1).contiguous() if ctx.transposed else dA_w
-        return dA, None, None, None, None, None, None
+        return dA, None, None, None, None, None, None, None, None
 
 
 class PolarFactorFunction(torch.autograd.Function):

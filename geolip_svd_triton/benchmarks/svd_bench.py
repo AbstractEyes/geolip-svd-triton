@@ -543,6 +543,261 @@ def run_svae_integration_benchmark(
     }
 
 
+def run_extreme_scale_and_degenerate_gate(
+    ns: Sequence[int] = (3, 4, 8, 16, 32),
+    dtypes: Sequence[str] = ("fp32", "fp64"),
+    B: int = 16,
+    M: int = 64,
+) -> Dict[str, Any]:
+    """Verify overflow/underflow-proof forward+backward across 10^(+-20) (fp32) & 10^(+-100) (fp64),
+    zero matrices, exact singular-value degeneracy through BOTH batched_svd and batched_polar,
+    and CUDA-Graph guard latch + selective cuSOLVER repair."""
+    from ..autograd import certify_or_repair_svd
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+
+    for dt_name in dtypes:
+        torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+        scales = (1e-100, 1.0, 1e100) if dt_name == "fp64" else (1e-20, 1.0, 1e20)
+        rel_tol = 1e-10 if dt_name == "fp64" else 1e-3
+
+        for N in ns:
+            torch.manual_seed(8800 + N)
+            U_base, _ = torch.linalg.qr(torch.randn((B, M, N), device=device, dtype=torch.float64))
+            V_base, _ = torch.linalg.qr(torch.randn((B, N, N), device=device, dtype=torch.float64))
+            s_base = torch.linspace(2.0, 0.5, N, device=device, dtype=torch.float64).unsqueeze(0).expand(B, N)
+            A_unit = torch.bmm(U_base * s_base.unsqueeze(1), V_base.transpose(1, 2)).to(torch_dt)
+            W_q = torch.randn((B, M, N), device=device, dtype=torch_dt)
+
+            # Reference unit-scale Polar gradient (note: Q(c*A) = Q(A) => dQ/d(c*A) = (1/c) * dQ/dA)
+            A_ref = A_unit.detach().clone().requires_grad_(True)
+            U_r, S_r, Vh_r = torch.linalg.svd(A_ref, full_matrices=False)
+            ((torch.bmm(U_r, Vh_r) * W_q).sum()).backward()
+            grad_unit_ref = A_ref.grad.detach()
+
+            for sc in scales:
+                A_sc = (A_unit * sc).detach().requires_grad_(True)
+                U_s, S_s, Vh_s = batched_svd(A_sc, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                with ieee_fp32_matmul(dt_name == "fp32"):
+                    recon_rel = float(
+                        ((torch.bmm(U_s * S_s.unsqueeze(1), Vh_s) - A_sc).abs().max().item())
+                        / (A_sc.abs().max().item() + 1e-300)
+                    )
+                    (torch.bmm(U_s, Vh_s) * W_q).sum().backward()
+                g_svd = A_sc.grad.detach()
+                svd_grad_rel = float(
+                    (g_svd * sc - grad_unit_ref).abs().max().item()
+                    / (grad_unit_ref.abs().max().item() + 1e-300)
+                )
+
+                A_pol = (A_unit * sc).detach().requires_grad_(True)
+                Q_p = batched_polar(A_pol, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                (Q_p * W_q).sum().backward()
+                g_pol = A_pol.grad.detach()
+                pol_grad_rel = float(
+                    (g_pol * sc - grad_unit_ref).abs().max().item()
+                    / (grad_unit_ref.abs().max().item() + 1e-300)
+                )
+
+                ok = (
+                    torch.isfinite(g_svd).all().item()
+                    and torch.isfinite(g_pol).all().item()
+                    and recon_rel < rel_tol
+                    and svd_grad_rel < rel_tol
+                    and pol_grad_rel < rel_tol
+                )
+                entry = {
+                    "case": f"{dt_name}_N{N}_scale_{sc:.0e}",
+                    "status": "PASS" if ok else "FAIL",
+                    "recon_rel": recon_rel,
+                    "svd_grad_rel": svd_grad_rel,
+                    "pol_grad_rel": pol_grad_rel,
+                }
+                rows.append(entry)
+                if not ok:
+                    failures.append(entry)
+
+            # Exact degenerate spectrum s_i == s_j == 2.0 via BOTH batched_svd(U@Vh) AND batched_polar!
+            A_deg = (2.0 * torch.bmm(U_base, V_base.transpose(1, 2))).to(torch_dt)
+            A_d1 = A_deg.detach().clone().requires_grad_(True)
+            U_d, _, Vh_d = batched_svd(A_d1, method="auto", compute_dtype=dt_name, bwd_method="auto")
+            (torch.bmm(U_d, Vh_d) * W_q).sum().backward()
+            A_d2 = A_deg.detach().clone().requires_grad_(True)
+            Q_d = batched_polar(A_d2, method="auto", compute_dtype=dt_name, bwd_method="auto")
+            (Q_d * W_q).sum().backward()
+            deg_diff = float(
+                (A_d1.grad - A_d2.grad).abs().max().item()
+                / (A_d2.grad.abs().max().item() + 1e-12)
+            )
+            ok_deg = (
+                torch.isfinite(A_d1.grad).all().item()
+                and torch.isfinite(A_d2.grad).all().item()
+                and deg_diff < rel_tol
+            )
+            entry_deg = {
+                "case": f"{dt_name}_N{N}_degenerate_svd_vs_polar",
+                "status": "PASS" if ok_deg else "FAIL",
+                "recon_rel": 0.0,
+                "svd_grad_rel": deg_diff,
+                "pol_grad_rel": 0.0,
+            }
+            rows.append(entry_deg)
+            if not ok_deg:
+                failures.append(entry_deg)
+
+    # Zero-matrix check: dU + dVh must give exact 0 (zero NaNs), and combined dU + dS + dVh must be finite
+    A_zero = torch.zeros((4, 32, 8), device=device, dtype=torch.float32, requires_grad=True)
+    Uz, Sz, Vhz = batched_svd(A_zero, method="auto", compute_dtype="fp32")
+    (Uz.sum() + Vhz.sum()).backward()
+    zero_uv_ok = bool(torch.isfinite(A_zero.grad).all().item() and (A_zero.grad == 0).all().item())
+    A_zero2 = torch.zeros((4, 32, 8), device=device, dtype=torch.float32, requires_grad=True)
+    Uz2, Sz2, Vhz2 = batched_svd(A_zero2, method="auto", compute_dtype="fp32")
+    (Uz2.sum() + Sz2.sum() + Vhz2.sum()).backward()
+    zero_ok = zero_uv_ok and bool(torch.isfinite(A_zero2.grad).all().item())
+    rows.append({"case": "fp32_N8_zero_matrix", "status": "PASS" if zero_ok else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
+    if not zero_ok:
+        failures.append(rows[-1])
+
+    # Mixed healthy + ill-conditioned batch guard-latch + selective repair
+    torch.manual_seed(1234)
+    A_mix = torch.randn((16, 64, 8), device=device, dtype=torch.float32)
+    U_ill, _ = torch.linalg.qr(torch.randn((1, 64, 8), device=device, dtype=torch.float64))
+    V_ill, _ = torch.linalg.qr(torch.randn((1, 8, 8), device=device, dtype=torch.float64))
+    s_ill = torch.logspace(0.0, -5.0, 8, device=device, dtype=torch.float64).unsqueeze(0)
+    A_mix[5] = torch.bmm(U_ill * s_ill.unsqueeze(1), V_ill.transpose(1, 2)).squeeze(0).float()
+    guard = torch.zeros((), dtype=torch.bool, device=device)
+    U_m, S_m, Vh_m = batched_svd(A_mix, method="auto", compute_dtype="fp32", differentiable=False, guard=guard, repair_bad=True)
+    with ieee_fp32_matmul(True):
+        err_row5 = float(((U_m[5] * S_m[5].unsqueeze(0)) @ Vh_m[5] - A_mix[5]).abs().max().item())
+    guard_ok = bool(guard.item()) and (err_row5 < 1e-4)
+    rows.append({"case": "fp32_N8_guard_latch_and_repair", "status": "PASS" if guard_ok else "FAIL", "recon_rel": err_row5, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
+    if not guard_ok:
+        failures.append(rows[-1])
+
+    cleanup_gpu(synchronize=True)
+    return {
+        "passed": len(failures) == 0,
+        "num_passed": sum(1 for r in rows if r["status"] == "PASS"),
+        "num_failed": len(failures),
+        "failures": failures,
+        "rows": rows,
+        "markdown_table": format_markdown_table(rows),
+    }
+
+
+def run_fast_whitening_benchmark(
+    buckets: Sequence[Tuple[str, int, int, int]] = (
+        ("small45m_attn", 24, 640, 640),
+        ("small45m_mlp", 18, 1792, 640),
+        ("med85m_attn", 32, 768, 768),
+        ("med85m_mlp", 24, 2048, 768),
+    ),
+    spectral_gamma: float = -0.10,
+    refresh_interval: int = 8,
+    warmup: int = 4,
+    iters: int = 15,
+) -> Dict[str, Any]:
+    """Benchmark fast inverse-spectral whitening operators vs exact batched eigh on real LM shape buckets."""
+    from ..dispatch import newton_schulz_polar, polar_express_polar, spectral_express_polar, spectral_rational_polar
+    from ..optim.svd_optim import compute_spectral_direction_batched
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows: List[Dict[str, Any]] = []
+
+    for label, B, M, N in buckets:
+        torch.manual_seed(7700 + N)
+        # Build realistic power-law spectrum (kappa ~ 300) mimicking LM momentum matrices
+        U_r, _ = torch.linalg.qr(torch.randn((B, M, N), device=device, dtype=torch.float32))
+        V_r, _ = torch.linalg.qr(torch.randn((B, N, N), device=device, dtype=torch.float32))
+        s_r = torch.logspace(0.0, -2.5, N, device=device, dtype=torch.float32).unsqueeze(0).expand(B, N)
+        X = torch.bmm(U_r * s_r.unsqueeze(1), V_r.transpose(1, 2)).contiguous()
+
+        ref = compute_spectral_direction_batched(X, mode="spectral_power", spectral_gamma=spectral_gamma)
+        t_eigh = _sync_time(
+            lambda: compute_spectral_direction_batched(X, mode="spectral_power", spectral_gamma=spectral_gamma),
+            warmup=warmup,
+            iters=iters,
+        )
+
+        # 1) spectral_express (bf16 on CUDA like live LM optimizer + fp32)
+        dt_fast = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        X_fast = X.to(dt_fast)
+        out_se = compute_spectral_direction_batched(
+            X_fast, mode="spectral_express", ns_steps=6, spectral_gamma=spectral_gamma
+        ).float()
+        t_se = _sync_time(
+            lambda: compute_spectral_direction_batched(X_fast, mode="spectral_express", ns_steps=6, spectral_gamma=spectral_gamma),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_se = float(
+            ((out_se * ref).sum(dim=(1, 2)) / (out_se.flatten(1).norm(dim=-1) * ref.flatten(1).norm(dim=-1) + 1e-12)).mean().item()
+        )
+
+        # 2) spectral_rational (6-pole batched shifted Cholesky on G = X^T X)
+        out_sr = compute_spectral_direction_batched(
+            X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma
+        ).float()
+        t_sr = _sync_time(
+            lambda: compute_spectral_direction_batched(X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_sr = float(
+            ((out_sr * ref).sum(dim=(1, 2)) / (out_sr.flatten(1).norm(dim=-1) * ref.flatten(1).norm(dim=-1) + 1e-12)).mean().item()
+        )
+
+        # 3) cached_spec_pow (amortized 1/K eigh + (K-1)/K 2-GEMM projection)
+        _, V_cache = compute_spectral_direction_batched(
+            X, mode="cached_spec_pow", spectral_gamma=spectral_gamma, return_v=True
+        )
+        t_cache_step = _sync_time(
+            lambda: compute_spectral_direction_batched(
+                X, mode="cached_spec_pow", spectral_gamma=spectral_gamma, cached_v=V_cache
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        t_cache_eff = (t_eigh + (refresh_interval - 1) * t_cache_step) / refresh_interval
+
+        # 4) Reference Polar Express k=6 & Muon NS_5 timings on same bucket
+        t_pe6 = _sync_time(
+            lambda: polar_express_polar(X_fast, steps=6, schatten8_norm=True),
+            warmup=warmup,
+            iters=iters,
+        )
+        t_ns5 = _sync_time(
+            lambda: newton_schulz_polar(X_fast, steps=5),
+            warmup=warmup,
+            iters=iters,
+        )
+
+        rows.append({
+            "bucket": f"{label} ({B}x{M}x{N})",
+            "eigh_ms": t_eigh,
+            "se6_ms": t_se,
+            "se6_speedup": t_eigh / max(t_se, 1e-9),
+            "se6_cos": cos_se,
+            "rat6_ms": t_sr,
+            "rat6_speedup": t_eigh / max(t_sr, 1e-9),
+            "rat6_cos": cos_sr,
+            f"cache{refresh_interval}_ms": t_cache_eff,
+            f"cache{refresh_interval}_speedup": t_eigh / max(t_cache_eff, 1e-9),
+            "pe6_ms": t_pe6,
+            "ns5_ms": t_ns5,
+        })
+        cleanup_gpu(synchronize=True)
+
+    return {
+        "passed": True,
+        "spectral_gamma": spectral_gamma,
+        "rows": rows,
+        "markdown_table": format_markdown_table(rows),
+    }
+
+
 def format_markdown_table(rows: List[Dict[str, Any]], float_fmt: str = ".4g") -> str:
     if not rows:
         return "(no rows)"

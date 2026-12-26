@@ -51,10 +51,22 @@ def _tl_dtype(compute_dtype: torch.dtype):
 
 
 def dtype_tolerances(compute_dtype: torch.dtype) -> Tuple[float, float, float]:
-    """Return (rot_eps, s_min, default_gap_eps) tailored to fp32 vs fp64."""
+    """Return (rot_eps, s_min, default_rtol) tailored to fp32 vs fp64.
+
+    Setting `default_rtol ~= sqrt(eps_mach)` (1e-7 fp64, 1e-4 fp32) guarantees zero bias
+    for distinct singular values while preventing machine-epsilon rounding amplification
+    `(eps_mach / rtol^2) * eps_mach ~= eps_mach` at exact singular-value ties `s_i == s_j`.
+    """
     if compute_dtype == torch.float64:
-        return 1e-30, 1e-15, 1e-12
-    return 1e-12, 1e-7, 1e-6
+        return 1e-30, 1e-15, 1e-7
+    return 1e-12, 1e-7, 1e-4
+
+
+def scale_floor_abs(compute_dtype: torch.dtype) -> float:
+    """Absolute underflow guard below which a matrix is treated as identically zero."""
+    if compute_dtype == torch.float64:
+        return 1e-150
+    return 1e-24
 
 
 def triton_small_svd_fwd(
@@ -65,8 +77,8 @@ def triton_small_svd_fwd(
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Launch register-resident Triton thin-SVD forward for tall A (B, M, N), N in 2..8.
 
-    Supports fp16/bf16/fp32/fp64 input A with fused upcast into compute_dtype and direct
-    store in A.dtype (zero extra tensor copies).
+    Supports fp16/bf16/fp32/fp64 input A with fused per-matrix max(|A|) pre-scaling,
+    upcast into compute_dtype, and direct store in A.dtype (zero extra tensor copies).
     """
     assert HAS_TRITON_SMALL and A.is_cuda, "Triton small-N forward requires CUDA + Triton."
     assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
@@ -164,7 +176,10 @@ def triton_small_svd_bwd(
     block_m: int = 128,
     gap_eps: Optional[float] = None,
 ) -> Tensor:
-    """Launch register-resident fused Triton thin-SVD backward for tall (B, M, N), N in 2..8."""
+    """Launch register-resident fused Triton thin-SVD backward for tall (B, M, N), N in 2..8.
+
+    Uses the overflow/underflow-proof factored sum-difference VJP (never squares S).
+    """
     assert HAS_TRITON_SMALL and U.is_cuda, "Triton small-N backward requires CUDA + Triton."
     B, M, N = U.shape
     if N not in SVD_BWD_KERNELS:
@@ -182,8 +197,9 @@ def triton_small_svd_bwd(
     dVh_c = dVh.contiguous() if has_dvh else Vh_c
 
     dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
-    _, s_min, default_gap = dtype_tolerances(compute_dtype)
-    eff_gap = default_gap if gap_eps is None else float(gap_eps)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
+    eff_gap = -1.0 if gap_eps is None else float(gap_eps)
 
     SVD_BWD_KERNELS[N][(B,)](
         U_c,
@@ -200,7 +216,8 @@ def triton_small_svd_bwd(
         HAS_DVH=has_dvh,
         DTYPE=_tl_dtype(compute_dtype),
         GAP_EPS=eff_gap,
-        S_MIN=s_min,
+        RTOL=default_rtol,
+        S_MIN=s_abs_min,
     )
     return dA
 
@@ -213,8 +230,8 @@ def triton_small_polar_bwd(
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 128,
 ) -> Tensor:
-    """Launch singularity-free Triton Polar backward (Q = U V^T) for tall (B, M, N), N in 2..8."""
-    assert HAS_TRITON_SMALL and U.is_cuda, "Triton Polar backward requires CUDA + Triton."
+    """Launch scale-invariant singularity-free Triton Polar backward (Q = U V^T) for tall (B, M, N), N in 2..8."""
+    assert HAS_TRITON_SMALL and U.is_cuda, "Triton small-N Polar backward requires CUDA + Triton."
     B, M, N = U.shape
     if N not in POLAR_BWD_KERNELS:
         raise ValueError(f"Register-resident Polar backward supports N=2..8, got N={N}")
@@ -225,7 +242,8 @@ def triton_small_polar_bwd(
     dQ_c = dQ.contiguous()
     dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
 
-    _, s_min, _ = dtype_tolerances(compute_dtype)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
     POLAR_BWD_KERNELS[N][(B,)](
         U_c,
         S_c,
@@ -235,6 +253,7 @@ def triton_small_polar_bwd(
         M,
         BLOCK_M=block_m,
         DTYPE=_tl_dtype(compute_dtype),
-        S_MIN=s_min,
+        RTOL=default_rtol,
+        S_MIN=s_abs_min,
     )
     return dA

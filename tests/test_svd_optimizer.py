@@ -178,7 +178,16 @@ def test_byte_memmap_and_resumable_sweep_runner(tmp_path):
 
 @pytest.mark.parametrize(
     "mode",
-    ["muon_ns5", "polar_express", "polar_svd", "spectral_clip", "spectral_power", "block_svd_polar"],
+    [
+        "muon_ns5",
+        "polar_express",
+        "spectral_express",
+        "spectral_rational",
+        "polar_svd",
+        "spectral_clip",
+        "spectral_power",
+        "block_svd_polar",
+    ],
 )
 def test_shape_batched_matches_unbatched_directions(mode):
     """Shape-batched fast path must match per-matrix compute_spectral_direction accurately."""
@@ -186,15 +195,52 @@ def test_shape_batched_matches_unbatched_directions(mode):
 
     torch.manual_seed(77)
     X = torch.randn((4, 32, 16), dtype=torch.float32)
-    batched = compute_spectral_direction_batched(X, mode=mode, block_n=8, spectral_tau=0.05, spectral_gamma=0.25)
+    gamma = -0.10 if mode in ("spectral_express", "spectral_rational") else 0.25
+    batched = compute_spectral_direction_batched(X, mode=mode, ns_steps=6, block_n=8, spectral_tau=0.05, spectral_gamma=gamma)
     unbatched = torch.stack(
         [
-            compute_spectral_direction(X[i], mode=mode, block_n=8, spectral_tau=0.05, spectral_gamma=0.25, svd_method="torch")
+            compute_spectral_direction(X[i], mode=mode, ns_steps=6, block_n=8, spectral_tau=0.05, spectral_gamma=gamma, svd_method="torch")
             for i in range(4)
         ],
         dim=0,
     )
     max_diff = (batched - unbatched).abs().max().item()
     assert max_diff < 5e-4, f"Mode {mode} batched vs unbatched mismatch: {max_diff:.2e}"
+
+
+def test_fast_inverse_spectral_whitening_accuracy_and_cached_steps():
+    """spectral_express, spectral_rational, and cached_spec_pow must accurately match exact U S^{-0.10} V^T."""
+    from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer, compute_spectral_direction_batched
+
+    torch.manual_seed(2026)
+    U0, _ = torch.linalg.qr(torch.randn((4, 64, 32), dtype=torch.float32))
+    V0, _ = torch.linalg.qr(torch.randn((4, 32, 32), dtype=torch.float32))
+    s0 = torch.logspace(0.0, -2.5, 32, dtype=torch.float32).unsqueeze(0).expand(4, 32)
+    X = torch.bmm(U0 * s0.unsqueeze(1), V0.transpose(1, 2))
+
+    exact = compute_spectral_direction_batched(X, mode="spectral_power", spectral_gamma=-0.10)
+    se = compute_spectral_direction_batched(X, mode="spectral_express", ns_steps=6, spectral_gamma=-0.10)
+    sr = compute_spectral_direction_batched(X, mode="spectral_rational", rational_poles=6, spectral_gamma=-0.10)
+
+    def _cos(a, b):
+        return float(((a * b).sum(dim=(1, 2)) / (a.flatten(1).norm(dim=-1) * b.flatten(1).norm(dim=-1))).mean().item())
+
+    assert _cos(se, exact) > 0.998, f"spectral_express cos too low: {_cos(se, exact):.5f}"
+    assert _cos(sr, exact) > 0.999, f"spectral_rational cos too low: {_cos(sr, exact):.5f}"
+
+    # Verify cached_spec_pow executes multi-step refresh + 2-GEMM reuse cleanly on TextLM
+    model = build_text_lm("tiny_cpu", seed=42, max_seq_len=32)
+    opt = SVDTextOptimizer.from_model(model, mode="cached_spec_pow", lr=3e-3, spectral_gamma=-0.10, refresh_interval=4)
+    for step in range(6):
+        x = torch.randint(0, 256, (2, 16))
+        y = torch.randint(0, 256, (2, 16))
+        opt.zero_grad(set_to_none=True)
+        _, loss = model(x, targets=y)
+        loss.backward()
+        opt.step()
+    assert len(opt._bucket_v_cache) > 0
+    assert opt._svd_step_count == 6
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+
 
 

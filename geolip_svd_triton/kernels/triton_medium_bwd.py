@@ -27,7 +27,7 @@ import torch
 from torch import Tensor
 
 from ..hardware import ieee_fp32_matmul
-from .triton_small import dtype_tolerances
+from .triton_small import dtype_tolerances, scale_floor_abs
 
 HAS_TRITON_MEDIUM_BWD = False
 _tiled_polar_bwd_fp32_kernel = None
@@ -50,9 +50,10 @@ try:
         N,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Single-kernel IEEE-FP32 fused Polar backward for tall (B, M, N), N in 9..32."""
+        """Single-kernel IEEE-FP32 fused scale-invariant Polar backward for tall (B, M, N), N in 2..64."""
         bid = tl.program_id(0).to(tl.int64)
         base_mn = bid * M * N
         base_nn = bid * N * N
@@ -63,7 +64,7 @@ try:
         nn_mask = n_mask[:, None] & n_mask[None, :]
 
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float32)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
         Vt = tl.load(
@@ -72,6 +73,12 @@ try:
             other=0.0,
         ).to(tl.float32)
         V = tl.trans(Vt)
+
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        scale_ok = s_max > s_min_c
+        t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        half_t = 0.5 * t_floor
 
         # Pass 1: P = U^T @ dQ  (BLOCK_N x BLOCK_N), exact zero outside [0:N, 0:N]
         P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
@@ -83,11 +90,14 @@ try:
             dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
             P = tl.dot(tl.trans(U_t), dQ_t, acc=P, input_precision="ieee")
 
-        # Register-resident singularity-free Polar coupling (0 HBM traffic)
+        # Register-resident scale-invariant singularity-free Polar coupling (0 HBM traffic)
         B_mat = tl.dot(P, V, input_precision="ieee")
-        s_sum = tl.maximum(S[:, None] + S[None, :], S_MIN)
-        K_pol = (B_mat - tl.trans(B_mat)) / s_sum
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
+        half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        K_pol = (B_mat - tl.trans(B_mat)) * r_sum
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
         W_pol = tl.dot(M_pol, Vt, input_precision="ieee")
         Z_pol = tl.dot(V * inv_s[None, :], Vt, input_precision="ieee")
@@ -120,9 +130,10 @@ try:
         HAS_DS: tl.constexpr,
         HAS_DVH: tl.constexpr,
         GAP_EPS: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Single-kernel IEEE-FP32 fused thin-SVD backward for tall (B, M, N), N in 9..32."""
+        """Single-kernel IEEE-FP32 factored sum-difference thin-SVD backward for tall (B, M, N), N in 2..64."""
         bid = tl.program_id(0).to(tl.int64)
         base_mn = bid * M * N
         base_nn = bid * N * N
@@ -135,9 +146,7 @@ try:
         off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
 
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float32)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
         zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-        one_2d = tl.full([BLOCK_N, BLOCK_N], 1.0, dtype=tl.float32)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
         Vt = tl.load(
@@ -145,17 +154,29 @@ try:
             mask=nn_mask,
             other=0.0,
         ).to(tl.float32)
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
 
-        # Skew-symmetric Lorentzian gap matrix F_ij = (s_j^2 - s_i^2) / ((s_j^2 - s_i^2)^2 + gap_eps^2)
-        s2 = S * S
-        diff = s2[None, :] - s2[:, None]
-        if GAP_EPS > 0.0:
-            F_mat = tl.where(off_mask, diff / (diff * diff + GAP_EPS * GAP_EPS), zero_2d)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
         else:
-            valid_gap = off_mask & (tl.abs(diff) > (S_MIN * S_MIN))
-            safe_diff = tl.where(valid_gap, diff, one_2d)
-            F_mat = tl.where(valid_gap, one_2d / safe_diff, zero_2d)
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float32)), s_min_c)
+        half_t = 0.5 * t_floor
+
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+
+        # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
+        s_diff = S[None, :] - S[:, None]
+        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+
+        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
@@ -172,7 +193,9 @@ try:
                 U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
-            K = K + (F_mat * (C_U - tl.trans(C_U))) * S[None, :]
+            A_skew = C_U - tl.trans(C_U)
+        else:
+            A_skew = zero_2d
 
         if HAS_DVH:
             dVt = tl.load(
@@ -180,9 +203,12 @@ try:
                 mask=nn_mask,
                 other=0.0,
             ).to(tl.float32)
-            # C_V = V^T @ dV = Vh @ dVh^T
             C_V = tl.dot(Vt, tl.trans(dVt), input_precision="ieee")
-            K = K + S[:, None] * (F_mat * (C_V - tl.trans(C_V)))
+            B_skew = C_V - tl.trans(C_V)
+        else:
+            B_skew = zero_2d
+
+        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
             M_eff = K - C_U * inv_s[None, :]
@@ -216,9 +242,10 @@ try:
         N,
         BLOCK_N: tl.constexpr,
         DTYPE: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Fused N x N Polar coupling kernel (fp32 or fp64, N <= 64): B -> M_pol & inv_s."""
+        """Fused N x N scale-invariant Polar coupling kernel (fp32 or fp64, N <= 64): B -> M_pol & inv_s."""
         bid = tl.program_id(0).to(tl.int64)
         base_nn = bid * N * N
         base_n = bid * N
@@ -229,14 +256,23 @@ try:
         nn_idx = base_nn + n_offs[:, None] * N + n_offs[None, :]
 
         zero_1d = tl.zeros([BLOCK_N], dtype=DTYPE)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=DTYPE)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=DTYPE)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(DTYPE)
         B_mat = tl.load(B_ptr + nn_idx, mask=nn_mask, other=0.0).to(DTYPE)
 
-        s_sum = tl.maximum(S[:, None] + S[None, :], S_MIN)
-        K_pol = (B_mat - tl.trans(B_mat)) / s_sum
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        half_t = 0.5 * t_floor
+
+        half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        K_pol = (B_mat - tl.trans(B_mat)) * r_sum
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
 
         tl.store(M_pol_ptr + nn_idx, M_pol, mask=nn_mask)
@@ -258,9 +294,10 @@ try:
         HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr,
         GAP_EPS: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Fused N x N thin-SVD coupling kernel (fp32 or fp64, N <= 64): builds M_eff & Z=inv_s*Vh."""
+        """Fused N x N factored sum-difference thin-SVD coupling kernel (fp32 or fp64, N <= 64)."""
         bid = tl.program_id(0).to(tl.int64)
         base_nn = bid * N * N
         base_n = bid * N
@@ -273,21 +310,30 @@ try:
         off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
 
         zero_1d = tl.zeros([BLOCK_N], dtype=DTYPE)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=DTYPE)
         zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=DTYPE)
-        one_2d = tl.full([BLOCK_N, BLOCK_N], 1.0, dtype=DTYPE)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(DTYPE)
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
-
-        s2 = S * S
-        diff = s2[None, :] - s2[:, None]
-        if GAP_EPS > 0.0:
-            F_mat = tl.where(off_mask, diff / (diff * diff + GAP_EPS * GAP_EPS), zero_2d)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
         else:
-            valid_gap = off_mask & (tl.abs(diff) > (S_MIN * S_MIN))
-            safe_diff = tl.where(valid_gap, diff, one_2d)
-            F_mat = tl.where(valid_gap, one_2d / safe_diff, zero_2d)
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
+        half_t = 0.5 * t_floor
+
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+
+        s_diff = S[None, :] - S[:, None]
+        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+
+        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(DTYPE)
@@ -297,11 +343,17 @@ try:
 
         if HAS_DU:
             C_U = tl.load(CU_ptr + nn_idx, mask=nn_mask, other=0.0).to(DTYPE)
-            K = K + (F_mat * (C_U - tl.trans(C_U))) * S[None, :]
+            A_skew = C_U - tl.trans(C_U)
+        else:
+            A_skew = zero_2d
 
         if HAS_DVH:
             C_V = tl.load(CV_ptr + nn_idx, mask=nn_mask, other=0.0).to(DTYPE)
-            K = K + S[:, None] * (F_mat * (C_V - tl.trans(C_V)))
+            B_skew = C_V - tl.trans(C_V)
+        else:
+            B_skew = zero_2d
+
+        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
             M_eff = K - C_U * inv_s[None, :]
@@ -324,9 +376,10 @@ try:
         N,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Single-kernel IEEE-FP64 DMMA fused Polar backward for tall (B, M, N), N in 9..32."""
+        """Single-kernel IEEE-FP64 DMMA scale-invariant Polar backward for tall (B, M, N), N in 2..32."""
         bid = tl.program_id(0).to(tl.int64)
         base_mn = bid * M * N
         base_nn = bid * N * N
@@ -337,7 +390,7 @@ try:
         nn_mask = n_mask[:, None] & n_mask[None, :]
 
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float64)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
         Vt = tl.load(
@@ -346,6 +399,12 @@ try:
             other=0.0,
         ).to(tl.float64)
         V = tl.trans(Vt)
+
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        scale_ok = s_max > s_min_c
+        t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        half_t = 0.5 * t_floor
 
         P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
         for m0 in range(0, M, BLOCK_M):
@@ -357,9 +416,12 @@ try:
             P = tl.dot(tl.trans(U_t), dQ_t, acc=P)
 
         B_mat = tl.dot(P, V)
-        s_sum = tl.maximum(S[:, None] + S[None, :], S_MIN)
-        K_pol = (B_mat - tl.trans(B_mat)) / s_sum
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
+        half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        K_pol = (B_mat - tl.trans(B_mat)) * r_sum
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
         W_pol = tl.dot(M_pol, Vt)
         Z_pol = tl.dot(V * inv_s[None, :], Vt)
@@ -391,9 +453,10 @@ try:
         HAS_DS: tl.constexpr,
         HAS_DVH: tl.constexpr,
         GAP_EPS: tl.constexpr,
+        RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
     ):
-        """Single-kernel IEEE-FP64 DMMA fused thin-SVD backward for tall (B, M, N), N in 9..32."""
+        """Single-kernel IEEE-FP64 DMMA factored sum-difference thin-SVD backward for tall (B, M, N), N in 2..32."""
         bid = tl.program_id(0).to(tl.int64)
         base_mn = bid * M * N
         base_nn = bid * N * N
@@ -406,9 +469,7 @@ try:
         off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
 
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
-        one_1d = tl.full([BLOCK_N], 1.0, dtype=tl.float64)
         zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-        one_2d = tl.full([BLOCK_N, BLOCK_N], 1.0, dtype=tl.float64)
 
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
         Vt = tl.load(
@@ -416,16 +477,28 @@ try:
             mask=nn_mask,
             other=0.0,
         ).to(tl.float64)
-        inv_s = tl.where(n_mask & (S > S_MIN), one_1d / tl.maximum(S, S_MIN), zero_1d)
 
-        s2 = S * S
-        diff = s2[None, :] - s2[:, None]
-        if GAP_EPS > 0.0:
-            F_mat = tl.where(off_mask, diff / (diff * diff + GAP_EPS * GAP_EPS), zero_2d)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
         else:
-            valid_gap = off_mask & (tl.abs(diff) > (S_MIN * S_MIN))
-            safe_diff = tl.where(valid_gap, diff, one_2d)
-            F_mat = tl.where(valid_gap, one_2d / safe_diff, zero_2d)
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float64)), s_min_c)
+        half_t = 0.5 * t_floor
+
+        hs = tl.maximum(tl.abs(S), t_floor)
+        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+
+        s_diff = S[None, :] - S[:, None]
+        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+
+        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
@@ -442,7 +515,9 @@ try:
                 U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
-            K = K + (F_mat * (C_U - tl.trans(C_U))) * S[None, :]
+            A_skew = C_U - tl.trans(C_U)
+        else:
+            A_skew = zero_2d
 
         if HAS_DVH:
             dVt = tl.load(
@@ -451,7 +526,11 @@ try:
                 other=0.0,
             ).to(tl.float64)
             C_V = tl.dot(Vt, tl.trans(dVt))
-            K = K + S[:, None] * (F_mat * (C_V - tl.trans(C_V)))
+            B_skew = C_V - tl.trans(C_V)
+        else:
+            B_skew = zero_2d
+
+        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
             M_eff = K - C_U * inv_s[None, :]
@@ -493,14 +572,15 @@ def triton_medium_polar_bwd(
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 64,
 ) -> Tensor:
-    """Fused Triton Polar backward for tall (B, M, N), N in 9..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
+    """Fused Triton Polar backward for tall (B, M, N), N in 2..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
     global _FP64_TILED_DOT_OK
     assert HAS_TRITON_MEDIUM_BWD and U.is_cuda, "Triton medium Polar backward requires CUDA + Triton."
     B, M, N = U.shape
     if not (2 <= N <= 64):
         raise ValueError(f"Triton medium Polar backward supports N in 2..64, got N={N}")
 
-    _, s_min, _ = dtype_tolerances(compute_dtype)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
 
     # Path 1A: Single-kernel 2D-tiled IEEE-FP32 Polar backward (N <= 64, 0 intermediate allocations!)
     if compute_dtype == torch.float32 and N <= 64:
@@ -522,7 +602,8 @@ def triton_medium_polar_bwd(
             N,
             BLOCK_M=eff_block_m,
             BLOCK_N=block_n,
-            S_MIN=s_min,
+            RTOL=default_rtol,
+            S_MIN=s_abs_min,
             num_warps=n_warps,
         )
         return dA
@@ -548,7 +629,8 @@ def triton_medium_polar_bwd(
                 N,
                 BLOCK_M=eff_block_m,
                 BLOCK_N=block_n,
-                S_MIN=s_min,
+                RTOL=default_rtol,
+                S_MIN=s_abs_min,
                 num_warps=n_warps,
             )
             _FP64_TILED_DOT_OK = True
@@ -582,7 +664,8 @@ def triton_medium_polar_bwd(
             N=N,
             BLOCK_N=block_n,
             DTYPE=tl_dt,
-            S_MIN=s_min,
+            RTOL=default_rtol,
+            S_MIN=s_abs_min,
             num_warps=n_warps,
         )
         W_pol = torch.bmm(M_pol, Vt_c)
@@ -603,15 +686,16 @@ def triton_medium_svd_bwd(
     block_m: int = 64,
     gap_eps: Optional[float] = None,
 ) -> Tensor:
-    """Fused Triton thin-SVD backward for tall (B, M, N), N in 9..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
+    """Fused Triton thin-SVD backward for tall (B, M, N), N in 2..64 (factored sum-difference VJP)."""
     global _FP64_TILED_DOT_OK
     assert HAS_TRITON_MEDIUM_BWD and U.is_cuda, "Triton medium SVD backward requires CUDA + Triton."
     B, M, N = U.shape
     if not (2 <= N <= 64):
         raise ValueError(f"Triton medium SVD backward supports N in 2..64, got N={N}")
 
-    _, s_min, default_gap = dtype_tolerances(compute_dtype)
-    eff_gap = default_gap if gap_eps is None else float(gap_eps)
+    _, _, default_rtol = dtype_tolerances(compute_dtype)
+    s_abs_min = scale_floor_abs(compute_dtype)
+    eff_gap = -1.0 if gap_eps is None else float(gap_eps)
     has_du = dU is not None
     has_ds = dS is not None
     has_dvh = dVh is not None
@@ -644,7 +728,8 @@ def triton_medium_svd_bwd(
             HAS_DS=has_ds,
             HAS_DVH=has_dvh,
             GAP_EPS=eff_gap,
-            S_MIN=s_min,
+            RTOL=default_rtol,
+            S_MIN=s_abs_min,
             num_warps=n_warps,
         )
         return dA
@@ -678,7 +763,8 @@ def triton_medium_svd_bwd(
                 HAS_DS=has_ds,
                 HAS_DVH=has_dvh,
                 GAP_EPS=eff_gap,
-                S_MIN=s_min,
+                RTOL=default_rtol,
+                S_MIN=s_abs_min,
                 num_warps=n_warps,
             )
             _FP64_TILED_DOT_OK = True
@@ -724,7 +810,8 @@ def triton_medium_svd_bwd(
             HAS_DVH=has_dvh,
             DTYPE=tl_dt,
             GAP_EPS=eff_gap,
-            S_MIN=s_min,
+            RTOL=default_rtol,
+            S_MIN=s_abs_min,
             num_warps=n_warps,
         )
         W = torch.bmm(M_eff, Vt_c)

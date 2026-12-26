@@ -21,32 +21,42 @@ try:
         dU_ptr, dS_ptr, dVh_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
-        DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, S_MIN: tl.constexpr,
+        DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 7; s_base = bid * 7; vh_base = bid * 49
-        # Load S and V = Vh^T into scalar registers.
+        # Load S and V = Vh^T into scalar registers; compute scale-relative floor t_floor.
         s0 = tl.load(S_ptr + s_base + 0).to(DTYPE)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         ds0 = tl.zeros([], dtype=DTYPE)
         s1 = tl.load(S_ptr + s_base + 1).to(DTYPE)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         ds1 = tl.zeros([], dtype=DTYPE)
         s2 = tl.load(S_ptr + s_base + 2).to(DTYPE)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         ds2 = tl.zeros([], dtype=DTYPE)
         s3 = tl.load(S_ptr + s_base + 3).to(DTYPE)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         ds3 = tl.zeros([], dtype=DTYPE)
         s4 = tl.load(S_ptr + s_base + 4).to(DTYPE)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
         ds4 = tl.zeros([], dtype=DTYPE)
         s5 = tl.load(S_ptr + s_base + 5).to(DTYPE)
-        inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
         ds5 = tl.zeros([], dtype=DTYPE)
         s6 = tl.load(S_ptr + s_base + 6).to(DTYPE)
-        inv_s6 = tl.where(s6 > S_MIN, 1.0 / s6, 0.0)
         ds6 = tl.zeros([], dtype=DTYPE)
+        s_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4), s5), s6)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
+        else:
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
+        half_t = 0.5 * t_floor
+        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
+        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        hs6 = tl.maximum(tl.abs(s6), t_floor); inv_s6 = tl.where(scale_ok, (s6 / hs6) / hs6, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -229,139 +239,222 @@ try:
                 cu4_0 += tl.sum(u4 * du0); cu4_1 += tl.sum(u4 * du1); cu4_2 += tl.sum(u4 * du2); cu4_3 += tl.sum(u4 * du3); cu4_4 += tl.sum(u4 * du4); cu4_5 += tl.sum(u4 * du5); cu4_6 += tl.sum(u4 * du6)
                 cu5_0 += tl.sum(u5 * du0); cu5_1 += tl.sum(u5 * du1); cu5_2 += tl.sum(u5 * du2); cu5_3 += tl.sum(u5 * du3); cu5_4 += tl.sum(u5 * du4); cu5_5 += tl.sum(u5 * du5); cu5_6 += tl.sum(u5 * du6)
                 cu6_0 += tl.sum(u6 * du0); cu6_1 += tl.sum(u6 * du1); cu6_2 += tl.sum(u6 * du2); cu6_3 += tl.sum(u6 * du3); cu6_4 += tl.sum(u6 * du4); cu6_5 += tl.sum(u6 * du5); cu6_6 += tl.sum(u6 * du6)
-        # Form M_eff = K - C_U @ S^{-1} (Lorentzian gap broadening).
-        gap_eps2 = GAP_EPS * GAP_EPS
+        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
         me0_0 = ds0 - cu0_0 * inv_s0
-        diff = s1 * s1 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_1 - cu1_0) * s1 + s0 * av0_1)
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_1 = k_ij - cu0_1 * inv_s1
-        diff = s2 * s2 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_2 - cu2_0) * s2 + s0 * av0_2)
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_2 = k_ij - cu0_2 * inv_s2
-        diff = s3 * s3 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_3 - cu3_0) * s3 + s0 * av0_3)
+        a_ij = cu0_3 - cu3_0; b_ij = av0_3
+        sd = s3 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_3 = k_ij - cu0_3 * inv_s3
-        diff = s4 * s4 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_4 - cu4_0) * s4 + s0 * av0_4)
+        a_ij = cu0_4 - cu4_0; b_ij = av0_4
+        sd = s4 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_4 = k_ij - cu0_4 * inv_s4
-        diff = s5 * s5 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_5 - cu5_0) * s5 + s0 * av0_5)
+        a_ij = cu0_5 - cu5_0; b_ij = av0_5
+        sd = s5 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_5 = k_ij - cu0_5 * inv_s5
-        diff = s6 * s6 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_6 - cu6_0) * s6 + s0 * av0_6)
+        a_ij = cu0_6 - cu6_0; b_ij = av0_6
+        sd = s6 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_6 = k_ij - cu0_6 * inv_s6
-        diff = s0 * s0 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_0 - cu0_1) * s0 + s1 * (-av0_1))
+        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
+        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        diff = s2 * s2 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_2 - cu2_1) * s2 + s1 * av1_2)
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_2 = k_ij - cu1_2 * inv_s2
-        diff = s3 * s3 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_3 - cu3_1) * s3 + s1 * av1_3)
+        a_ij = cu1_3 - cu3_1; b_ij = av1_3
+        sd = s3 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_3 = k_ij - cu1_3 * inv_s3
-        diff = s4 * s4 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_4 - cu4_1) * s4 + s1 * av1_4)
+        a_ij = cu1_4 - cu4_1; b_ij = av1_4
+        sd = s4 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_4 = k_ij - cu1_4 * inv_s4
-        diff = s5 * s5 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_5 - cu5_1) * s5 + s1 * av1_5)
+        a_ij = cu1_5 - cu5_1; b_ij = av1_5
+        sd = s5 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_5 = k_ij - cu1_5 * inv_s5
-        diff = s6 * s6 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_6 - cu6_1) * s6 + s1 * av1_6)
+        a_ij = cu1_6 - cu6_1; b_ij = av1_6
+        sd = s6 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_6 = k_ij - cu1_6 * inv_s6
-        diff = s0 * s0 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_0 - cu0_2) * s0 + s2 * (-av0_2))
+        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
+        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_0 = k_ij - cu2_0 * inv_s0
-        diff = s1 * s1 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_1 - cu1_2) * s1 + s2 * (-av1_2))
+        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
+        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
-        diff = s3 * s3 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_3 - cu3_2) * s3 + s2 * av2_3)
+        a_ij = cu2_3 - cu3_2; b_ij = av2_3
+        sd = s3 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_3 = k_ij - cu2_3 * inv_s3
-        diff = s4 * s4 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_4 - cu4_2) * s4 + s2 * av2_4)
+        a_ij = cu2_4 - cu4_2; b_ij = av2_4
+        sd = s4 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_4 = k_ij - cu2_4 * inv_s4
-        diff = s5 * s5 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_5 - cu5_2) * s5 + s2 * av2_5)
+        a_ij = cu2_5 - cu5_2; b_ij = av2_5
+        sd = s5 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_5 = k_ij - cu2_5 * inv_s5
-        diff = s6 * s6 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_6 - cu6_2) * s6 + s2 * av2_6)
+        a_ij = cu2_6 - cu6_2; b_ij = av2_6
+        sd = s6 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_6 = k_ij - cu2_6 * inv_s6
-        diff = s0 * s0 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_0 - cu0_3) * s0 + s3 * (-av0_3))
+        a_ij = cu3_0 - cu0_3; b_ij = (-av0_3)
+        sd = s0 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_0 = k_ij - cu3_0 * inv_s0
-        diff = s1 * s1 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_1 - cu1_3) * s1 + s3 * (-av1_3))
+        a_ij = cu3_1 - cu1_3; b_ij = (-av1_3)
+        sd = s1 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_1 = k_ij - cu3_1 * inv_s1
-        diff = s2 * s2 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_2 - cu2_3) * s2 + s3 * (-av2_3))
+        a_ij = cu3_2 - cu2_3; b_ij = (-av2_3)
+        sd = s2 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_2 = k_ij - cu3_2 * inv_s2
         me3_3 = ds3 - cu3_3 * inv_s3
-        diff = s4 * s4 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_4 - cu4_3) * s4 + s3 * av3_4)
+        a_ij = cu3_4 - cu4_3; b_ij = av3_4
+        sd = s4 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_4 = k_ij - cu3_4 * inv_s4
-        diff = s5 * s5 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_5 - cu5_3) * s5 + s3 * av3_5)
+        a_ij = cu3_5 - cu5_3; b_ij = av3_5
+        sd = s5 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_5 = k_ij - cu3_5 * inv_s5
-        diff = s6 * s6 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_6 - cu6_3) * s6 + s3 * av3_6)
+        a_ij = cu3_6 - cu6_3; b_ij = av3_6
+        sd = s6 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_6 = k_ij - cu3_6 * inv_s6
-        diff = s0 * s0 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_0 - cu0_4) * s0 + s4 * (-av0_4))
+        a_ij = cu4_0 - cu0_4; b_ij = (-av0_4)
+        sd = s0 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_0 = k_ij - cu4_0 * inv_s0
-        diff = s1 * s1 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_1 - cu1_4) * s1 + s4 * (-av1_4))
+        a_ij = cu4_1 - cu1_4; b_ij = (-av1_4)
+        sd = s1 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_1 = k_ij - cu4_1 * inv_s1
-        diff = s2 * s2 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_2 - cu2_4) * s2 + s4 * (-av2_4))
+        a_ij = cu4_2 - cu2_4; b_ij = (-av2_4)
+        sd = s2 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_2 = k_ij - cu4_2 * inv_s2
-        diff = s3 * s3 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_3 - cu3_4) * s3 + s4 * (-av3_4))
+        a_ij = cu4_3 - cu3_4; b_ij = (-av3_4)
+        sd = s3 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_3 = k_ij - cu4_3 * inv_s3
         me4_4 = ds4 - cu4_4 * inv_s4
-        diff = s5 * s5 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_5 - cu5_4) * s5 + s4 * av4_5)
+        a_ij = cu4_5 - cu5_4; b_ij = av4_5
+        sd = s5 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_5 = k_ij - cu4_5 * inv_s5
-        diff = s6 * s6 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_6 - cu6_4) * s6 + s4 * av4_6)
+        a_ij = cu4_6 - cu6_4; b_ij = av4_6
+        sd = s6 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_6 = k_ij - cu4_6 * inv_s6
-        diff = s0 * s0 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_0 - cu0_5) * s0 + s5 * (-av0_5))
+        a_ij = cu5_0 - cu0_5; b_ij = (-av0_5)
+        sd = s0 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_0 = k_ij - cu5_0 * inv_s0
-        diff = s1 * s1 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_1 - cu1_5) * s1 + s5 * (-av1_5))
+        a_ij = cu5_1 - cu1_5; b_ij = (-av1_5)
+        sd = s1 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_1 = k_ij - cu5_1 * inv_s1
-        diff = s2 * s2 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_2 - cu2_5) * s2 + s5 * (-av2_5))
+        a_ij = cu5_2 - cu2_5; b_ij = (-av2_5)
+        sd = s2 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_2 = k_ij - cu5_2 * inv_s2
-        diff = s3 * s3 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_3 - cu3_5) * s3 + s5 * (-av3_5))
+        a_ij = cu5_3 - cu3_5; b_ij = (-av3_5)
+        sd = s3 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_3 = k_ij - cu5_3 * inv_s3
-        diff = s4 * s4 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_4 - cu4_5) * s4 + s5 * (-av4_5))
+        a_ij = cu5_4 - cu4_5; b_ij = (-av4_5)
+        sd = s4 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_4 = k_ij - cu5_4 * inv_s4
         me5_5 = ds5 - cu5_5 * inv_s5
-        diff = s6 * s6 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_6 - cu6_5) * s6 + s5 * av5_6)
+        a_ij = cu5_6 - cu6_5; b_ij = av5_6
+        sd = s6 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_6 = k_ij - cu5_6 * inv_s6
-        diff = s0 * s0 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_0 - cu0_6) * s0 + s6 * (-av0_6))
+        a_ij = cu6_0 - cu0_6; b_ij = (-av0_6)
+        sd = s0 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_0 = k_ij - cu6_0 * inv_s0
-        diff = s1 * s1 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_1 - cu1_6) * s1 + s6 * (-av1_6))
+        a_ij = cu6_1 - cu1_6; b_ij = (-av1_6)
+        sd = s1 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_1 = k_ij - cu6_1 * inv_s1
-        diff = s2 * s2 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_2 - cu2_6) * s2 + s6 * (-av2_6))
+        a_ij = cu6_2 - cu2_6; b_ij = (-av2_6)
+        sd = s2 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_2 = k_ij - cu6_2 * inv_s2
-        diff = s3 * s3 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_3 - cu3_6) * s3 + s6 * (-av3_6))
+        a_ij = cu6_3 - cu3_6; b_ij = (-av3_6)
+        sd = s3 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_3 = k_ij - cu6_3 * inv_s3
-        diff = s4 * s4 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_4 - cu4_6) * s4 + s6 * (-av4_6))
+        a_ij = cu6_4 - cu4_6; b_ij = (-av4_6)
+        sd = s4 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_4 = k_ij - cu6_4 * inv_s4
-        diff = s5 * s5 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_5 - cu5_6) * s5 + s6 * (-av5_6))
+        a_ij = cu6_5 - cu5_6; b_ij = (-av5_6)
+        sd = s5 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_5 = k_ij - cu6_5 * inv_s5
         me6_6 = ds6 - cu6_6 * inv_s6
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
@@ -515,25 +608,30 @@ try:
     def _polar7_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
-        DTYPE: tl.constexpr, S_MIN: tl.constexpr,
+        DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 7; s_base = bid * 7; vh_base = bid * 49
-        # Load S and V = Vh^T into scalar registers.
+        # Load S and V = Vh^T into scalar registers; scale-invariant half-sum floor.
         s0 = tl.load(S_ptr + s_base + 0).to(DTYPE)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         s1 = tl.load(S_ptr + s_base + 1).to(DTYPE)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         s2 = tl.load(S_ptr + s_base + 2).to(DTYPE)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         s3 = tl.load(S_ptr + s_base + 3).to(DTYPE)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         s4 = tl.load(S_ptr + s_base + 4).to(DTYPE)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
         s5 = tl.load(S_ptr + s_base + 5).to(DTYPE)
-        inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
         s6 = tl.load(S_ptr + s_base + 6).to(DTYPE)
-        inv_s6 = tl.where(s6 > S_MIN, 1.0 / s6, 0.0)
+        s_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4), s5), s6)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        half_t = 0.5 * t_floor
+        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
+        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        hs6 = tl.maximum(tl.abs(s6), t_floor); inv_s6 = tl.where(scale_ok, (s6 / hs6) / hs6, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 7).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 14).to(DTYPE)
@@ -664,97 +762,97 @@ try:
         b6_4 = p6_0 * v0_4 + p6_1 * v1_4 + p6_2 * v2_4 + p6_3 * v3_4 + p6_4 * v4_4 + p6_5 * v5_4 + p6_6 * v6_4
         b6_5 = p6_0 * v0_5 + p6_1 * v1_5 + p6_2 * v2_5 + p6_3 * v3_5 + p6_4 * v4_5 + p6_5 * v5_5 + p6_6 * v6_5
         b6_6 = p6_0 * v0_6 + p6_1 * v1_6 + p6_2 * v2_6 + p6_3 * v3_6 + p6_4 * v4_6 + p6_5 * v5_6 + p6_6 * v6_6
-        # M_pol[i, j] = (B[i,j] - B[j,i]) / max(s_i + s_j, S_MIN) - B[i,j] * inv_s_j.
+        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
         mp0_0 = -b0_0 * inv_s0
-        denom = tl.maximum(s0 + s1, S_MIN)
-        mp0_1 = (b0_1 - b1_0) / denom - b0_1 * inv_s1
-        denom = tl.maximum(s0 + s2, S_MIN)
-        mp0_2 = (b0_2 - b2_0) / denom - b0_2 * inv_s2
-        denom = tl.maximum(s0 + s3, S_MIN)
-        mp0_3 = (b0_3 - b3_0) / denom - b0_3 * inv_s3
-        denom = tl.maximum(s0 + s4, S_MIN)
-        mp0_4 = (b0_4 - b4_0) / denom - b0_4 * inv_s4
-        denom = tl.maximum(s0 + s5, S_MIN)
-        mp0_5 = (b0_5 - b5_0) / denom - b0_5 * inv_s5
-        denom = tl.maximum(s0 + s6, S_MIN)
-        mp0_6 = (b0_6 - b6_0) / denom - b0_6 * inv_s6
-        denom = tl.maximum(s1 + s0, S_MIN)
-        mp1_0 = (b1_0 - b0_1) / denom - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
+        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
+        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_3 = (b0_3 - b3_0) * r_s - b0_3 * inv_s3
+        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_4 = (b0_4 - b4_0) * r_s - b0_4 * inv_s4
+        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_5 = (b0_5 - b5_0) * r_s - b0_5 * inv_s5
+        sh = 0.5 * s0 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_6 = (b0_6 - b6_0) * r_s - b0_6 * inv_s6
+        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        denom = tl.maximum(s1 + s2, S_MIN)
-        mp1_2 = (b1_2 - b2_1) / denom - b1_2 * inv_s2
-        denom = tl.maximum(s1 + s3, S_MIN)
-        mp1_3 = (b1_3 - b3_1) / denom - b1_3 * inv_s3
-        denom = tl.maximum(s1 + s4, S_MIN)
-        mp1_4 = (b1_4 - b4_1) / denom - b1_4 * inv_s4
-        denom = tl.maximum(s1 + s5, S_MIN)
-        mp1_5 = (b1_5 - b5_1) / denom - b1_5 * inv_s5
-        denom = tl.maximum(s1 + s6, S_MIN)
-        mp1_6 = (b1_6 - b6_1) / denom - b1_6 * inv_s6
-        denom = tl.maximum(s2 + s0, S_MIN)
-        mp2_0 = (b2_0 - b0_2) / denom - b2_0 * inv_s0
-        denom = tl.maximum(s2 + s1, S_MIN)
-        mp2_1 = (b2_1 - b1_2) / denom - b2_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
+        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_3 = (b1_3 - b3_1) * r_s - b1_3 * inv_s3
+        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_4 = (b1_4 - b4_1) * r_s - b1_4 * inv_s4
+        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_5 = (b1_5 - b5_1) * r_s - b1_5 * inv_s5
+        sh = 0.5 * s1 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_6 = (b1_6 - b6_1) * r_s - b1_6 * inv_s6
+        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
+        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
-        denom = tl.maximum(s2 + s3, S_MIN)
-        mp2_3 = (b2_3 - b3_2) / denom - b2_3 * inv_s3
-        denom = tl.maximum(s2 + s4, S_MIN)
-        mp2_4 = (b2_4 - b4_2) / denom - b2_4 * inv_s4
-        denom = tl.maximum(s2 + s5, S_MIN)
-        mp2_5 = (b2_5 - b5_2) / denom - b2_5 * inv_s5
-        denom = tl.maximum(s2 + s6, S_MIN)
-        mp2_6 = (b2_6 - b6_2) / denom - b2_6 * inv_s6
-        denom = tl.maximum(s3 + s0, S_MIN)
-        mp3_0 = (b3_0 - b0_3) / denom - b3_0 * inv_s0
-        denom = tl.maximum(s3 + s1, S_MIN)
-        mp3_1 = (b3_1 - b1_3) / denom - b3_1 * inv_s1
-        denom = tl.maximum(s3 + s2, S_MIN)
-        mp3_2 = (b3_2 - b2_3) / denom - b3_2 * inv_s2
+        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_3 = (b2_3 - b3_2) * r_s - b2_3 * inv_s3
+        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_4 = (b2_4 - b4_2) * r_s - b2_4 * inv_s4
+        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_5 = (b2_5 - b5_2) * r_s - b2_5 * inv_s5
+        sh = 0.5 * s2 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_6 = (b2_6 - b6_2) * r_s - b2_6 * inv_s6
+        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_0 = (b3_0 - b0_3) * r_s - b3_0 * inv_s0
+        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_1 = (b3_1 - b1_3) * r_s - b3_1 * inv_s1
+        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_2 = (b3_2 - b2_3) * r_s - b3_2 * inv_s2
         mp3_3 = -b3_3 * inv_s3
-        denom = tl.maximum(s3 + s4, S_MIN)
-        mp3_4 = (b3_4 - b4_3) / denom - b3_4 * inv_s4
-        denom = tl.maximum(s3 + s5, S_MIN)
-        mp3_5 = (b3_5 - b5_3) / denom - b3_5 * inv_s5
-        denom = tl.maximum(s3 + s6, S_MIN)
-        mp3_6 = (b3_6 - b6_3) / denom - b3_6 * inv_s6
-        denom = tl.maximum(s4 + s0, S_MIN)
-        mp4_0 = (b4_0 - b0_4) / denom - b4_0 * inv_s0
-        denom = tl.maximum(s4 + s1, S_MIN)
-        mp4_1 = (b4_1 - b1_4) / denom - b4_1 * inv_s1
-        denom = tl.maximum(s4 + s2, S_MIN)
-        mp4_2 = (b4_2 - b2_4) / denom - b4_2 * inv_s2
-        denom = tl.maximum(s4 + s3, S_MIN)
-        mp4_3 = (b4_3 - b3_4) / denom - b4_3 * inv_s3
+        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_4 = (b3_4 - b4_3) * r_s - b3_4 * inv_s4
+        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_5 = (b3_5 - b5_3) * r_s - b3_5 * inv_s5
+        sh = 0.5 * s3 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_6 = (b3_6 - b6_3) * r_s - b3_6 * inv_s6
+        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_0 = (b4_0 - b0_4) * r_s - b4_0 * inv_s0
+        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_1 = (b4_1 - b1_4) * r_s - b4_1 * inv_s1
+        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_2 = (b4_2 - b2_4) * r_s - b4_2 * inv_s2
+        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_3 = (b4_3 - b3_4) * r_s - b4_3 * inv_s3
         mp4_4 = -b4_4 * inv_s4
-        denom = tl.maximum(s4 + s5, S_MIN)
-        mp4_5 = (b4_5 - b5_4) / denom - b4_5 * inv_s5
-        denom = tl.maximum(s4 + s6, S_MIN)
-        mp4_6 = (b4_6 - b6_4) / denom - b4_6 * inv_s6
-        denom = tl.maximum(s5 + s0, S_MIN)
-        mp5_0 = (b5_0 - b0_5) / denom - b5_0 * inv_s0
-        denom = tl.maximum(s5 + s1, S_MIN)
-        mp5_1 = (b5_1 - b1_5) / denom - b5_1 * inv_s1
-        denom = tl.maximum(s5 + s2, S_MIN)
-        mp5_2 = (b5_2 - b2_5) / denom - b5_2 * inv_s2
-        denom = tl.maximum(s5 + s3, S_MIN)
-        mp5_3 = (b5_3 - b3_5) / denom - b5_3 * inv_s3
-        denom = tl.maximum(s5 + s4, S_MIN)
-        mp5_4 = (b5_4 - b4_5) / denom - b5_4 * inv_s4
+        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_5 = (b4_5 - b5_4) * r_s - b4_5 * inv_s5
+        sh = 0.5 * s4 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_6 = (b4_6 - b6_4) * r_s - b4_6 * inv_s6
+        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_0 = (b5_0 - b0_5) * r_s - b5_0 * inv_s0
+        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_1 = (b5_1 - b1_5) * r_s - b5_1 * inv_s1
+        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_2 = (b5_2 - b2_5) * r_s - b5_2 * inv_s2
+        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_3 = (b5_3 - b3_5) * r_s - b5_3 * inv_s3
+        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_4 = (b5_4 - b4_5) * r_s - b5_4 * inv_s4
         mp5_5 = -b5_5 * inv_s5
-        denom = tl.maximum(s5 + s6, S_MIN)
-        mp5_6 = (b5_6 - b6_5) / denom - b5_6 * inv_s6
-        denom = tl.maximum(s6 + s0, S_MIN)
-        mp6_0 = (b6_0 - b0_6) / denom - b6_0 * inv_s0
-        denom = tl.maximum(s6 + s1, S_MIN)
-        mp6_1 = (b6_1 - b1_6) / denom - b6_1 * inv_s1
-        denom = tl.maximum(s6 + s2, S_MIN)
-        mp6_2 = (b6_2 - b2_6) / denom - b6_2 * inv_s2
-        denom = tl.maximum(s6 + s3, S_MIN)
-        mp6_3 = (b6_3 - b3_6) / denom - b6_3 * inv_s3
-        denom = tl.maximum(s6 + s4, S_MIN)
-        mp6_4 = (b6_4 - b4_6) / denom - b6_4 * inv_s4
-        denom = tl.maximum(s6 + s5, S_MIN)
-        mp6_5 = (b6_5 - b5_6) / denom - b6_5 * inv_s5
+        sh = 0.5 * s5 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_6 = (b5_6 - b6_5) * r_s - b5_6 * inv_s6
+        sh = 0.5 * s6 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_0 = (b6_0 - b0_6) * r_s - b6_0 * inv_s0
+        sh = 0.5 * s6 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_1 = (b6_1 - b1_6) * r_s - b6_1 * inv_s1
+        sh = 0.5 * s6 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_2 = (b6_2 - b2_6) * r_s - b6_2 * inv_s2
+        sh = 0.5 * s6 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_3 = (b6_3 - b3_6) * r_s - b6_3 * inv_s3
+        sh = 0.5 * s6 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_4 = (b6_4 - b4_6) * r_s - b6_4 * inv_s4
+        sh = 0.5 * s6 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_5 = (b6_5 - b5_6) * r_s - b6_5 * inv_s5
         mp6_6 = -b6_6 * inv_s6
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2 + mp0_3 * v0_3 + mp0_4 * v0_4 + mp0_5 * v0_5 + mp0_6 * v0_6
@@ -893,35 +991,45 @@ try:
         dU_ptr, dS_ptr, dVh_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
-        DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, S_MIN: tl.constexpr,
+        DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 8; s_base = bid * 8; vh_base = bid * 64
-        # Load S and V = Vh^T into scalar registers.
+        # Load S and V = Vh^T into scalar registers; compute scale-relative floor t_floor.
         s0 = tl.load(S_ptr + s_base + 0).to(DTYPE)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         ds0 = tl.zeros([], dtype=DTYPE)
         s1 = tl.load(S_ptr + s_base + 1).to(DTYPE)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         ds1 = tl.zeros([], dtype=DTYPE)
         s2 = tl.load(S_ptr + s_base + 2).to(DTYPE)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         ds2 = tl.zeros([], dtype=DTYPE)
         s3 = tl.load(S_ptr + s_base + 3).to(DTYPE)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         ds3 = tl.zeros([], dtype=DTYPE)
         s4 = tl.load(S_ptr + s_base + 4).to(DTYPE)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
         ds4 = tl.zeros([], dtype=DTYPE)
         s5 = tl.load(S_ptr + s_base + 5).to(DTYPE)
-        inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
         ds5 = tl.zeros([], dtype=DTYPE)
         s6 = tl.load(S_ptr + s_base + 6).to(DTYPE)
-        inv_s6 = tl.where(s6 > S_MIN, 1.0 / s6, 0.0)
         ds6 = tl.zeros([], dtype=DTYPE)
         s7 = tl.load(S_ptr + s_base + 7).to(DTYPE)
-        inv_s7 = tl.where(s7 > S_MIN, 1.0 / s7, 0.0)
         ds7 = tl.zeros([], dtype=DTYPE)
+        s_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4), s5), s6), s7)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
+        else:
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
+        half_t = 0.5 * t_floor
+        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
+        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        hs6 = tl.maximum(tl.abs(s6), t_floor); inv_s6 = tl.where(scale_ok, (s6 / hs6) / hs6, 0.0)
+        hs7 = tl.maximum(tl.abs(s7), t_floor); inv_s7 = tl.where(scale_ok, (s7 / hs7) / hs7, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -1153,182 +1261,293 @@ try:
                 cu5_0 += tl.sum(u5 * du0); cu5_1 += tl.sum(u5 * du1); cu5_2 += tl.sum(u5 * du2); cu5_3 += tl.sum(u5 * du3); cu5_4 += tl.sum(u5 * du4); cu5_5 += tl.sum(u5 * du5); cu5_6 += tl.sum(u5 * du6); cu5_7 += tl.sum(u5 * du7)
                 cu6_0 += tl.sum(u6 * du0); cu6_1 += tl.sum(u6 * du1); cu6_2 += tl.sum(u6 * du2); cu6_3 += tl.sum(u6 * du3); cu6_4 += tl.sum(u6 * du4); cu6_5 += tl.sum(u6 * du5); cu6_6 += tl.sum(u6 * du6); cu6_7 += tl.sum(u6 * du7)
                 cu7_0 += tl.sum(u7 * du0); cu7_1 += tl.sum(u7 * du1); cu7_2 += tl.sum(u7 * du2); cu7_3 += tl.sum(u7 * du3); cu7_4 += tl.sum(u7 * du4); cu7_5 += tl.sum(u7 * du5); cu7_6 += tl.sum(u7 * du6); cu7_7 += tl.sum(u7 * du7)
-        # Form M_eff = K - C_U @ S^{-1} (Lorentzian gap broadening).
-        gap_eps2 = GAP_EPS * GAP_EPS
+        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
         me0_0 = ds0 - cu0_0 * inv_s0
-        diff = s1 * s1 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_1 - cu1_0) * s1 + s0 * av0_1)
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_1 = k_ij - cu0_1 * inv_s1
-        diff = s2 * s2 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_2 - cu2_0) * s2 + s0 * av0_2)
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_2 = k_ij - cu0_2 * inv_s2
-        diff = s3 * s3 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_3 - cu3_0) * s3 + s0 * av0_3)
+        a_ij = cu0_3 - cu3_0; b_ij = av0_3
+        sd = s3 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_3 = k_ij - cu0_3 * inv_s3
-        diff = s4 * s4 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_4 - cu4_0) * s4 + s0 * av0_4)
+        a_ij = cu0_4 - cu4_0; b_ij = av0_4
+        sd = s4 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_4 = k_ij - cu0_4 * inv_s4
-        diff = s5 * s5 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_5 - cu5_0) * s5 + s0 * av0_5)
+        a_ij = cu0_5 - cu5_0; b_ij = av0_5
+        sd = s5 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_5 = k_ij - cu0_5 * inv_s5
-        diff = s6 * s6 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_6 - cu6_0) * s6 + s0 * av0_6)
+        a_ij = cu0_6 - cu6_0; b_ij = av0_6
+        sd = s6 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_6 = k_ij - cu0_6 * inv_s6
-        diff = s7 * s7 - s0 * s0; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu0_7 - cu7_0) * s7 + s0 * av0_7)
+        a_ij = cu0_7 - cu7_0; b_ij = av0_7
+        sd = s7 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me0_7 = k_ij - cu0_7 * inv_s7
-        diff = s0 * s0 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_0 - cu0_1) * s0 + s1 * (-av0_1))
+        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
+        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        diff = s2 * s2 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_2 - cu2_1) * s2 + s1 * av1_2)
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_2 = k_ij - cu1_2 * inv_s2
-        diff = s3 * s3 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_3 - cu3_1) * s3 + s1 * av1_3)
+        a_ij = cu1_3 - cu3_1; b_ij = av1_3
+        sd = s3 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_3 = k_ij - cu1_3 * inv_s3
-        diff = s4 * s4 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_4 - cu4_1) * s4 + s1 * av1_4)
+        a_ij = cu1_4 - cu4_1; b_ij = av1_4
+        sd = s4 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_4 = k_ij - cu1_4 * inv_s4
-        diff = s5 * s5 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_5 - cu5_1) * s5 + s1 * av1_5)
+        a_ij = cu1_5 - cu5_1; b_ij = av1_5
+        sd = s5 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_5 = k_ij - cu1_5 * inv_s5
-        diff = s6 * s6 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_6 - cu6_1) * s6 + s1 * av1_6)
+        a_ij = cu1_6 - cu6_1; b_ij = av1_6
+        sd = s6 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_6 = k_ij - cu1_6 * inv_s6
-        diff = s7 * s7 - s1 * s1; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu1_7 - cu7_1) * s7 + s1 * av1_7)
+        a_ij = cu1_7 - cu7_1; b_ij = av1_7
+        sd = s7 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me1_7 = k_ij - cu1_7 * inv_s7
-        diff = s0 * s0 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_0 - cu0_2) * s0 + s2 * (-av0_2))
+        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
+        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_0 = k_ij - cu2_0 * inv_s0
-        diff = s1 * s1 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_1 - cu1_2) * s1 + s2 * (-av1_2))
+        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
+        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
-        diff = s3 * s3 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_3 - cu3_2) * s3 + s2 * av2_3)
+        a_ij = cu2_3 - cu3_2; b_ij = av2_3
+        sd = s3 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_3 = k_ij - cu2_3 * inv_s3
-        diff = s4 * s4 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_4 - cu4_2) * s4 + s2 * av2_4)
+        a_ij = cu2_4 - cu4_2; b_ij = av2_4
+        sd = s4 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_4 = k_ij - cu2_4 * inv_s4
-        diff = s5 * s5 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_5 - cu5_2) * s5 + s2 * av2_5)
+        a_ij = cu2_5 - cu5_2; b_ij = av2_5
+        sd = s5 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_5 = k_ij - cu2_5 * inv_s5
-        diff = s6 * s6 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_6 - cu6_2) * s6 + s2 * av2_6)
+        a_ij = cu2_6 - cu6_2; b_ij = av2_6
+        sd = s6 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_6 = k_ij - cu2_6 * inv_s6
-        diff = s7 * s7 - s2 * s2; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu2_7 - cu7_2) * s7 + s2 * av2_7)
+        a_ij = cu2_7 - cu7_2; b_ij = av2_7
+        sd = s7 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me2_7 = k_ij - cu2_7 * inv_s7
-        diff = s0 * s0 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_0 - cu0_3) * s0 + s3 * (-av0_3))
+        a_ij = cu3_0 - cu0_3; b_ij = (-av0_3)
+        sd = s0 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_0 = k_ij - cu3_0 * inv_s0
-        diff = s1 * s1 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_1 - cu1_3) * s1 + s3 * (-av1_3))
+        a_ij = cu3_1 - cu1_3; b_ij = (-av1_3)
+        sd = s1 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_1 = k_ij - cu3_1 * inv_s1
-        diff = s2 * s2 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_2 - cu2_3) * s2 + s3 * (-av2_3))
+        a_ij = cu3_2 - cu2_3; b_ij = (-av2_3)
+        sd = s2 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_2 = k_ij - cu3_2 * inv_s2
         me3_3 = ds3 - cu3_3 * inv_s3
-        diff = s4 * s4 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_4 - cu4_3) * s4 + s3 * av3_4)
+        a_ij = cu3_4 - cu4_3; b_ij = av3_4
+        sd = s4 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_4 = k_ij - cu3_4 * inv_s4
-        diff = s5 * s5 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_5 - cu5_3) * s5 + s3 * av3_5)
+        a_ij = cu3_5 - cu5_3; b_ij = av3_5
+        sd = s5 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_5 = k_ij - cu3_5 * inv_s5
-        diff = s6 * s6 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_6 - cu6_3) * s6 + s3 * av3_6)
+        a_ij = cu3_6 - cu6_3; b_ij = av3_6
+        sd = s6 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_6 = k_ij - cu3_6 * inv_s6
-        diff = s7 * s7 - s3 * s3; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu3_7 - cu7_3) * s7 + s3 * av3_7)
+        a_ij = cu3_7 - cu7_3; b_ij = av3_7
+        sd = s7 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me3_7 = k_ij - cu3_7 * inv_s7
-        diff = s0 * s0 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_0 - cu0_4) * s0 + s4 * (-av0_4))
+        a_ij = cu4_0 - cu0_4; b_ij = (-av0_4)
+        sd = s0 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_0 = k_ij - cu4_0 * inv_s0
-        diff = s1 * s1 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_1 - cu1_4) * s1 + s4 * (-av1_4))
+        a_ij = cu4_1 - cu1_4; b_ij = (-av1_4)
+        sd = s1 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_1 = k_ij - cu4_1 * inv_s1
-        diff = s2 * s2 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_2 - cu2_4) * s2 + s4 * (-av2_4))
+        a_ij = cu4_2 - cu2_4; b_ij = (-av2_4)
+        sd = s2 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_2 = k_ij - cu4_2 * inv_s2
-        diff = s3 * s3 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_3 - cu3_4) * s3 + s4 * (-av3_4))
+        a_ij = cu4_3 - cu3_4; b_ij = (-av3_4)
+        sd = s3 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_3 = k_ij - cu4_3 * inv_s3
         me4_4 = ds4 - cu4_4 * inv_s4
-        diff = s5 * s5 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_5 - cu5_4) * s5 + s4 * av4_5)
+        a_ij = cu4_5 - cu5_4; b_ij = av4_5
+        sd = s5 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_5 = k_ij - cu4_5 * inv_s5
-        diff = s6 * s6 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_6 - cu6_4) * s6 + s4 * av4_6)
+        a_ij = cu4_6 - cu6_4; b_ij = av4_6
+        sd = s6 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_6 = k_ij - cu4_6 * inv_s6
-        diff = s7 * s7 - s4 * s4; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu4_7 - cu7_4) * s7 + s4 * av4_7)
+        a_ij = cu4_7 - cu7_4; b_ij = av4_7
+        sd = s7 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me4_7 = k_ij - cu4_7 * inv_s7
-        diff = s0 * s0 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_0 - cu0_5) * s0 + s5 * (-av0_5))
+        a_ij = cu5_0 - cu0_5; b_ij = (-av0_5)
+        sd = s0 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_0 = k_ij - cu5_0 * inv_s0
-        diff = s1 * s1 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_1 - cu1_5) * s1 + s5 * (-av1_5))
+        a_ij = cu5_1 - cu1_5; b_ij = (-av1_5)
+        sd = s1 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_1 = k_ij - cu5_1 * inv_s1
-        diff = s2 * s2 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_2 - cu2_5) * s2 + s5 * (-av2_5))
+        a_ij = cu5_2 - cu2_5; b_ij = (-av2_5)
+        sd = s2 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_2 = k_ij - cu5_2 * inv_s2
-        diff = s3 * s3 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_3 - cu3_5) * s3 + s5 * (-av3_5))
+        a_ij = cu5_3 - cu3_5; b_ij = (-av3_5)
+        sd = s3 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_3 = k_ij - cu5_3 * inv_s3
-        diff = s4 * s4 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_4 - cu4_5) * s4 + s5 * (-av4_5))
+        a_ij = cu5_4 - cu4_5; b_ij = (-av4_5)
+        sd = s4 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_4 = k_ij - cu5_4 * inv_s4
         me5_5 = ds5 - cu5_5 * inv_s5
-        diff = s6 * s6 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_6 - cu6_5) * s6 + s5 * av5_6)
+        a_ij = cu5_6 - cu6_5; b_ij = av5_6
+        sd = s6 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_6 = k_ij - cu5_6 * inv_s6
-        diff = s7 * s7 - s5 * s5; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu5_7 - cu7_5) * s7 + s5 * av5_7)
+        a_ij = cu5_7 - cu7_5; b_ij = av5_7
+        sd = s7 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me5_7 = k_ij - cu5_7 * inv_s7
-        diff = s0 * s0 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_0 - cu0_6) * s0 + s6 * (-av0_6))
+        a_ij = cu6_0 - cu0_6; b_ij = (-av0_6)
+        sd = s0 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_0 = k_ij - cu6_0 * inv_s0
-        diff = s1 * s1 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_1 - cu1_6) * s1 + s6 * (-av1_6))
+        a_ij = cu6_1 - cu1_6; b_ij = (-av1_6)
+        sd = s1 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_1 = k_ij - cu6_1 * inv_s1
-        diff = s2 * s2 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_2 - cu2_6) * s2 + s6 * (-av2_6))
+        a_ij = cu6_2 - cu2_6; b_ij = (-av2_6)
+        sd = s2 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_2 = k_ij - cu6_2 * inv_s2
-        diff = s3 * s3 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_3 - cu3_6) * s3 + s6 * (-av3_6))
+        a_ij = cu6_3 - cu3_6; b_ij = (-av3_6)
+        sd = s3 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_3 = k_ij - cu6_3 * inv_s3
-        diff = s4 * s4 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_4 - cu4_6) * s4 + s6 * (-av4_6))
+        a_ij = cu6_4 - cu4_6; b_ij = (-av4_6)
+        sd = s4 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_4 = k_ij - cu6_4 * inv_s4
-        diff = s5 * s5 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_5 - cu5_6) * s5 + s6 * (-av5_6))
+        a_ij = cu6_5 - cu5_6; b_ij = (-av5_6)
+        sd = s5 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_5 = k_ij - cu6_5 * inv_s5
         me6_6 = ds6 - cu6_6 * inv_s6
-        diff = s7 * s7 - s6 * s6; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu6_7 - cu7_6) * s7 + s6 * av6_7)
+        a_ij = cu6_7 - cu7_6; b_ij = av6_7
+        sd = s7 - s6; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s7 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me6_7 = k_ij - cu6_7 * inv_s7
-        diff = s0 * s0 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_0 - cu0_7) * s0 + s7 * (-av0_7))
+        a_ij = cu7_0 - cu0_7; b_ij = (-av0_7)
+        sd = s0 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s0 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_0 = k_ij - cu7_0 * inv_s0
-        diff = s1 * s1 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_1 - cu1_7) * s1 + s7 * (-av1_7))
+        a_ij = cu7_1 - cu1_7; b_ij = (-av1_7)
+        sd = s1 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_1 = k_ij - cu7_1 * inv_s1
-        diff = s2 * s2 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_2 - cu2_7) * s2 + s7 * (-av2_7))
+        a_ij = cu7_2 - cu2_7; b_ij = (-av2_7)
+        sd = s2 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_2 = k_ij - cu7_2 * inv_s2
-        diff = s3 * s3 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_3 - cu3_7) * s3 + s7 * (-av3_7))
+        a_ij = cu7_3 - cu3_7; b_ij = (-av3_7)
+        sd = s3 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_3 = k_ij - cu7_3 * inv_s3
-        diff = s4 * s4 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_4 - cu4_7) * s4 + s7 * (-av4_7))
+        a_ij = cu7_4 - cu4_7; b_ij = (-av4_7)
+        sd = s4 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_4 = k_ij - cu7_4 * inv_s4
-        diff = s5 * s5 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_5 - cu5_7) * s5 + s7 * (-av5_7))
+        a_ij = cu7_5 - cu5_7; b_ij = (-av5_7)
+        sd = s5 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_5 = k_ij - cu7_5 * inv_s5
-        diff = s6 * s6 - s7 * s7; f_ij = diff / (diff * diff + gap_eps2)
-        k_ij = f_ij * ((cu7_6 - cu6_7) * s6 + s7 * (-av6_7))
+        a_ij = cu7_6 - cu6_7; b_ij = (-av6_7)
+        sd = s6 - s7; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
+        sh = 0.5 * s6 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
         me7_6 = k_ij - cu7_6 * inv_s6
         me7_7 = ds7 - cu7_7 * inv_s7
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
@@ -1518,27 +1737,32 @@ try:
     def _polar8_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
-        DTYPE: tl.constexpr, S_MIN: tl.constexpr,
+        DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
     ):
-        bid = tl.program_id(0)
+        bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 8; s_base = bid * 8; vh_base = bid * 64
-        # Load S and V = Vh^T into scalar registers.
+        # Load S and V = Vh^T into scalar registers; scale-invariant half-sum floor.
         s0 = tl.load(S_ptr + s_base + 0).to(DTYPE)
-        inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         s1 = tl.load(S_ptr + s_base + 1).to(DTYPE)
-        inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         s2 = tl.load(S_ptr + s_base + 2).to(DTYPE)
-        inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         s3 = tl.load(S_ptr + s_base + 3).to(DTYPE)
-        inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         s4 = tl.load(S_ptr + s_base + 4).to(DTYPE)
-        inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
         s5 = tl.load(S_ptr + s_base + 5).to(DTYPE)
-        inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
         s6 = tl.load(S_ptr + s_base + 6).to(DTYPE)
-        inv_s6 = tl.where(s6 > S_MIN, 1.0 / s6, 0.0)
         s7 = tl.load(S_ptr + s_base + 7).to(DTYPE)
-        inv_s7 = tl.where(s7 > S_MIN, 1.0 / s7, 0.0)
+        s_max = tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(tl.maximum(s0, s1), s2), s3), s4), s5), s6), s7)
+        s_min_c = tl.full([], S_MIN, dtype=DTYPE)
+        scale_ok = s_max > s_min_c
+        t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        half_t = 0.5 * t_floor
+        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
+        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        hs6 = tl.maximum(tl.abs(s6), t_floor); inv_s6 = tl.where(scale_ok, (s6 / hs6) / hs6, 0.0)
+        hs7 = tl.maximum(tl.abs(s7), t_floor); inv_s7 = tl.where(scale_ok, (s7 / hs7) / hs7, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 8).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 16).to(DTYPE)
@@ -1703,126 +1927,126 @@ try:
         b7_5 = p7_0 * v0_5 + p7_1 * v1_5 + p7_2 * v2_5 + p7_3 * v3_5 + p7_4 * v4_5 + p7_5 * v5_5 + p7_6 * v6_5 + p7_7 * v7_5
         b7_6 = p7_0 * v0_6 + p7_1 * v1_6 + p7_2 * v2_6 + p7_3 * v3_6 + p7_4 * v4_6 + p7_5 * v5_6 + p7_6 * v6_6 + p7_7 * v7_6
         b7_7 = p7_0 * v0_7 + p7_1 * v1_7 + p7_2 * v2_7 + p7_3 * v3_7 + p7_4 * v4_7 + p7_5 * v5_7 + p7_6 * v6_7 + p7_7 * v7_7
-        # M_pol[i, j] = (B[i,j] - B[j,i]) / max(s_i + s_j, S_MIN) - B[i,j] * inv_s_j.
+        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
         mp0_0 = -b0_0 * inv_s0
-        denom = tl.maximum(s0 + s1, S_MIN)
-        mp0_1 = (b0_1 - b1_0) / denom - b0_1 * inv_s1
-        denom = tl.maximum(s0 + s2, S_MIN)
-        mp0_2 = (b0_2 - b2_0) / denom - b0_2 * inv_s2
-        denom = tl.maximum(s0 + s3, S_MIN)
-        mp0_3 = (b0_3 - b3_0) / denom - b0_3 * inv_s3
-        denom = tl.maximum(s0 + s4, S_MIN)
-        mp0_4 = (b0_4 - b4_0) / denom - b0_4 * inv_s4
-        denom = tl.maximum(s0 + s5, S_MIN)
-        mp0_5 = (b0_5 - b5_0) / denom - b0_5 * inv_s5
-        denom = tl.maximum(s0 + s6, S_MIN)
-        mp0_6 = (b0_6 - b6_0) / denom - b0_6 * inv_s6
-        denom = tl.maximum(s0 + s7, S_MIN)
-        mp0_7 = (b0_7 - b7_0) / denom - b0_7 * inv_s7
-        denom = tl.maximum(s1 + s0, S_MIN)
-        mp1_0 = (b1_0 - b0_1) / denom - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
+        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
+        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_3 = (b0_3 - b3_0) * r_s - b0_3 * inv_s3
+        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_4 = (b0_4 - b4_0) * r_s - b0_4 * inv_s4
+        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_5 = (b0_5 - b5_0) * r_s - b0_5 * inv_s5
+        sh = 0.5 * s0 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_6 = (b0_6 - b6_0) * r_s - b0_6 * inv_s6
+        sh = 0.5 * s0 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp0_7 = (b0_7 - b7_0) * r_s - b0_7 * inv_s7
+        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        denom = tl.maximum(s1 + s2, S_MIN)
-        mp1_2 = (b1_2 - b2_1) / denom - b1_2 * inv_s2
-        denom = tl.maximum(s1 + s3, S_MIN)
-        mp1_3 = (b1_3 - b3_1) / denom - b1_3 * inv_s3
-        denom = tl.maximum(s1 + s4, S_MIN)
-        mp1_4 = (b1_4 - b4_1) / denom - b1_4 * inv_s4
-        denom = tl.maximum(s1 + s5, S_MIN)
-        mp1_5 = (b1_5 - b5_1) / denom - b1_5 * inv_s5
-        denom = tl.maximum(s1 + s6, S_MIN)
-        mp1_6 = (b1_6 - b6_1) / denom - b1_6 * inv_s6
-        denom = tl.maximum(s1 + s7, S_MIN)
-        mp1_7 = (b1_7 - b7_1) / denom - b1_7 * inv_s7
-        denom = tl.maximum(s2 + s0, S_MIN)
-        mp2_0 = (b2_0 - b0_2) / denom - b2_0 * inv_s0
-        denom = tl.maximum(s2 + s1, S_MIN)
-        mp2_1 = (b2_1 - b1_2) / denom - b2_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
+        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_3 = (b1_3 - b3_1) * r_s - b1_3 * inv_s3
+        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_4 = (b1_4 - b4_1) * r_s - b1_4 * inv_s4
+        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_5 = (b1_5 - b5_1) * r_s - b1_5 * inv_s5
+        sh = 0.5 * s1 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_6 = (b1_6 - b6_1) * r_s - b1_6 * inv_s6
+        sh = 0.5 * s1 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp1_7 = (b1_7 - b7_1) * r_s - b1_7 * inv_s7
+        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
+        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
-        denom = tl.maximum(s2 + s3, S_MIN)
-        mp2_3 = (b2_3 - b3_2) / denom - b2_3 * inv_s3
-        denom = tl.maximum(s2 + s4, S_MIN)
-        mp2_4 = (b2_4 - b4_2) / denom - b2_4 * inv_s4
-        denom = tl.maximum(s2 + s5, S_MIN)
-        mp2_5 = (b2_5 - b5_2) / denom - b2_5 * inv_s5
-        denom = tl.maximum(s2 + s6, S_MIN)
-        mp2_6 = (b2_6 - b6_2) / denom - b2_6 * inv_s6
-        denom = tl.maximum(s2 + s7, S_MIN)
-        mp2_7 = (b2_7 - b7_2) / denom - b2_7 * inv_s7
-        denom = tl.maximum(s3 + s0, S_MIN)
-        mp3_0 = (b3_0 - b0_3) / denom - b3_0 * inv_s0
-        denom = tl.maximum(s3 + s1, S_MIN)
-        mp3_1 = (b3_1 - b1_3) / denom - b3_1 * inv_s1
-        denom = tl.maximum(s3 + s2, S_MIN)
-        mp3_2 = (b3_2 - b2_3) / denom - b3_2 * inv_s2
+        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_3 = (b2_3 - b3_2) * r_s - b2_3 * inv_s3
+        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_4 = (b2_4 - b4_2) * r_s - b2_4 * inv_s4
+        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_5 = (b2_5 - b5_2) * r_s - b2_5 * inv_s5
+        sh = 0.5 * s2 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_6 = (b2_6 - b6_2) * r_s - b2_6 * inv_s6
+        sh = 0.5 * s2 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp2_7 = (b2_7 - b7_2) * r_s - b2_7 * inv_s7
+        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_0 = (b3_0 - b0_3) * r_s - b3_0 * inv_s0
+        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_1 = (b3_1 - b1_3) * r_s - b3_1 * inv_s1
+        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_2 = (b3_2 - b2_3) * r_s - b3_2 * inv_s2
         mp3_3 = -b3_3 * inv_s3
-        denom = tl.maximum(s3 + s4, S_MIN)
-        mp3_4 = (b3_4 - b4_3) / denom - b3_4 * inv_s4
-        denom = tl.maximum(s3 + s5, S_MIN)
-        mp3_5 = (b3_5 - b5_3) / denom - b3_5 * inv_s5
-        denom = tl.maximum(s3 + s6, S_MIN)
-        mp3_6 = (b3_6 - b6_3) / denom - b3_6 * inv_s6
-        denom = tl.maximum(s3 + s7, S_MIN)
-        mp3_7 = (b3_7 - b7_3) / denom - b3_7 * inv_s7
-        denom = tl.maximum(s4 + s0, S_MIN)
-        mp4_0 = (b4_0 - b0_4) / denom - b4_0 * inv_s0
-        denom = tl.maximum(s4 + s1, S_MIN)
-        mp4_1 = (b4_1 - b1_4) / denom - b4_1 * inv_s1
-        denom = tl.maximum(s4 + s2, S_MIN)
-        mp4_2 = (b4_2 - b2_4) / denom - b4_2 * inv_s2
-        denom = tl.maximum(s4 + s3, S_MIN)
-        mp4_3 = (b4_3 - b3_4) / denom - b4_3 * inv_s3
+        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_4 = (b3_4 - b4_3) * r_s - b3_4 * inv_s4
+        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_5 = (b3_5 - b5_3) * r_s - b3_5 * inv_s5
+        sh = 0.5 * s3 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_6 = (b3_6 - b6_3) * r_s - b3_6 * inv_s6
+        sh = 0.5 * s3 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp3_7 = (b3_7 - b7_3) * r_s - b3_7 * inv_s7
+        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_0 = (b4_0 - b0_4) * r_s - b4_0 * inv_s0
+        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_1 = (b4_1 - b1_4) * r_s - b4_1 * inv_s1
+        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_2 = (b4_2 - b2_4) * r_s - b4_2 * inv_s2
+        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_3 = (b4_3 - b3_4) * r_s - b4_3 * inv_s3
         mp4_4 = -b4_4 * inv_s4
-        denom = tl.maximum(s4 + s5, S_MIN)
-        mp4_5 = (b4_5 - b5_4) / denom - b4_5 * inv_s5
-        denom = tl.maximum(s4 + s6, S_MIN)
-        mp4_6 = (b4_6 - b6_4) / denom - b4_6 * inv_s6
-        denom = tl.maximum(s4 + s7, S_MIN)
-        mp4_7 = (b4_7 - b7_4) / denom - b4_7 * inv_s7
-        denom = tl.maximum(s5 + s0, S_MIN)
-        mp5_0 = (b5_0 - b0_5) / denom - b5_0 * inv_s0
-        denom = tl.maximum(s5 + s1, S_MIN)
-        mp5_1 = (b5_1 - b1_5) / denom - b5_1 * inv_s1
-        denom = tl.maximum(s5 + s2, S_MIN)
-        mp5_2 = (b5_2 - b2_5) / denom - b5_2 * inv_s2
-        denom = tl.maximum(s5 + s3, S_MIN)
-        mp5_3 = (b5_3 - b3_5) / denom - b5_3 * inv_s3
-        denom = tl.maximum(s5 + s4, S_MIN)
-        mp5_4 = (b5_4 - b4_5) / denom - b5_4 * inv_s4
+        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_5 = (b4_5 - b5_4) * r_s - b4_5 * inv_s5
+        sh = 0.5 * s4 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_6 = (b4_6 - b6_4) * r_s - b4_6 * inv_s6
+        sh = 0.5 * s4 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp4_7 = (b4_7 - b7_4) * r_s - b4_7 * inv_s7
+        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_0 = (b5_0 - b0_5) * r_s - b5_0 * inv_s0
+        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_1 = (b5_1 - b1_5) * r_s - b5_1 * inv_s1
+        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_2 = (b5_2 - b2_5) * r_s - b5_2 * inv_s2
+        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_3 = (b5_3 - b3_5) * r_s - b5_3 * inv_s3
+        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_4 = (b5_4 - b4_5) * r_s - b5_4 * inv_s4
         mp5_5 = -b5_5 * inv_s5
-        denom = tl.maximum(s5 + s6, S_MIN)
-        mp5_6 = (b5_6 - b6_5) / denom - b5_6 * inv_s6
-        denom = tl.maximum(s5 + s7, S_MIN)
-        mp5_7 = (b5_7 - b7_5) / denom - b5_7 * inv_s7
-        denom = tl.maximum(s6 + s0, S_MIN)
-        mp6_0 = (b6_0 - b0_6) / denom - b6_0 * inv_s0
-        denom = tl.maximum(s6 + s1, S_MIN)
-        mp6_1 = (b6_1 - b1_6) / denom - b6_1 * inv_s1
-        denom = tl.maximum(s6 + s2, S_MIN)
-        mp6_2 = (b6_2 - b2_6) / denom - b6_2 * inv_s2
-        denom = tl.maximum(s6 + s3, S_MIN)
-        mp6_3 = (b6_3 - b3_6) / denom - b6_3 * inv_s3
-        denom = tl.maximum(s6 + s4, S_MIN)
-        mp6_4 = (b6_4 - b4_6) / denom - b6_4 * inv_s4
-        denom = tl.maximum(s6 + s5, S_MIN)
-        mp6_5 = (b6_5 - b5_6) / denom - b6_5 * inv_s5
+        sh = 0.5 * s5 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_6 = (b5_6 - b6_5) * r_s - b5_6 * inv_s6
+        sh = 0.5 * s5 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp5_7 = (b5_7 - b7_5) * r_s - b5_7 * inv_s7
+        sh = 0.5 * s6 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_0 = (b6_0 - b0_6) * r_s - b6_0 * inv_s0
+        sh = 0.5 * s6 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_1 = (b6_1 - b1_6) * r_s - b6_1 * inv_s1
+        sh = 0.5 * s6 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_2 = (b6_2 - b2_6) * r_s - b6_2 * inv_s2
+        sh = 0.5 * s6 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_3 = (b6_3 - b3_6) * r_s - b6_3 * inv_s3
+        sh = 0.5 * s6 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_4 = (b6_4 - b4_6) * r_s - b6_4 * inv_s4
+        sh = 0.5 * s6 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_5 = (b6_5 - b5_6) * r_s - b6_5 * inv_s5
         mp6_6 = -b6_6 * inv_s6
-        denom = tl.maximum(s6 + s7, S_MIN)
-        mp6_7 = (b6_7 - b7_6) / denom - b6_7 * inv_s7
-        denom = tl.maximum(s7 + s0, S_MIN)
-        mp7_0 = (b7_0 - b0_7) / denom - b7_0 * inv_s0
-        denom = tl.maximum(s7 + s1, S_MIN)
-        mp7_1 = (b7_1 - b1_7) / denom - b7_1 * inv_s1
-        denom = tl.maximum(s7 + s2, S_MIN)
-        mp7_2 = (b7_2 - b2_7) / denom - b7_2 * inv_s2
-        denom = tl.maximum(s7 + s3, S_MIN)
-        mp7_3 = (b7_3 - b3_7) / denom - b7_3 * inv_s3
-        denom = tl.maximum(s7 + s4, S_MIN)
-        mp7_4 = (b7_4 - b4_7) / denom - b7_4 * inv_s4
-        denom = tl.maximum(s7 + s5, S_MIN)
-        mp7_5 = (b7_5 - b5_7) / denom - b7_5 * inv_s5
-        denom = tl.maximum(s7 + s6, S_MIN)
-        mp7_6 = (b7_6 - b6_7) / denom - b7_6 * inv_s6
+        sh = 0.5 * s6 + 0.5 * s7; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp6_7 = (b6_7 - b7_6) * r_s - b6_7 * inv_s7
+        sh = 0.5 * s7 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_0 = (b7_0 - b0_7) * r_s - b7_0 * inv_s0
+        sh = 0.5 * s7 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_1 = (b7_1 - b1_7) * r_s - b7_1 * inv_s1
+        sh = 0.5 * s7 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_2 = (b7_2 - b2_7) * r_s - b7_2 * inv_s2
+        sh = 0.5 * s7 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_3 = (b7_3 - b3_7) * r_s - b7_3 * inv_s3
+        sh = 0.5 * s7 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_4 = (b7_4 - b4_7) * r_s - b7_4 * inv_s4
+        sh = 0.5 * s7 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_5 = (b7_5 - b5_7) * r_s - b7_5 * inv_s5
+        sh = 0.5 * s7 + 0.5 * s6; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
+        mp7_6 = (b7_6 - b6_7) * r_s - b7_6 * inv_s6
         mp7_7 = -b7_7 * inv_s7
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2 + mp0_3 * v0_3 + mp0_4 * v0_4 + mp0_5 * v0_5 + mp0_6 * v0_6 + mp0_7 * v0_7

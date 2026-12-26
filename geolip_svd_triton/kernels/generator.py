@@ -54,6 +54,13 @@ def _mat(prefix: str, r: int, c: int) -> str:
 # 1. Forward Thin-SVD Kernels (N = 2..8)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _scalar_max_chain(prefix: str, n: int) -> str:
+    expr = f"{prefix}0"
+    for i in range(1, n):
+        expr = f"tl.maximum({expr}, {prefix}{i})"
+    return expr
+
+
 def emit_fwd_kernel(n: int) -> str:
     lines: List[str] = [
         f"{I1}@triton.jit",
@@ -64,9 +71,23 @@ def emit_fwd_kernel(n: int) -> str:
         f"{I2}WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,",
         f"{I2}DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,",
         f"{I1}):",
-        f"{I2}bid = tl.program_id(0)",
+        f"{I2}bid = tl.program_id(0).to(tl.int64)",
         f"{I2}base = bid * M * {n}",
-        f"{I2}# Pass 1: Accumulate symmetric Gram matrix G = A^T A (upper triangle).",
+        f"{I2}# Pass 0: Per-matrix max(|A|) pre-scaling (eliminates Gram overflow/underflow across 10^(+-20)).",
+        f"{I2}a_max = tl.zeros([], dtype=DTYPE)",
+        f"{I2}for block_start in range(0, M, BLOCK_M):",
+        f"{I3}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+    ]
+    for k in range(n):
+        lines.append(
+            f"{I3}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+        )
+        lines.append(f"{I3}a_max = tl.maximum(a_max, tl.max(tl.abs(a{k}), axis=0))")
+    lines += [
+        f"{I2}has_scale = a_max > 0.0",
+        f"{I2}safe_scale = tl.where(has_scale, a_max, tl.full([], 1.0, dtype=DTYPE))",
+        f"{I2}inv_scale = tl.where(has_scale, 1.0 / safe_scale, tl.zeros([], dtype=DTYPE))",
+        f"{I2}# Pass 1: Accumulate pre-scaled symmetric Gram matrix G = A_n^T A_n (upper triangle).",
     ]
     for i in range(n):
         lines.append(I2 + "; ".join(f"{_g(i, j)} = tl.zeros([], dtype=DTYPE)" for j in range(i, n)))
@@ -77,7 +98,7 @@ def emit_fwd_kernel(n: int) -> str:
     ]
     for k in range(n):
         lines.append(
-            f"{I3}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I3}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE) * inv_scale"
         )
     for i in range(n):
         lines.append(I3 + "; ".join(f"{_g(i, j)} += tl.sum(a{i} * a{j})" for j in range(i, n)))
@@ -136,11 +157,11 @@ def emit_fwd_kernel(n: int) -> str:
                         chunk.append(f"{_v(r + 1, p)} = {_nv(r + 1, p)}; {_v(r + 1, q)} = {_nv(r + 1, q)}")
                     lines.append(I3 + "; ".join(chunk))
 
-    lines.append(f"{I2}# Singular values.")
+    lines.append(f"{I2}# Normalized singular values (O(1) scale).")
     for i in range(n):
         lines.append(f"{I2}s{i} = tl.sqrt(tl.maximum({_g(i, i)}, 0.0))")
 
-    # Sorting & storing S, Vh is only required when WRITE_USV is True (Polar P = V S^{-1} V^T is permutation-invariant!)
+    # Sorting & storing S = s * a_max, Vh is only required when WRITE_USV is True (Polar P = V S^{-1} V^T is permutation-invariant!)
     lines.append(f"{I2}if WRITE_USV:")
     for i in range(n):
         for j in range(i + 1, n):
@@ -153,15 +174,17 @@ def emit_fwd_kernel(n: int) -> str:
                 )
     lines.append(f"{I3}s_base = bid * {n}; vh_base = bid * {n * n}")
     for i in range(n):
-        lines.append(f"{I3}tl.store(S_ptr + s_base + {i}, s{i})")
+        lines.append(f"{I3}tl.store(S_ptr + s_base + {i}, s{i} * a_max)")
     for r in range(n):
         for k in range(n):
             lines.append(f"{I3}tl.store(Vh_ptr + vh_base + {r * n + k}, {_v(k, r)})")
 
+    lines.append(f"{I2}sn_max = {_scalar_max_chain('s', n)}")
+    lines.append(f"{I2}s_floor = tl.maximum(S_MIN * sn_max, tl.full([], S_MIN, dtype=DTYPE))")
     for i in range(n):
-        lines.append(f"{I2}inv_s{i} = tl.where(s{i} > S_MIN, 1.0 / s{i}, 0.0)")
+        lines.append(f"{I2}inv_s{i} = tl.where(has_scale & (s{i} > s_floor), 1.0 / tl.maximum(s{i}, s_floor), 0.0)")
 
-    # Pass 2: Recover U (and/or fused exact Polar factor Q = U V^T = A (V S^{-1} V^T))
+    # Pass 2: Recover scale-invariant U = A_n V S_n^{-1} (and/or fused exact Polar factor Q = A_n (V S_n^{-1} V^T))
     lines.append(f"{I2}if WRITE_USV:")
     lines += [
         f"{I3}for block_start in range(0, M, BLOCK_M):",
@@ -169,7 +192,7 @@ def emit_fwd_kernel(n: int) -> str:
     ]
     for k in range(n):
         lines.append(
-            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE) * inv_scale"
         )
     for c in range(n):
         terms = " + ".join(f"a{k} * {_v(k, c)}" for k in range(n))
@@ -181,7 +204,7 @@ def emit_fwd_kernel(n: int) -> str:
         qterms = " + ".join(f"u{j} * {_v(c, j)}" for j in range(n))
         lines.append(f"{I4}    tl.store(Q_ptr + base + row_idx * {n} + {c}, {qterms}, mask=mask)")
 
-    # Fast Polar-only path (WRITE_Q=True, WRITE_USV=False): form symmetric P = V diag(S^{-1}) V^T ONCE in registers!
+    # Fast Polar-only path (WRITE_Q=True, WRITE_USV=False): form symmetric P = V diag(S_n^{-1}) V^T ONCE in registers!
     lines.append(f"{I2}if WRITE_Q and (not WRITE_USV):")
     for r in range(n):
         for c in range(r, n):
@@ -193,7 +216,7 @@ def emit_fwd_kernel(n: int) -> str:
     ]
     for k in range(n):
         lines.append(
-            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE) * inv_scale"
         )
     for c in range(n):
         qterms = " + ".join(f"a{k} * p{min(k, c)}_{max(k, c)}" for k in range(n))
@@ -203,7 +226,7 @@ def emit_fwd_kernel(n: int) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2. Fused Analytic Thin-SVD Backward Kernels (N = 2..8)
+# 2. Fused Analytic Thin-SVD Backward Kernels (N = 2..8, Factored Sum-Diff VJP)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def emit_svd_bwd_kernel(n: int) -> str:
@@ -214,16 +237,31 @@ def emit_svd_bwd_kernel(n: int) -> str:
         f"{I2}dU_ptr, dS_ptr, dVh_ptr, dA_ptr,",
         f"{I2}M, BLOCK_M: tl.constexpr,",
         f"{I2}HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,",
-        f"{I2}DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, S_MIN: tl.constexpr,",
+        f"{I2}DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,",
         f"{I1}):",
-        f"{I2}bid = tl.program_id(0)",
+        f"{I2}bid = tl.program_id(0).to(tl.int64)",
         f"{I2}base = bid * M * {n}; s_base = bid * {n}; vh_base = bid * {n * n}",
-        f"{I2}# Load S and V = Vh^T into scalar registers.",
+        f"{I2}# Load S and V = Vh^T into scalar registers; compute scale-relative floor t_floor.",
     ]
     for i in range(n):
         lines.append(f"{I2}s{i} = tl.load(S_ptr + s_base + {i}).to(DTYPE)")
-        lines.append(f"{I2}inv_s{i} = tl.where(s{i} > S_MIN, 1.0 / s{i}, 0.0)")
         lines.append(f"{I2}ds{i} = tl.zeros([], dtype=DTYPE)")
+    lines += [
+        f"{I2}s_max = {_scalar_max_chain('s', n)}",
+        f"{I2}s_min_c = tl.full([], S_MIN, dtype=DTYPE)",
+        f"{I2}scale_ok = s_max > s_min_c",
+        f"{I2}if GAP_EPS < 0.0:",
+        f"{I3}t_floor = tl.maximum(RTOL * s_max, s_min_c)",
+        f"{I2}elif GAP_EPS == 0.0:",
+        f"{I3}t_floor = s_min_c",
+        f"{I2}else:",
+        f"{I3}t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)",
+        f"{I2}half_t = 0.5 * t_floor",
+    ]
+    for i in range(n):
+        lines.append(
+            f"{I2}hs{i} = tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} / hs{i}) / hs{i}, 0.0)"
+        )
     lines.append(f"{I2}if HAS_DS:")
     for i in range(n):
         lines.append(f"{I3}ds{i} = tl.load(dS_ptr + s_base + {i}).to(DTYPE)")
@@ -267,8 +305,9 @@ def emit_svd_bwd_kernel(n: int) -> str:
             I4 + "; ".join(f"{_mat('cu', i, j)} += tl.sum(u{i} * du{j})" for j in range(n))
         )
 
-    lines.append(f"{I2}# Form M_eff = K - C_U @ S^{{-1}} (Lorentzian gap broadening).")
-    lines.append(f"{I2}gap_eps2 = GAP_EPS * GAP_EPS")
+    lines.append(
+        f"{I2}# Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j)."
+    )
     for i in range(n):
         for j in range(n):
             if i == j:
@@ -276,10 +315,16 @@ def emit_svd_bwd_kernel(n: int) -> str:
             else:
                 av_expr = _mat("av", i, j) if i < j else f"(-{_mat('av', j, i)})"
                 lines.append(
-                    f"{I2}diff = s{j} * s{j} - s{i} * s{i}; f_ij = diff / (diff * diff + gap_eps2)"
+                    f"{I2}a_ij = {_mat('cu', i, j)} - {_mat('cu', j, i)}; b_ij = {av_expr}"
                 )
                 lines.append(
-                    f"{I2}k_ij = f_ij * (({_mat('cu', i, j)} - {_mat('cu', j, i)}) * s{j} + s{i} * {av_expr})"
+                    f"{I2}sd = s{j} - s{i}; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)"
+                )
+                lines.append(
+                    f"{I2}sh = 0.5 * s{j} + 0.5 * s{i}; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)"
+                )
+                lines.append(
+                    f"{I2}k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s"
                 )
                 lines.append(f"{I2}{_mat('me', i, j)} = k_ij - {_mat('cu', i, j)} * inv_s{j}")
 
@@ -330,15 +375,25 @@ def emit_polar_bwd_kernel(n: int) -> str:
         f"{I1}def _polar{n}_bwd_kernel(",
         f"{I2}U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,",
         f"{I2}M, BLOCK_M: tl.constexpr,",
-        f"{I2}DTYPE: tl.constexpr, S_MIN: tl.constexpr,",
+        f"{I2}DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,",
         f"{I1}):",
-        f"{I2}bid = tl.program_id(0)",
+        f"{I2}bid = tl.program_id(0).to(tl.int64)",
         f"{I2}base = bid * M * {n}; s_base = bid * {n}; vh_base = bid * {n * n}",
-        f"{I2}# Load S and V = Vh^T into scalar registers.",
+        f"{I2}# Load S and V = Vh^T into scalar registers; scale-invariant half-sum floor.",
     ]
     for i in range(n):
         lines.append(f"{I2}s{i} = tl.load(S_ptr + s_base + {i}).to(DTYPE)")
-        lines.append(f"{I2}inv_s{i} = tl.where(s{i} > S_MIN, 1.0 / s{i}, 0.0)")
+    lines += [
+        f"{I2}s_max = {_scalar_max_chain('s', n)}",
+        f"{I2}s_min_c = tl.full([], S_MIN, dtype=DTYPE)",
+        f"{I2}scale_ok = s_max > s_min_c",
+        f"{I2}t_floor = tl.maximum(RTOL * s_max, s_min_c)",
+        f"{I2}half_t = 0.5 * t_floor",
+    ]
+    for i in range(n):
+        lines.append(
+            f"{I2}hs{i} = tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} / hs{i}) / hs{i}, 0.0)"
+        )
     for r in range(n):
         for c in range(n):
             lines.append(f"{I2}{_v(r, c)} = tl.load(Vh_ptr + vh_base + {c * n + r}).to(DTYPE)")
@@ -366,15 +421,17 @@ def emit_polar_bwd_kernel(n: int) -> str:
             terms = " + ".join(f"{_mat('p', i, k)} * {_v(k, j)}" for k in range(n))
             lines.append(f"{I2}{_mat('b', i, j)} = {terms}")
 
-    lines.append(f"{I2}# M_pol[i, j] = (B[i,j] - B[j,i]) / max(s_i + s_j, S_MIN) - B[i,j] * inv_s_j.")
+    lines.append(f"{I2}# M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.")
     for i in range(n):
         for j in range(n):
             if i == j:
                 lines.append(f"{I2}{_mat('mp', i, j)} = -{_mat('b', i, i)} * inv_s{i}")
             else:
-                lines.append(f"{I2}denom = tl.maximum(s{i} + s{j}, S_MIN)")
                 lines.append(
-                    f"{I2}{_mat('mp', i, j)} = ({_mat('b', i, j)} - {_mat('b', j, i)}) / denom - {_mat('b', i, j)} * inv_s{j}"
+                    f"{I2}sh = 0.5 * s{i} + 0.5 * s{j}; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)"
+                )
+                lines.append(
+                    f"{I2}{_mat('mp', i, j)} = ({_mat('b', i, j)} - {_mat('b', j, i)}) * r_s - {_mat('b', i, j)} * inv_s{j}"
                 )
 
     lines.append(f"{I2}# W_pol = M_pol @ V^T, Z_pol = V @ S^{{-1}} @ V^T.")

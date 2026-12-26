@@ -55,6 +55,8 @@ class ArmSpec:
     block_n: int = 8
     spectral_gamma: float = 0.25
     spectral_tau: float = 0.1
+    refresh_interval: int = 8
+    rational_poles: int = 6
     subspace_rank: int = 16
     subspace_residual: float = 0.25
     svd_method: str = "auto"
@@ -78,6 +80,8 @@ class ArmSpec:
             block_n=self.block_n,
             spectral_gamma=self.spectral_gamma,
             spectral_tau=self.spectral_tau,
+            refresh_interval=self.refresh_interval,
+            rational_poles=self.rational_poles,
             subspace_rank=self.subspace_rank,
             subspace_residual=self.subspace_residual,
             svd_method=self.svd_method,

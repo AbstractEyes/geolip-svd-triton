@@ -8,6 +8,7 @@ from __future__ import annotations
 from .autograd import (
     PolarFactorFunction,
     ThinSVDFunction,
+    certify_or_repair_svd,
     gram_eigh_polar_raw,
     gram_eigh_svd_raw,
     polar_backward_pytorch,
@@ -23,6 +24,10 @@ from .dispatch import (
     polar,
     polar_express_coeffs,
     polar_express_polar,
+    spectral_express_coeffs,
+    spectral_express_polar,
+    spectral_rational_coeffs,
+    spectral_rational_polar,
     svd,
 )
 from .hardware import (
@@ -68,9 +73,14 @@ __all__ = [
     "newton_schulz_polar",
     "polar_express_coeffs",
     "polar_express_polar",
+    "spectral_express_coeffs",
+    "spectral_express_polar",
+    "spectral_rational_coeffs",
+    "spectral_rational_polar",
     "newton_schulz_invsqrt",
     "ThinSVDFunction",
     "PolarFactorFunction",
+    "certify_or_repair_svd",
     "svd_backward_pytorch",
     "polar_backward_pytorch",
     "gram_eigh_svd_raw",

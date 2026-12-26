@@ -339,6 +339,28 @@ def run_task(
                 warmup=int(params.get("warmup", 3)),
                 iters=int(params.get("iters", 12)),
             )
+        elif task_type == "extreme_scale_gate":
+            from .benchmarks import run_extreme_scale_and_degenerate_gate
+
+            output = run_extreme_scale_and_degenerate_gate(
+                ns=tuple(params.get("ns", (3, 4, 8, 16, 32))),
+                dtypes=tuple(params.get("dtypes", ("fp32", "fp64") if profile.supports_fp64_fast else ("fp32",))),
+                B=int(params.get("B", 16)),
+                M=int(params.get("M", 64)),
+            )
+        elif task_type == "bench_fast_whitening":
+            from .benchmarks import run_fast_whitening_benchmark
+
+            buckets = params.get("buckets")
+            kw: Dict[str, Any] = dict(
+                spectral_gamma=float(params.get("spectral_gamma", -0.10)),
+                refresh_interval=int(params.get("refresh_interval", 8)),
+                warmup=int(params.get("warmup", 4)),
+                iters=int(params.get("iters", 15)),
+            )
+            if buckets is not None:
+                kw["buckets"] = tuple((str(b[0]), int(b[1]), int(b[2]), int(b[3])) for b in buckets)
+            output = run_fast_whitening_benchmark(**kw)
         elif task_type == "bench_conditioning":
             rows = run_conditioning_stress_test(
                 kappas=tuple(params.get("kappas", (1e1, 1e2, 1e3, 1e4, 1e5, 1e6))),

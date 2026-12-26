@@ -130,7 +130,11 @@ def block_jacobi_svd_reference(
 
     with torch.amp.autocast("cuda", enabled=False):
         A_c = A.to(compute_dtype)
-        G = torch.bmm(A_c.transpose(1, 2), A_c)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
+        G = torch.bmm(A_n.transpose(1, 2), A_n)
         Vh = torch.eye(N, device=A.device, dtype=compute_dtype).unsqueeze(0).expand(B, -1, -1).clone()
 
         for _ in range(iters):
@@ -178,13 +182,16 @@ def block_jacobi_svd_reference(
             if not any_rot:
                 break
 
-        S = torch.sqrt(G.diagonal(dim1=-2, dim2=-1).clamp_min(0.0))
-        S, perm = torch.sort(S, dim=-1, descending=True)
+        S_n = torch.sqrt(G.diagonal(dim1=-2, dim2=-1).clamp_min(0.0))
+        S_n, perm = torch.sort(S_n, dim=-1, descending=True)
         Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
 
         V = Vh.transpose(-2, -1)
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        U = torch.bmm(A_c, V) * inv_s.unsqueeze(1)
+        s_n_max = S_n.amax(dim=-1, keepdim=True)
+        s_floor = torch.maximum(s_min * s_n_max, torch.full_like(s_n_max, s_min))
+        inv_sn = torch.where((S_n > s_floor) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        U = torch.bmm(A_n, V) * inv_sn.unsqueeze(1)
+        S = S_n * scale.squeeze(-1)
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
@@ -194,7 +201,7 @@ def triton_block_jacobi_svd(
     compute_dtype: torch.dtype = torch.float64,
     jacobi_iters: int | None = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    """Batched thin SVD for N in [2..64] via cuBLAS Gram + L1-vectorized Triton Jacobi."""
+    """Batched thin SVD for N in [2..64] via pre-scaled cuBLAS Gram + L1-vectorized Triton Jacobi."""
     assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
     B, M, N = A.shape
     if not HAS_TRITON_BLOCK or not A.is_cuda or N > 64:
@@ -211,15 +218,19 @@ def triton_block_jacobi_svd(
 
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype).contiguous()
-        G = torch.bmm(A_c.transpose(1, 2), A_c).contiguous()
-        S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
+        G = torch.bmm(A_n.transpose(1, 2), A_n).contiguous()
+        S_n = torch.empty((B, N), dtype=compute_dtype, device=A.device)
         Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
 
         # num_warps=1 guarantees strict lockstep intra-warp memory ordering up to N=64
         # and maximizes SM occupancy across batched small matrices.
         _block_jacobi_eigh_kernel[(B,)](
             G,
-            S,
+            S_n,
             Vh,
             N=N,
             BLOCK_N=block_n,
@@ -230,11 +241,14 @@ def triton_block_jacobi_svd(
         )
 
         # Fast descending sort outside kernel (avoids O(N^2) in-kernel global-memory swaps)
-        S, perm = torch.sort(S, dim=-1, descending=True)
+        S_n, perm = torch.sort(S_n, dim=-1, descending=True)
         Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
 
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        U = torch.bmm(A_c, Vh.transpose(-2, -1)) * inv_s.unsqueeze(1)
+        s_n_max = S_n.amax(dim=-1, keepdim=True)
+        s_floor = torch.maximum(s_min * s_n_max, torch.full_like(s_n_max, s_min))
+        inv_sn = torch.where((S_n > s_floor) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        U = torch.bmm(A_n, Vh.transpose(-2, -1)) * inv_sn.unsqueeze(1)
+        S = S_n * scale.squeeze(-1)
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
@@ -266,13 +280,17 @@ def triton_block_jacobi_polar(
 
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype).contiguous()
-        G = torch.bmm(A_c.transpose(1, 2), A_c).contiguous()
-        S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
+        G = torch.bmm(A_n.transpose(1, 2), A_n).contiguous()
+        S_n = torch.empty((B, N), dtype=compute_dtype, device=A.device)
         Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
 
         _block_jacobi_eigh_kernel[(B,)](
             G,
-            S,
+            S_n,
             Vh,
             N=N,
             BLOCK_N=block_n,
@@ -281,9 +299,11 @@ def triton_block_jacobi_polar(
             EPS=eps,
             num_warps=1,
         )
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        P = torch.bmm(Vh.transpose(-2, -1) * inv_s.unsqueeze(1), Vh)
-        Q = torch.bmm(A_c, P)
+        s_n_max = S_n.amax(dim=-1, keepdim=True)
+        s_floor = torch.maximum(s_min * s_n_max, torch.full_like(s_n_max, s_min))
+        inv_sn = torch.where((S_n > s_floor) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        P = torch.bmm(Vh.transpose(-2, -1) * inv_sn.unsqueeze(1), Vh)
+        Q = torch.bmm(A_n, P)
 
     return Q.to(orig_dtype)
 

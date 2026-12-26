@@ -26,12 +26,23 @@ import torch
 from torch import Tensor
 from torch.optim import Optimizer
 
-from ..dispatch import batched_polar, batched_svd, newton_schulz_polar, polar_express_polar, svd
+from ..dispatch import (
+    batched_polar,
+    batched_svd,
+    newton_schulz_polar,
+    polar_express_polar,
+    spectral_express_polar,
+    spectral_rational_polar,
+    svd,
+)
 
 VALID_MODES = (
     "adamw",
     "muon_ns5",
     "polar_express",
+    "spectral_express",
+    "spectral_rational",
+    "cached_spec_pow",
     "polar_svd",
     "block_svd_polar",
     "block_spectral_power",
@@ -229,6 +240,7 @@ def compute_spectral_direction(
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
+    rational_poles: int = 6,
     subspace_rank: int = 8,
     subspace_residual: float = 0.25,
     svd_method: str = "auto",
@@ -245,6 +257,22 @@ def compute_spectral_direction(
     elif mode == "polar_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
         delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
+    elif mode == "spectral_express":
+        use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        delta = spectral_express_polar(
+            G,
+            spectral_gamma=spectral_gamma,
+            steps=ns_steps,
+            lower_bound=polar_lower_bound,
+            schatten8_norm=use_s8,
+        )
+    elif mode == "spectral_rational":
+        delta = spectral_rational_polar(
+            G,
+            spectral_gamma=spectral_gamma,
+            num_poles=rational_poles,
+            compute_dtype=dt,
+        )
     elif mode == "polar_svd":
         U, _, Vh = svd(G, method=svd_method, compute_dtype=dt, differentiable=False)
         delta = (U.to(dt) @ Vh.to(dt)).to(G.dtype)
@@ -268,11 +296,12 @@ def compute_spectral_direction(
             svd_method=svd_method,
             compute_dtype=compute_dtype,
         )
-    elif mode == "spectral_power":
+    elif mode in ("spectral_power", "cached_spec_pow"):
         U, S, Vh = svd(G, method=svd_method, compute_dtype=dt, differentiable=False)
         S_c = S.to(dt)
         s_max = S_c.max().clamp_min(1e-12)
-        shaped = (S_c / s_max).clamp_min(1e-12).pow(spectral_gamma)
+        s_floor = (1e-4 if spectral_gamma < 0.0 else 1e-12)
+        shaped = (S_c / s_max).clamp_min(s_floor).pow(spectral_gamma)
         delta = ((U.to(dt) * shaped.unsqueeze(0)) @ Vh.to(dt)).to(G.dtype)
     elif mode == "spectral_clip":
         U, S, Vh = svd(G, method=svd_method, compute_dtype=dt, differentiable=False)
@@ -308,9 +337,12 @@ def compute_spectral_direction_batched(
     block_n: int = 8,
     spectral_gamma: float = 0.25,
     spectral_tau: float = 0.1,
+    rational_poles: int = 6,
+    cached_v: Optional[Tensor] = None,
+    return_v: bool = False,
     compute_dtype: str = "fp32",
     rms_normalize: bool = True,
-) -> Tensor:
+):
     """Batched spectral update for tall/square 3D stack X_batch (B, M, N) with M >= N.
 
     Eliminates per-layer sequential cuSOLVER/bmm launches: all attention layers (4*L, D, D)
@@ -323,6 +355,7 @@ def compute_spectral_direction_batched(
     B, M, N = X_batch.shape
     orig_dtype = X_batch.dtype
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
+    new_v: Optional[Tensor] = None
 
     if mode == "muon_ns5":
         use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
@@ -330,13 +363,42 @@ def compute_spectral_direction_batched(
     elif mode == "polar_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
         delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
-    elif mode in ("polar_svd", "spectral_power", "spectral_clip"):
+    elif mode == "spectral_express":
+        use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
+        delta = spectral_express_polar(
+            X_batch,
+            spectral_gamma=spectral_gamma,
+            steps=ns_steps,
+            lower_bound=polar_lower_bound,
+            schatten8_norm=use_s8,
+        )
+    elif mode == "spectral_rational":
+        delta = spectral_rational_polar(
+            X_batch,
+            spectral_gamma=spectral_gamma,
+            num_poles=rational_poles,
+            compute_dtype=dt,
+        )
+    elif mode == "cached_spec_pow" and cached_v is not None:
+        # Fast 2-GEMM amortized step using cached orthonormal right basis V (B, N, N)
+        with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
+            X_c = X_batch.to(dt)
+            Y = torch.bmm(X_c, cached_v)  # (B, M, N)
+            col_norm = Y.norm(dim=1).clamp_min(1e-12)  # (B, N)
+            cn_max = col_norm.amax(dim=-1, keepdim=True).clamp_min(1e-12)
+            s_floor = (1e-4 if spectral_gamma < 0.0 else 1e-5) * cn_max
+            shaped = (col_norm / cn_max).clamp_min(1e-4 if spectral_gamma < 0.0 else 1e-12).pow(spectral_gamma)
+            w = torch.where(col_norm > s_floor, shaped / col_norm.clamp_min(s_floor), torch.zeros_like(col_norm))
+            delta = torch.bmm(Y * w.unsqueeze(1), cached_v.transpose(1, 2)).to(orig_dtype)
+            new_v = cached_v
+    elif mode in ("polar_svd", "spectral_power", "spectral_clip", "cached_spec_pow"):
         with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
             X_c = X_batch.to(dt)
             frob = X_c.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
             X_n = X_c / frob
             G = torch.bmm(X_n.transpose(1, 2), X_n)  # (B, N, N) symmetric PSD, evals in [0, 1]
             evals, V = torch.linalg.eigh(G)
+            new_v = V
             s = torch.sqrt(evals.clamp_min(0.0))
             s_max = s.amax(dim=-1, keepdim=True).clamp_min(1e-12)
 
@@ -349,7 +411,7 @@ def compute_spectral_direction_batched(
                 s_rms = (s * s).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
                 tau_abs = spectral_tau * s_rms
                 w = torch.rsqrt(s * s + tau_abs * tau_abs)
-            else:  # spectral_power: f(s) / s = (s / s_max)^gamma / s (supports gamma < 0 gentle whitening!)
+            else:  # spectral_power / cached_spec_pow refresh: f(s) / s = (s / s_max)^gamma / s
                 s_floor = (1e-4 if spectral_gamma < 0.0 else 1e-5) * s_max
                 shaped = (s / s_max).clamp_min(1e-4 if spectral_gamma < 0.0 else 1e-12).pow(spectral_gamma)
                 w = torch.where(s > s_floor, shaped / s.clamp_min(s_floor), torch.zeros_like(s))
@@ -388,6 +450,8 @@ def compute_spectral_direction_batched(
     if rms_normalize:
         cur_rms = delta.float().pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-12)
         delta = delta * (0.2 / cur_rms).to(delta.dtype)
+    if return_v:
+        return delta, new_v
     return delta
 
 
@@ -417,6 +481,8 @@ class SVDTextOptimizer(Optimizer):
         block_n: int = 8,
         spectral_gamma: float = 0.25,
         spectral_tau: float = 0.1,
+        refresh_interval: int = 8,
+        rational_poles: int = 6,
         subspace_rank: int = 8,
         subspace_residual: float = 0.25,
         svd_method: str = "auto",
@@ -442,6 +508,8 @@ class SVDTextOptimizer(Optimizer):
             block_n=block_n,
             spectral_gamma=spectral_gamma,
             spectral_tau=spectral_tau,
+            refresh_interval=max(1, int(refresh_interval)),
+            rational_poles=max(2, int(rational_poles)),
             subspace_rank=subspace_rank,
             subspace_residual=subspace_residual,
             svd_method=svd_method,
@@ -451,6 +519,8 @@ class SVDTextOptimizer(Optimizer):
         )
         super().__init__(param_groups, defaults)
         self.last_step_stats: Dict[str, float] = {}
+        self._bucket_v_cache: Dict[Tuple[int, Tuple[int, int, torch.dtype, torch.device]], Tensor] = {}
+        self._svd_step_count: int = 0
 
     @classmethod
     def from_model(
@@ -509,8 +579,10 @@ class SVDTextOptimizer(Optimizer):
 
         svd_rms_vals: List[float] = []
         adam_rms_vals: List[float] = []
+        cur_svd_step = self._svd_step_count
+        self._svd_step_count += 1
 
-        for group in self.param_groups:
+        for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
             use_svd = bool(group["use_svd"]) and group["mode"] != "adamw"
@@ -525,6 +597,9 @@ class SVDTextOptimizer(Optimizer):
                     and mode in (
                         "muon_ns5",
                         "polar_express",
+                        "spectral_express",
+                        "spectral_rational",
+                        "cached_spec_pow",
                         "polar_svd",
                         "spectral_power",
                         "spectral_clip",
@@ -553,20 +628,48 @@ class SVDTextOptimizer(Optimizer):
                         key = (u_tall.shape[0], u_tall.shape[1], u_tall.dtype, u_tall.device)
                         buckets.setdefault(key, []).append((p, u_tall, trans))
 
-                    for items in buckets.values():
+                    refresh_k = max(1, int(group.get("refresh_interval", 8)))
+                    for key, items in buckets.items():
                         X_stack = torch.stack([u for _, u, _ in items], dim=0).contiguous()
-                        D_stack = compute_spectral_direction_batched(
-                            X_stack,
-                            mode=mode,
-                            ns_steps=group["ns_steps"],
-                            polar_lower_bound=group.get("polar_lower_bound", 2e-3),
-                            schatten8_norm=group.get("schatten8_norm", None),
-                            block_n=group["block_n"],
-                            spectral_gamma=group["spectral_gamma"],
-                            spectral_tau=group["spectral_tau"],
-                            compute_dtype=group["compute_dtype"],
-                            rms_normalize=group["rms_normalize"],
-                        )
+                        cache_key = (g_idx, key)
+                        if mode == "cached_spec_pow":
+                            cached_v = self._bucket_v_cache.get(cache_key)
+                            need_refresh = (
+                                cached_v is None
+                                or cached_v.shape[0] != X_stack.shape[0]
+                                or (cur_svd_step % refresh_k == 0)
+                            )
+                            D_stack, new_v = compute_spectral_direction_batched(
+                                X_stack,
+                                mode=mode,
+                                ns_steps=group["ns_steps"],
+                                polar_lower_bound=group.get("polar_lower_bound", 2e-3),
+                                schatten8_norm=group.get("schatten8_norm", None),
+                                block_n=group["block_n"],
+                                spectral_gamma=group["spectral_gamma"],
+                                spectral_tau=group["spectral_tau"],
+                                rational_poles=group.get("rational_poles", 6),
+                                cached_v=None if need_refresh else cached_v,
+                                return_v=True,
+                                compute_dtype=group["compute_dtype"],
+                                rms_normalize=group["rms_normalize"],
+                            )
+                            if need_refresh and new_v is not None:
+                                self._bucket_v_cache[cache_key] = new_v
+                        else:
+                            D_stack = compute_spectral_direction_batched(
+                                X_stack,
+                                mode=mode,
+                                ns_steps=group["ns_steps"],
+                                polar_lower_bound=group.get("polar_lower_bound", 2e-3),
+                                schatten8_norm=group.get("schatten8_norm", None),
+                                block_n=group["block_n"],
+                                spectral_gamma=group["spectral_gamma"],
+                                spectral_tau=group["spectral_tau"],
+                                rational_poles=group.get("rational_poles", 6),
+                                compute_dtype=group["compute_dtype"],
+                                rms_normalize=group["rms_normalize"],
+                            )
                         for idx, (p, _, trans) in enumerate(items):
                             direction = D_stack[idx].transpose(0, 1) if trans else D_stack[idx]
                             if wd > 0.0:
@@ -594,6 +697,7 @@ class SVDTextOptimizer(Optimizer):
                             block_n=group["block_n"],
                             spectral_gamma=group["spectral_gamma"],
                             spectral_tau=group["spectral_tau"],
+                            rational_poles=group.get("rational_poles", 6),
                             subspace_rank=group["subspace_rank"],
                             subspace_residual=group["subspace_residual"],
                             svd_method=group["svd_method"],

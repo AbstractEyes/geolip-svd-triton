@@ -108,3 +108,73 @@ def test_arbitrary_rank_svd_and_polar_autograd():
         assert Q.shape == shape
         (Q.pow(2).sum() + S.sum()).backward()
         assert A.grad is not None and torch.isfinite(A.grad).all()
+
+
+@pytest.mark.parametrize("scale", [1e-20, 1e20])
+def test_fp32_extreme_scale_svd_and_polar_forward_backward(scale):
+    """Verify per-matrix max(|A|) pre-scaling + factored VJP never overflow/underflow at 10^(+-20)."""
+    torch.manual_seed(99)
+    U0 = torch.linalg.qr(torch.randn((3, 24, 6), dtype=torch.float64)).Q
+    V0 = torch.linalg.qr(torch.randn((3, 6, 6), dtype=torch.float64)).Q
+    s0 = torch.linspace(2.0, 0.5, 6, dtype=torch.float64).unsqueeze(0).expand(3, 6)
+    A_unit = torch.bmm(U0 * s0.unsqueeze(1), V0.transpose(1, 2)).float()
+    W = torch.randn_like(A_unit)
+
+    A_ref = A_unit.clone().requires_grad_(True)
+    Ur, _, Vhr = torch.linalg.svd(A_ref, full_matrices=False)
+    (torch.bmm(Ur, Vhr) * W).sum().backward()
+    g_ref = A_ref.grad.detach()
+
+    for fwd_m in ("gram_eigh", "block_jacobi", "hestenes"):
+        A_sc = (A_unit * scale).detach().requires_grad_(True)
+        U, S, Vh = batched_svd(A_sc, method=fwd_m, compute_dtype="fp32", bwd_method="pytorch")
+        recon_rel = (torch.bmm(U * S.unsqueeze(1), Vh) - A_sc).abs().max().item() / A_sc.abs().max().item()
+        assert recon_rel < 5e-4, f"{fwd_m} scale={scale} recon_rel={recon_rel}"
+        (torch.bmm(U, Vh) * W).sum().backward()
+        assert torch.isfinite(A_sc.grad).all()
+        g_err = (A_sc.grad * scale - g_ref).abs().max().item() / g_ref.abs().max().item()
+        assert g_err < 1e-3, f"{fwd_m} scale={scale} svd grad err={g_err}"
+
+    A_pol = (A_unit * scale).detach().requires_grad_(True)
+    Q = batched_polar(A_pol, method="gram_eigh", compute_dtype="fp32", bwd_method="pytorch")
+    (Q * W).sum().backward()
+    assert torch.isfinite(A_pol.grad).all()
+    p_err = (A_pol.grad * scale - g_ref).abs().max().item() / g_ref.abs().max().item()
+    assert p_err < 1e-3, f"polar scale={scale} grad err={p_err}"
+
+
+def test_factored_svd_vjp_preserves_exact_polar_grad_at_exact_degeneracy():
+    """With the factored sum-difference VJP, differentiating U@Vh through batched_svd matches Polar even at s_i==s_j."""
+    torch.manual_seed(321)
+    U0 = torch.linalg.qr(torch.randn((2, 12, 4), dtype=torch.float64)).Q
+    V0 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.float64)).Q
+    A = (2.0 * torch.bmm(U0, V0.transpose(1, 2))).detach()
+    W = torch.randn_like(A)
+
+    A_svd = A.clone().requires_grad_(True)
+    U, _, Vh = batched_svd(A_svd, method="torch", compute_dtype="fp64", bwd_method="pytorch")
+    (torch.bmm(U, Vh) * W).sum().backward()
+
+    A_pol = A.clone().requires_grad_(True)
+    Q = batched_polar(A_pol, method="torch", compute_dtype="fp64", bwd_method="pytorch")
+    (Q * W).sum().backward()
+
+    assert torch.isfinite(A_svd.grad).all()
+    assert (A_svd.grad - A_pol.grad).abs().max().item() < 1e-12
+
+
+def test_guard_latch_and_selective_repair():
+    """CUDA-graph-safe guard latch flags ill-conditioned rows and repair_bad fixes only flagged rows."""
+    torch.manual_seed(55)
+    A = torch.randn((8, 32, 4), dtype=torch.float32)
+    U0, _ = torch.linalg.qr(torch.randn((1, 32, 4), dtype=torch.float64))
+    V0, _ = torch.linalg.qr(torch.randn((1, 4, 4), dtype=torch.float64))
+    s_bad = torch.tensor([[1.0, 1e-1, 1e-3, 1e-5]], dtype=torch.float64)
+    A[3] = torch.bmm(U0 * s_bad.unsqueeze(1), V0.transpose(1, 2)).squeeze(0).float()
+
+    guard = torch.zeros((), dtype=torch.bool)
+    U, S, Vh = batched_svd(A, method="gram_eigh", compute_dtype="fp32", differentiable=False, guard=guard, repair_bad=True)
+    assert bool(guard.item()) is True
+    recon3 = ((U[3] * S[3].unsqueeze(0)) @ Vh[3] - A[3]).abs().max().item()
+    assert recon3 < 1e-5
+

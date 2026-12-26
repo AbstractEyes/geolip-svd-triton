@@ -138,7 +138,11 @@ def hestenes_svd_reference(
     iters = jacobi_iters if jacobi_iters is not None else (8 if N <= 8 else 10)
 
     with torch.amp.autocast("cuda", enabled=False):
-        W = A.to(compute_dtype).transpose(1, 2).contiguous().clone()  # (B, N, M)
+        A_c = A.to(compute_dtype)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        W = (A_c / safe_scale).transpose(1, 2).contiguous().clone()  # (B, N, M)
         Vh = torch.eye(N, device=A.device, dtype=compute_dtype).unsqueeze(0).expand(B, -1, -1).clone()
 
         for _ in range(iters):
@@ -173,14 +177,15 @@ def hestenes_svd_reference(
                     Vh[:, p, :] = c * vp_old - s * vq_old
                     Vh[:, q, :] = s * vp_old + c * vq_old
 
-        S = torch.linalg.vector_norm(W, dim=-1)
-        inv_s = torch.where(S > s_min, 1.0 / S.clamp_min(s_min), torch.zeros_like(S))
-        Ut = W * inv_s.unsqueeze(-1)
+        S_n = torch.linalg.vector_norm(W, dim=-1)
+        inv_sn = torch.where((S_n > s_min) & nonzero.squeeze(-1), 1.0 / S_n.clamp_min(s_min), torch.zeros_like(S_n))
+        Ut = W * inv_sn.unsqueeze(-1)
 
-        S, perm = torch.sort(S, dim=-1, descending=True)
+        S_n, perm = torch.sort(S_n, dim=-1, descending=True)
         Ut = torch.gather(Ut, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, M))
         Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
         U = Ut.transpose(1, 2).contiguous()
+        S = S_n * scale.squeeze(-1)
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
@@ -206,14 +211,18 @@ def triton_hestenes_svd(
     eff_block_m = min(block_m, triton.next_power_of_2(max(M, 16)))
 
     with torch.amp.autocast("cuda", enabled=False):
-        W = A.to(compute_dtype).transpose(1, 2).contiguous()  # (B, N, M)
-        S = torch.empty((B, N), dtype=compute_dtype, device=A.device)
+        A_c = A.to(compute_dtype)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        W = (A_c / safe_scale).transpose(1, 2).contiguous()  # (B, N, M)
+        S_n = torch.empty((B, N), dtype=compute_dtype, device=A.device)
         Vh = torch.empty((B, N, N), dtype=compute_dtype, device=A.device)
         # num_warps=1 ensures lockstep intra-warp memory ordering for in-place W and Vh updates
         # (no inter-warp read-after-write hazards when BLOCK_M > 32) and fast warp-shuffle tl.sum!
         _hestenes_svd_kernel[(B,)](
             W,
-            S,
+            S_n,
             Vh,
             M=M,
             N=N,
@@ -226,10 +235,11 @@ def triton_hestenes_svd(
             num_warps=1,
         )
         # Fast O(N*M) descending sort outside the kernel
-        S, perm = torch.sort(S, dim=-1, descending=True)
+        S_n, perm = torch.sort(S_n, dim=-1, descending=True)
         W = torch.gather(W, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, M))
         Vh = torch.gather(Vh, dim=1, index=perm.unsqueeze(-1).expand(-1, -1, N))
         U = W.transpose(1, 2).contiguous()
+        S = S_n * scale.squeeze(-1)
 
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
 
@@ -252,10 +262,15 @@ def qr_hestenes_svd(
     orig_dtype = A.dtype
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
         A_c = A.to(compute_dtype)
+        scale = A_c.abs().amax(dim=(1, 2), keepdim=True)
+        nonzero = scale > 0.0
+        safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+        A_n = A_c / safe_scale
         if M <= 2 * N:
-            U, S, Vh = triton_hestenes_svd(A_c, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
+            U, S_n, Vh = triton_hestenes_svd(A_n, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
         else:
-            Q, R = torch.linalg.qr(A_c, mode="reduced")
-            U_r, S, Vh = triton_hestenes_svd(R, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
+            Q, R = torch.linalg.qr(A_n, mode="reduced")
+            U_r, S_n, Vh = triton_hestenes_svd(R, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
             U = torch.bmm(Q, U_r)
+        S = S_n * scale.squeeze(-1)
     return U.to(orig_dtype), S.to(orig_dtype), Vh.to(orig_dtype)
