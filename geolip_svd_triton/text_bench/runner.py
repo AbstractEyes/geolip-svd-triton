@@ -57,6 +57,7 @@ class ArmSpec:
     spectral_tau: float = 0.1
     poly_deg: int = 8
     poly_lo: float = 1e-3
+    gamma_schedule: str = "const"
     refresh_interval: int = 8
     rational_poles: int = 6
     subspace_rank: int = 16
@@ -405,8 +406,24 @@ def run_single_arm(
         model.train()
         for step in range(start_step + 1, cfg.steps + 1):
             mult = _lr_multiplier(step - 1, cfg.steps, cfg.warmup_steps, cfg.min_lr_ratio)
+            sched = str(getattr(arm, "gamma_schedule", "const"))
+            if sched == "const":
+                g_blend = 1.0
+            else:
+                denom = max(1, cfg.steps - cfg.warmup_steps)
+                prog = min(1.0, max(0.0, (step - 1 - cfg.warmup_steps) / denom))
+                if sched == "cosine_ramp":
+                    g_blend = 0.0 if (step - 1) < cfg.warmup_steps else 0.5 * (1.0 - math.cos(math.pi * prog))
+                elif sched == "late_half":
+                    p_late = min(1.0, max(0.0, (prog - 0.35) / 0.65))
+                    g_blend = 0.5 * (1.0 - math.cos(math.pi * p_late))
+                elif sched == "inverse_ramp":
+                    g_blend = 0.5 * (1.0 + math.cos(math.pi * prog))
+                else:
+                    raise ValueError(f"Unknown gamma_schedule {sched!r}")
             for g, blr in zip(optimizer.param_groups, base_lrs):
                 g["lr"] = blr * mult
+                g["gamma_blend"] = g_blend
 
             if device.type == "cuda":
                 torch.cuda.synchronize()

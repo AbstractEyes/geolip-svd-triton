@@ -24,6 +24,10 @@ from .triton_medium_bwd import (
     triton_medium_polar_bwd,
     triton_medium_svd_bwd,
 )
+from .triton_cheb import (
+    HAS_TRITON_CHEB,
+    triton_cheb8_eval,
+)
 
 __all__ = [
     "DEFAULT_SMALL_JACOBI_ITERS",
@@ -31,6 +35,7 @@ __all__ = [
     "HAS_TRITON_BLOCK",
     "HAS_TRITON_HESTENES",
     "HAS_TRITON_MEDIUM_BWD",
+    "HAS_TRITON_CHEB",
     "dtype_tolerances",
     "triton_small_svd_fwd",
     "triton_small_polar_fwd",
@@ -44,4 +49,5 @@ __all__ = [
     "triton_hestenes_svd",
     "hestenes_svd_reference",
     "qr_hestenes_svd",
+    "triton_cheb8_eval",
 ]

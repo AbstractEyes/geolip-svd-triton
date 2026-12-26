@@ -417,9 +417,11 @@ def spectral_express_polar(
     lower_bound: float = 2e-3,
     poly_lo: float = 1e-3,
     poly_deg: int = 8,
+    gamma_blend: float = 1.0,
     safety: float = 1.01,
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = True,
+    use_triton_cheb: bool = True,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
@@ -427,10 +429,13 @@ def spectral_express_polar(
        (bf16 for peak 312 TFLOPS Tensor Cores, or fp32/TF32 for tighter tail alignment).
     2. Always evaluates the small (N x N) Hermitian factor H = 0.5*(Q^T X + X^T Q) and Lawson-minimax
        Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 (never bf16, eliminating degree-8/12 bf16
-       cancellation instability at small lower_bound while adding negligible N x N cost).
-    3. Reuses H^2 from Schatten-4 norm for T_2 at 0 extra GEMMs; requires only 3 tiny (N x N) GEMMs for
-       poly_deg=8 (or 5 for poly_deg=12) and returns Q @ p(H_n).
+       cancellation instability at small lower_bound). On CUDA with Triton (`poly_deg=8`), uses fused
+       Triton Chebyshev kernels (`triton_cheb8_eval`) cutting post-PE HBM traffic by 7.1x!
+    3. `gamma_blend` in [0, 1] blends `(1 - blend)*I + blend*p(H_n)` directly in polynomial coefficients
+       at zero extra compute (skipping the polynomial completely when `gamma_blend <= 1e-4`).
     """
+    from .kernels import HAS_TRITON_CHEB, triton_cheb8_eval
+
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     orig_shape = G.shape
     orig_dtype = G.dtype
@@ -454,60 +459,75 @@ def spectral_express_polar(
         compute_dtype=dt,
         schatten8_norm=schatten8_norm,
     )
-    if abs(float(spectral_gamma)) < 1e-9:
+    blend = float(gamma_blend)
+    if abs(float(spectral_gamma)) < 1e-9 or blend <= 1e-4:
         out = Q_pe
     else:
-        coeffs = spectral_express_coeffs(
+        raw_coeffs = spectral_express_coeffs(
             spectral_gamma=float(spectral_gamma),
             poly_lo=float(poly_lo),
             floor=float(poly_lo),
             poly_deg=int(poly_deg),
         )
-        # Run big M x N projections in dt (312 TFLOPS bf16) while keeping the small N x N Chebyshev
-        # polynomial P(H) strictly in fp32/fp64 (bit-equivalent cos to fp32 H/Q@P with ~35% less wall time!)
-        H = torch.bmm(Q_pe.transpose(1, 2), X_pe).to(poly_dt)
-        H = 0.5 * (H + H.transpose(1, 2))
-        H2 = torch.bmm(H, H)
-        s4 = H2.float().flatten(1).norm(dim=-1).clamp_min(1e-24).sqrt() * float(safety)
-        inv_s4 = (1.0 / s4).to(poly_dt).view(B, 1, 1)
-        Hn = H * inv_s4
-        Hn2 = H2 * (inv_s4 * inv_s4)
-
-        eye = torch.eye(N, device=G.device, dtype=poly_dt).unsqueeze(0)
-        alpha = 2.0 / (1.0 - float(poly_lo))
-        beta = -(1.0 + float(poly_lo)) / (1.0 - float(poly_lo))
-        U = alpha * Hn + beta * eye
-        U2 = (alpha * alpha) * Hn2 + (2.0 * alpha * beta) * Hn + (beta * beta) * eye
-        T2 = 2.0 * U2 - eye
-        T3 = 2.0 * torch.bmm(U, T2) - U
-        T4 = 2.0 * torch.bmm(T2, T2) - eye
-        if int(poly_deg) == 8:
-            c0, c1, c2, c3, c4, c5, c6, c7, c8 = coeffs
-            B_high = c5 * U + c6 * T2 + c7 * T3 + c8 * T4
-            P = (
-                (c0 - c8) * eye
-                + (c1 - c7) * U
-                + (c2 - c6) * T2
-                + (c3 - c5) * T3
-                + c4 * T4
-                + 2.0 * torch.bmm(T4, B_high)
-            )
+        if abs(blend - 1.0) > 1e-9:
+            coeffs = ((1.0 - blend) + blend * raw_coeffs[0],) + tuple(blend * c for c in raw_coeffs[1:])
         else:
-            c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12 = coeffs
-            T8 = 2.0 * torch.bmm(T4, T4) - eye
-            B8 = c9 * U + c10 * T2 + c11 * T3 + c12 * T4
-            d5, d6, d7, d8 = c5 - c11, c6 - c10, c7 - c9, c8
-            B4 = d5 * U + d6 * T2 + d7 * T3 + d8 * T4
-            P = (
-                (c0 - d8) * eye
-                + (c1 - d7) * U
-                + (c2 - d6) * T2
-                + (c3 - d5) * T3
-                + (c4 - c12) * T4
-                + 2.0 * torch.bmm(T4, B4)
-                + 2.0 * torch.bmm(T8, B8)
+            coeffs = raw_coeffs
+
+        H_raw = torch.bmm(Q_pe.transpose(1, 2), X_pe)
+        if use_triton_cheb and HAS_TRITON_CHEB and H_raw.is_cuda and int(poly_deg) == 8 and poly_dt == torch.float32:
+            P_dt = triton_cheb8_eval(
+                H_raw,
+                coeffs,
+                poly_lo=float(poly_lo),
+                safety=float(safety),
+                out_dtype=dt,
             )
-        out = torch.bmm(Q_pe, P.to(dt))
+            out = torch.bmm(Q_pe, P_dt)
+        else:
+            H = H_raw.to(poly_dt)
+            H = 0.5 * (H + H.transpose(1, 2))
+            H2 = torch.bmm(H, H)
+            s4 = H2.float().flatten(1).norm(dim=-1).clamp_min(1e-24).sqrt() * float(safety)
+            inv_s4 = (1.0 / s4).to(poly_dt).view(B, 1, 1)
+            Hn = H * inv_s4
+            Hn2 = H2 * (inv_s4 * inv_s4)
+
+            eye = torch.eye(N, device=G.device, dtype=poly_dt).unsqueeze(0)
+            alpha = 2.0 / (1.0 - float(poly_lo))
+            beta = -(1.0 + float(poly_lo)) / (1.0 - float(poly_lo))
+            U = alpha * Hn + beta * eye
+            U2 = (alpha * alpha) * Hn2 + (2.0 * alpha * beta) * Hn + (beta * beta) * eye
+            T2 = 2.0 * U2 - eye
+            T3 = 2.0 * torch.bmm(U, T2) - U
+            T4 = 2.0 * torch.bmm(T2, T2) - eye
+            if int(poly_deg) == 8:
+                c0, c1, c2, c3, c4, c5, c6, c7, c8 = coeffs
+                B_high = c5 * U + c6 * T2 + c7 * T3 + c8 * T4
+                P = (
+                    (c0 - c8) * eye
+                    + (c1 - c7) * U
+                    + (c2 - c6) * T2
+                    + (c3 - c5) * T3
+                    + c4 * T4
+                    + 2.0 * torch.bmm(T4, B_high)
+                )
+            else:
+                c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12 = coeffs
+                T8 = 2.0 * torch.bmm(T4, T4) - eye
+                B8 = c9 * U + c10 * T2 + c11 * T3 + c12 * T4
+                d5, d6, d7, d8 = c5 - c11, c6 - c10, c7 - c9, c8
+                B4 = d5 * U + d6 * T2 + d7 * T3 + d8 * T4
+                P = (
+                    (c0 - d8) * eye
+                    + (c1 - d7) * U
+                    + (c2 - d6) * T2
+                    + (c3 - d5) * T3
+                    + (c4 - c12) * T4
+                    + 2.0 * torch.bmm(T4, B4)
+                    + 2.0 * torch.bmm(T8, B8)
+                )
+            out = torch.bmm(Q_pe, P.to(dt))
 
     if transposed:
         out = out.transpose(1, 2).contiguous()

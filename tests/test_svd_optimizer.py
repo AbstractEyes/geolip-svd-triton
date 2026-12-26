@@ -290,3 +290,47 @@ def test_spectral_express_bf16_hybrid_safety_and_deg12():
     loss.backward()
     opt.step()
     assert all(torch.isfinite(p).all() for p in model.parameters())
+
+
+def test_spectral_express_gamma_blend_and_schedule(tmp_path):
+    """gamma_blend=0 matches Polar Express, gamma_blend=0.5 matches exact 0.5*(Polar+Full), and cosine_ramp sweeps cleanly."""
+    from geolip_svd_triton.dispatch import polar_express_polar, spectral_express_polar
+
+    torch.manual_seed(2028)
+    X = torch.randn((2, 32, 16), dtype=torch.float32)
+    q0 = polar_express_polar(X, steps=6, lower_bound=2e-3, compute_dtype=torch.float32)
+    b0 = spectral_express_polar(X, spectral_gamma=-0.10, steps=6, lower_bound=2e-3, gamma_blend=0.0, compute_dtype=torch.float32)
+    b1 = spectral_express_polar(X, spectral_gamma=-0.10, steps=6, lower_bound=2e-3, gamma_blend=1.0, compute_dtype=torch.float32)
+    b_mid = spectral_express_polar(X, spectral_gamma=-0.10, steps=6, lower_bound=2e-3, gamma_blend=0.5, compute_dtype=torch.float32)
+
+    assert (b0 - q0).abs().max().item() < 1e-6
+    assert (b_mid - 0.5 * (q0 + b1)).abs().max().item() < 1e-5
+
+    ds = prepare_byte_dataset("synthetic", cache_dir=str(tmp_path / "cache"), max_train_bytes=32768, max_val_bytes=8192)
+    arms = [
+        ArmSpec(
+            name="se_ramp",
+            mode="spectral_express",
+            lr=3e-3,
+            adamw_lr=6e-4,
+            ns_steps=6,
+            spectral_gamma=-0.10,
+            gamma_schedule="cosine_ramp",
+            seed=42,
+        ),
+    ]
+    cfg = SweepConfig(
+        preset="tiny_cpu",
+        seq_len=32,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        steps=4,
+        warmup_steps=1,
+        eval_interval=2,
+        eval_batches=2,
+        output_dir=str(tmp_path / "ramp_run"),
+    )
+    summary = run_optimizer_sweep(arms, cfg, ds, verbose=False)
+    assert summary["receipts"][0]["completed"] is True
+    assert summary["receipts"][0]["nonfinite_steps"] == 0
+

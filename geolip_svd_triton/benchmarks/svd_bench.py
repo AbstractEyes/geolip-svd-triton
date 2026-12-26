@@ -732,11 +732,21 @@ def run_fast_whitening_benchmark(
             iters=iters,
         )
 
-        # 1) spectral_express Hybrid (bf16 PE_6 + fp32 P_8(H))
+        # 1) spectral_express Hybrid (bf16 PE_6 + fused Triton fp32 P_8(H))
         dt_hyb = "bf16" if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else "fp32"
         out_hyb = compute_spectral_direction_batched(
             X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
         ).float()
+        # Verify fused Triton Chebyshev matches eager PyTorch Chebyshev on CUDA
+        if device.type == "cuda" and label == buckets[0][0]:
+            out_tr = spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, compute_dtype=torch.bfloat16, use_triton_cheb=True
+            ).float()
+            out_pt = spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, compute_dtype=torch.bfloat16, use_triton_cheb=False
+            ).float()
+            cheb_rel = float((out_tr - out_pt).abs().max().item() / (out_pt.abs().max().item() + 1e-12))
+            assert cheb_rel < 2e-2, f"Fused Triton Chebyshev parity drift too large: {cheb_rel:.3e}"
         t_hyb = _sync_time(
             lambda: compute_spectral_direction_batched(
                 X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
