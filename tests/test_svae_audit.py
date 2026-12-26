@@ -8,12 +8,14 @@ from geolip_svd_triton.svae_audit import (
     AuditPatchSVAE,
     batched_procrustes_align,
     cell14_random_noise,
+    compute_patch_seam_ratio,
     compute_weight_drift,
     cv_of_matrix,
     effective_rank_svae,
     extract_alpha_profile,
     generate_16_noise,
     probe_u5_projective_codebook,
+    recon_quality_metrics,
 )
 
 
@@ -93,3 +95,21 @@ def test_noise_generators_and_spectral_helpers():
     assert noisy.shape == clean.shape and torch.isfinite(noisy).all()
     assert cv_of_matrix(torch.randn(64, 16), n_samples=50, seed=1) > 0.0
     assert float(effective_rank_svae(torch.ones(2, 16)).mean().item()) > 15.9
+
+
+def test_recon_quality_metrics_and_seam_detector():
+    # Identical image -> perfect PSNR, SSIM=1, sharpness=1
+    x = torch.randn(2, 3, 64, 64) * 0.5
+    m_id = recon_quality_metrics(x, x, patch_size=16)
+    assert m_id["psnr_db"] >= 100.0
+    assert m_id["ssim"] > 0.999
+    assert abs(m_id["sharpness_ratio"] - 1.0) < 1e-4
+
+    # Blocky 16x16 patch image should spike seam_ratio well above 1.0
+    blocky = torch.zeros(1, 3, 64, 64)
+    for by in range(4):
+        for bx in range(4):
+            val = 0.8 if (bx + by) % 2 == 0 else 0.2
+            blocky[:, :, by * 16 : (by + 1) * 16, bx * 16 : (bx + 1) * 16] = val
+    blocky = blocky + torch.randn_like(blocky) * 0.01
+    assert compute_patch_seam_ratio(blocky, patch_size=16) > 5.0

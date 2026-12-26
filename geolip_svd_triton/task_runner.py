@@ -438,6 +438,7 @@ def run_task(
                 sigmas=tuple(float(s) for s in params.get("sigmas", (0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.5, 2.0))),
                 include_trajectory=bool(params.get("include_trajectory", True)),
                 bench_batch_size=int(params.get("bench_batch_size", 32)),
+                artifact_dir=os.path.join(results_dir, "audits", task_id),
                 profile=profile,
                 verbose=verbose,
             )
@@ -605,6 +606,11 @@ def run_task_queue(
                 q_json: "queue_status.json",
                 q_md: "queue_status.md",
             }
+            out_dict = r.get("output")
+            if isinstance(out_dict, dict):
+                for art_p in out_dict.get("visual_artifacts") or []:
+                    if isinstance(art_p, str) and os.path.exists(art_p):
+                        file_map[art_p] = f"audits/{tid}/{os.path.basename(art_p)}"
             syncer.upload_files(
                 file_map,
                 commit_message=f"[{profile.tier}] task {tid} ({r['type']}): {r['status']}",

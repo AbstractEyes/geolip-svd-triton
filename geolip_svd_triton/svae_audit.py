@@ -1,5 +1,5 @@
 """
-svae_audit.py — Forensic Audit & Triton-SVD Benchmark for PatchSVAE / Grandmaster (v30).
+svae_audit.py — Forensic Recon-Quality Parity & Triton-SVD Benchmark for PatchSVAE / Grandmaster (v30).
 
 Self-contained, strictly read-only audit suite for Hugging Face `AbstractPhil/geolip-SVAE`
 checkpoints (Fresnel v12, Johanna v16, Grandmaster v30 + epoch trajectory). Reproduces
@@ -10,16 +10,23 @@ Audits performed:
   1. Checkpoint metadata & per-module weight drift (v16 Johanna -> v30 Grandmaster,
      and v12 Fresnel <-> v30 Grandmaster across ep05 / ep25 / best(ep44) / ep50).
   2. Spectral cross-attention per-mode alpha profiles (alpha_0..alpha_15).
-  3. Clean & noisy ImageNet-128 denoising curve (sigma in {0, 0.1, 0.2, 0.5, 0.8, 1.0,
-     1.5, 2.0} + Cell-14 mixed noise), comparing Fresnel, Johanna, and Grandmaster.
-  4. 16-noise-type response & energy survival (does Grandmaster reconstruct or suppress
-     pure noise?) plus iterative multi-pass stability (k = 1, 2, 3, 5).
-  5. Procrustes basis alignment (U_gm vs U_fresnel vs U_johanna) & zero-shot cross-wiring
-     tests (Grandmaster/Johanna encoder -> Fresnel/Grandmaster decoder).
-  6. Canonical U5 projective-axis codebook probe on RP^(D-1) (antipodal pairs, n_axes,
+  3. Real ImageNet-128 clean & noisy denoising quality curve (sigma in {0, 0.1, 0.2,
+     0.5, 0.8, 1.0, 1.5, 2.0} + Cell-14 mixed noise): true [0,1] RGB PSNR, SSIM,
+     edge sharpness ratio, high-frequency FFT retention, and 16x16 patch-seam ratio
+     comparing Grandmaster (1-pass & multi-pass), Johanna, and Fresnel.
+  4. 6-way mechanistic bottleneck decomposition at sigma=0.5 & 1.0 (full GM vs
+     cross-attention ablated S_orig vs oracle S vs oracle (U,Vt)).
+  5. 16-noise-type response & energy survival (does Grandmaster reconstruct or suppress
+     pure noise?).
+  6. Procrustes basis alignment (U_gm vs U_fresnel vs U_johanna) & zero-shot cross-wiring.
+  7. Canonical U5 projective-axis codebook probe on RP^(D-1) (antipodal pairs, n_axes,
      mean projective angle, uniform baseline deviation, is_projective_clean).
-  7. Live drop-in Triton / factored D=16 SVD parity & end-to-end F+B speedup on real
-     v30_grandmaster at Cell-14 training batch size (B=32, 128x128 -> 2048x256x16).
+  8. Unified Drop-In Triton / Factored D=16 SVD **Recon-Quality Parity + Speed Gate**
+     inside real v30_grandmaster: compares torch_svd_fp64, gram_eigh_fp64,
+     triton_factored_fp64, torch_svd_fp32, and triton_factored_fp32 on BOTH
+     denoised image quality parity (PSNR, dPSNR, SSIM, dSSIM, sharpness, seam ratio,
+     pixel max diff, encoder gradient rel err) AND end-to-end fwd / F+B wall-clock
+     speedup at Cell-14 training batch size (B=32, 128x128 -> 2048x256x16).
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ from __future__ import annotations
 import math
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -322,6 +329,95 @@ def load_svae_checkpoint_from_hf(
 
 
 # ---------------------------------------------------------------------------
+# True [0, 1] RGB Reconstruction Quality Metrics (PSNR, SSIM, Sharpness, HF, Seams)
+# ---------------------------------------------------------------------------
+
+def denorm_imagenet_01(x: torch.Tensor) -> torch.Tensor:
+    mean = torch.tensor(IMAGENET_MEAN, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
+    return (x * std + mean).clamp(0.0, 1.0)
+
+
+def compute_psnr_01(pred01: torch.Tensor, ref01: torch.Tensor) -> float:
+    mse = float(F.mse_loss(pred01.float(), ref01.float()).item())
+    if mse <= 1e-12:
+        return 120.0
+    return float(10.0 * math.log10(1.0 / mse))
+
+
+def compute_ssim_01(pred01: torch.Tensor, ref01: torch.Tensor, window: int = 7) -> float:
+    x = pred01.float()
+    y = ref01.float()
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    pad = window // 2
+    mu_x = F.avg_pool2d(x, window, stride=1, padding=pad)
+    mu_y = F.avg_pool2d(y, window, stride=1, padding=pad)
+    sig_x = (F.avg_pool2d(x * x, window, stride=1, padding=pad) - mu_x * mu_x).clamp(min=0.0)
+    sig_y = (F.avg_pool2d(y * y, window, stride=1, padding=pad) - mu_y * mu_y).clamp(min=0.0)
+    sig_xy = F.avg_pool2d(x * y, window, stride=1, padding=pad) - mu_x * mu_y
+    num = (2.0 * mu_x * mu_y + c1) * (2.0 * sig_xy + c2)
+    den = (mu_x * mu_x + mu_y * mu_y + c1) * (sig_x + sig_y + c2)
+    return float((num / den).mean().item())
+
+
+def compute_sharpness_ratio(pred01: torch.Tensor, ref01: torch.Tensor) -> float:
+    """Mean spatial gradient ratio (1.0 = matched edge sharpness; <1 blurry, >1 noisy/ringing)."""
+    def _grad(t: torch.Tensor) -> float:
+        tf = t.float()
+        dx = (tf[:, :, :, 1:] - tf[:, :, :, :-1]).abs().mean()
+        dy = (tf[:, :, 1:, :] - tf[:, :, :-1, :]).abs().mean()
+        return float((dx + dy).item() * 0.5)
+
+    return _grad(pred01) / max(_grad(ref01), 1e-8)
+
+
+def compute_high_freq_ratio(pred01: torch.Tensor, ref01: torch.Tensor, cutoff: float = 0.15) -> float:
+    """RMS radial high-frequency FFT amplitude ratio (r > cutoff of Nyquist)."""
+    def _hf(t: torch.Tensor) -> float:
+        gray = t.float().mean(dim=1)
+        F2 = torch.fft.rfft2(gray)
+        H, W = gray.shape[-2], gray.shape[-1]
+        fy = torch.fft.fftfreq(H, device=t.device).unsqueeze(-1)
+        fx = torch.fft.rfftfreq(W, device=t.device).unsqueeze(0)
+        mask = torch.sqrt(fx * fx + fy * fy) > cutoff
+        return float(F2.abs()[:, mask].pow(2).mean().item())
+
+    return math.sqrt(_hf(pred01) / max(_hf(ref01), 1e-12))
+
+
+def compute_patch_seam_ratio(img01: torch.Tensor, patch_size: int = 16) -> float:
+    """Ratio of mean pixel jump across patch boundaries vs interior pixel jumps (1.0 = seamless)."""
+    tf = img01.float()
+    H, W = tf.shape[-2], tf.shape[-1]
+    dx = (tf[:, :, :, 1:] - tf[:, :, :, :-1]).abs()  # width W-1; seam at index ps-1, 2*ps-1, ...
+    dy = (tf[:, :, 1:, :] - tf[:, :, :-1, :]).abs()
+    seam_x = [i for i in range(patch_size - 1, W - 1, patch_size)]
+    seam_y = [i for i in range(patch_size - 1, H - 1, patch_size)]
+    if not seam_x or not seam_y:
+        return 1.0
+    int_x = [i for i in range(W - 1) if i not in seam_x]
+    int_y = [i for i in range(H - 1) if i not in seam_y]
+    seam_val = 0.5 * (float(dx[:, :, :, seam_x].mean().item()) + float(dy[:, :, seam_y, :].mean().item()))
+    int_val = 0.5 * (float(dx[:, :, :, int_x].mean().item()) + float(dy[:, :, int_y, :].mean().item()))
+    return seam_val / max(int_val, 1e-8)
+
+
+def recon_quality_metrics(pred_norm: torch.Tensor, ref_norm: torch.Tensor, patch_size: int = 16) -> Dict[str, float]:
+    pred01 = denorm_imagenet_01(pred_norm)
+    ref01 = denorm_imagenet_01(ref_norm)
+    return {
+        "norm_mse": round(float(F.mse_loss(pred_norm.float(), ref_norm.float()).item()), 6),
+        "rgb_l1": round(float((pred01 - ref01).abs().mean().item()), 5),
+        "psnr_db": round(compute_psnr_01(pred01, ref01), 3),
+        "ssim": round(compute_ssim_01(pred01, ref01), 5),
+        "sharpness_ratio": round(compute_sharpness_ratio(pred01, ref01), 4),
+        "hf_ratio": round(compute_high_freq_ratio(pred01, ref01), 4),
+        "seam_ratio": round(compute_patch_seam_ratio(pred01, patch_size=patch_size), 4),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Geometric & Codebook Metrics (exact mirrors of geolip-svae)
 # ---------------------------------------------------------------------------
 
@@ -374,11 +470,7 @@ def probe_u5_projective_codebook(
     uniform_samples: int = 2048,
     seed: int = 0,
 ) -> Dict[str, Any]:
-    """Canonical U5 projective-axis codebook probe on RP^(D-1).
-
-    Args:
-        M_batches: `[N_total, V, D]` row-normalized encoder outputs (aggregated by mean).
-    """
+    """Canonical U5 projective-axis codebook probe on RP^(D-1)."""
     M_mean = M_batches.detach().float().cpu().mean(dim=0)  # [V, D]
     V, D = int(M_mean.shape[0]), int(M_mean.shape[1])
     row_norms = M_mean.norm(dim=1)
@@ -413,14 +505,12 @@ def probe_u5_projective_codebook(
         reps.append(_canonicalize_sign(unit[i].clone()))
     axes = torch.stack(reps, dim=0)
 
-    # Observed mean projective angle
     a_unit = axes / axes.norm(dim=1, keepdim=True).clamp_min(1e-12)
     a_cos = (a_unit @ a_unit.T).clamp(-1.0, 1.0)
     a_ang = torch.acos(a_cos.abs())
     iu = torch.triu_indices(axes.shape[0], axes.shape[0], offset=1)
     obs_angle = float(a_ang[iu[0], iu[1]].mean().item())
 
-    # Uniform RP^(D-1) baseline
     g = torch.Generator().manual_seed(seed)
     pts = torch.randn(uniform_samples, D, generator=g)
     pts = pts / pts.norm(dim=1, keepdim=True).clamp_min(1e-12)
@@ -447,18 +537,11 @@ def probe_u5_projective_codebook(
 
 
 def batched_procrustes_align(A: torch.Tensor, B: torch.Tensor) -> Tuple[torch.Tensor, float, float]:
-    """Compute orthogonal R minimizing ||A @ R - B||_F in fp64.
-
-    Args:
-        A, B: `[N, M, D]`
-    Returns:
-        R `[N, D, D]` (same dtype as A), mean rel residual, mean ||R - I||_F.
-    """
     A_d = A.double()
     B_d = B.double()
-    M = torch.bmm(A_d.transpose(1, 2), B_d)  # [N, D, D]
+    M = torch.bmm(A_d.transpose(1, 2), B_d)
     U, _, Vh = torch.linalg.svd(M)
-    R = torch.bmm(U, Vh)  # minimizes ||A @ R - B||_F
+    R = torch.bmm(U, Vh)
     diff = torch.bmm(A_d, R) - B_d
     rel_err = float((diff.norm(dim=(1, 2)) / (B_d.norm(dim=(1, 2)) + 1e-12)).mean().item())
     eye = torch.eye(A.shape[-1], device=A.device, dtype=torch.float64).unsqueeze(0)
@@ -494,7 +577,6 @@ def _module_group(key: str) -> str:
 
 
 def compute_weight_drift(model_a: nn.Module, model_b: nn.Module) -> Dict[str, Any]:
-    """Compare state_dict parameters between reference `model_a` and `model_b`."""
     sd_a = model_a.state_dict()
     sd_b = model_b.state_dict()
     groups: Dict[str, Dict[str, float]] = {}
@@ -543,11 +625,9 @@ def compute_weight_drift(model_a: nn.Module, model_b: nn.Module) -> Dict[str, An
         l2_diff = math.sqrt(max(acc["diff2"], 0.0))
         na = math.sqrt(max(acc["a2"], 1e-30))
         nb = math.sqrt(max(acc["b2"], 1e-30))
-        rel = l2_diff / na
-        cos = acc["dot"] / (na * nb)
         return {
-            "rel_l2": round(rel, 5),
-            "cos_sim": round(cos, 5),
+            "rel_l2": round(l2_diff / na, 5),
+            "cos_sim": round(acc["dot"] / (na * nb), 5),
             "l2_diff": round(l2_diff, 4),
             "norm_a": round(na, 4),
             "norm_b": round(nb, 4),
@@ -669,7 +749,6 @@ def generate_16_noise(noise_type: int, n: int, s: int = 128, seed: int = 42) -> 
 
 
 def cell14_random_noise(images: torch.Tensor, seed: int = 1234) -> torch.Tensor:
-    """Exact Cell-14 Grandmaster noise corruption (sigma ~ U[0.05, 1.5] + 20% salt-pepper)."""
     B, C, H, W = images.shape
     gen = torch.Generator(device=images.device).manual_seed(seed)
     sigma = torch.empty((B, 1, 1, 1), device=images.device).uniform_(0.05, 1.5, generator=gen)
@@ -687,7 +766,6 @@ def cell14_random_noise(images: torch.Tensor, seed: int = 1234) -> torch.Tensor:
 
 
 def load_real_eval_images(n: int = 64, img_size: int = 128) -> Tuple[torch.Tensor, str]:
-    """Load real ImageNet-128 validation images (streaming); fallback to TinyImageNet/synthetic."""
     mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
     std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
 
@@ -717,7 +795,6 @@ def load_real_eval_images(n: int = 64, img_size: int = 128) -> Tuple[torch.Tenso
         except Exception:
             continue
 
-    # Deterministic structured synthetic fallback (never crashes offline)
     gen = torch.Generator().manual_seed(777)
     imgs = []
     yy, xx = torch.meshgrid(torch.linspace(-1, 1, img_size), torch.linspace(-1, 1, img_size), indexing="ij")
@@ -758,14 +835,6 @@ def _batched_eval(model: AuditPatchSVAE, imgs: torch.Tensor, device: torch.devic
     }
 
 
-def _psnr_from_norm_mse(mse_norm: float) -> float:
-    """Approximate pixel-space [0,1] PSNR from ImageNet-normalized MSE (mean std ~ 0.226)."""
-    pix_mse = mse_norm * (0.226 ** 2)
-    if pix_mse <= 1e-12:
-        return 120.0
-    return float(10.0 * math.log10(1.0 / pix_mse))
-
-
 def _spectral_stats(out: Dict[str, torch.Tensor], cv_seed: int = 42) -> Dict[str, float]:
     S = out["S"]
     S_orig = out["S_orig"]
@@ -773,7 +842,6 @@ def _spectral_stats(out: Dict[str, torch.Tensor], cv_seed: int = 42) -> Dict[str
     S_mean = S.mean(dim=(0, 1))
     erank = float(effective_rank_svae(S.reshape(-1, D)).mean().item())
     s_delta = float((S - S_orig).abs().mean().item())
-    # Sample CV over 8 representative patches
     M_flat = out["M"].reshape(-1, out["M"].shape[-2], D)
     cvs = [cv_of_matrix(M_flat[i], n_samples=150, seed=cv_seed + i) for i in range(min(8, M_flat.shape[0]))]
     return {
@@ -787,74 +855,172 @@ def _spectral_stats(out: Dict[str, torch.Tensor], cv_seed: int = 42) -> Dict[str
 
 
 # ---------------------------------------------------------------------------
-# Triton / Factored D=16 SVD Parity & Speedup inside Real Grandmaster
+# Unified Recon-Quality Parity + Triton / Factored D=16 SVD Speed Benchmark
 # ---------------------------------------------------------------------------
 
-def _bench_triton_inside_grandmaster(
+def _bench_triton_recon_parity_and_speed(
     gm_model: AuditPatchSVAE,
+    real_imgs: torch.Tensor,
+    noisy_s05: torch.Tensor,
+    noisy_s10: torch.Tensor,
     device: torch.device,
     batch_size: int = 32,
     warmup: int = 3,
     iters: int = 10,
 ) -> Dict[str, Any]:
-    """Compare real Grandmaster (128x128, B=32 -> 2048x256x16) across SVD backends (fwd+bwd)."""
-    x = torch.randn((batch_size, 3, 128, 128), device=device, dtype=torch.float32)
+    """Evaluate BOTH real-image denoising recon parity (PSNR, SSIM, sharpness, seams, grad)
+    AND live wall-clock speed (fwd & F+B at Cell-14 B=32) across all SVD engines.
+    """
+    orig_engine = gm_model.svd_engine
+    eval_n = min(32, real_imgs.shape[0])
+    clean_sub = real_imgs[:eval_n]
+    n05_sub = noisy_s05[:eval_n]
+    n10_sub = noisy_s10[:eval_n]
 
-    # Parity check on B=4 (exact gradient comparison vs torch.linalg.svd fp64)
-    x_par = x[:4].clone()
+    # Build a B=batch_size timing tensor from real noisy images
+    reps = (batch_size + n05_sub.shape[0] - 1) // n05_sub.shape[0]
+    x_bench = n05_sub.repeat(reps, 1, 1, 1)[:batch_size].to(device)
+    x_grad = n05_sub[:4].to(device)
+    y_grad = clean_sub[:4].to(device)
 
-    def _run_one_fb(engine: str) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _grad_probe(engine: str) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         gm_model.svd_engine = engine
+        gm_model.train()
         gm_model.zero_grad(set_to_none=True)
-        out = gm_model(x_par)
-        loss = out["recon"].pow(2).mean()
+        out = gm_model(x_grad)
+        loss = F.mse_loss(out["recon"], y_grad)
         loss.backward()
         g_enc = gm_model.enc_out.weight.grad.detach().clone()
         return out["recon"].detach().clone(), out["svd"]["S"].detach().clone(), g_enc
 
-    orig_engine = gm_model.svd_engine
-    gm_model.train()
-    ref_recon, ref_S, ref_grad = _run_one_fb("torch_svd_fp64")
-
     engines = ["torch_svd_fp64", "gram_eigh_fp64", "triton_factored_fp64", "torch_svd_fp32", "triton_factored_fp32"]
+    ref_r_g, ref_S_g, ref_grad = _grad_probe("torch_svd_fp64")
+
+    # Eval recon quality on real noisy images for reference engine
+    gm_model.eval()
+    gm_model.svd_engine = "torch_svd_fp64"
+    ref_out05 = _batched_eval(gm_model, n05_sub, device)
+    ref_out10 = _batched_eval(gm_model, n10_sub, device)
+    ref_m05 = recon_quality_metrics(ref_out05["recon"], clean_sub)
+    ref_m10 = recon_quality_metrics(ref_out10["recon"], clean_sub)
+
     rows: List[Dict[str, Any]] = []
-    timings: Dict[str, float] = {}
+    timings_fwd: Dict[str, float] = {}
+    timings_fb: Dict[str, float] = {}
+    saved_recons_s05: Dict[str, torch.Tensor] = {}
 
     for eng in engines:
-        r_e, s_e, g_e = _run_one_fb(eng)
-        recon_diff = float((r_e - ref_recon).abs().max().item())
-        s_diff = float((s_e - ref_S).abs().max().item())
-        grad_rel = float((g_e - ref_grad).abs().max().item() / (ref_grad.abs().max().item() + 1e-12))
+        r_g, s_g, g_e = _grad_probe(eng)
+        recon_max_diff = float((r_g - ref_r_g).abs().max().item())
+        s_max_diff = float((s_g - ref_S_g).abs().max().item())
+        grad_rel_err = float((g_e - ref_grad).abs().max().item() / (ref_grad.abs().max().item() + 1e-12))
 
+        gm_model.eval()
         gm_model.svd_engine = eng
+        out05 = _batched_eval(gm_model, n05_sub, device)
+        out10 = _batched_eval(gm_model, n10_sub, device)
+        saved_recons_s05[eng] = out05["recon"]
+        m05 = recon_quality_metrics(out05["recon"], clean_sub)
+        m10 = recon_quality_metrics(out10["recon"], clean_sub)
+
+        d_psnr05 = abs(m05["psnr_db"] - ref_m05["psnr_db"])
+        d_ssim05 = abs(m05["ssim"] - ref_m05["ssim"])
+        d_psnr10 = abs(m10["psnr_db"] - ref_m10["psnr_db"])
+        is_fp64 = "fp64" in eng
+        parity_ok = (
+            d_psnr05 < (1e-3 if is_fp64 else 1e-2)
+            and d_ssim05 < (1e-4 if is_fp64 else 1e-3)
+            and d_psnr10 < (1e-3 if is_fp64 else 1e-2)
+            and grad_rel_err < (1e-4 if is_fp64 else 5e-3)
+        )
+
+        # Inference fwd timing (B=batch_size)
+        with torch.no_grad():
+            for _ in range(warmup):
+                _ = gm_model(x_bench)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = gm_model(x_bench)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            fwd_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+        # Training F+B timing (B=batch_size)
+        gm_model.train()
         for _ in range(warmup):
             gm_model.zero_grad(set_to_none=True)
-            gm_model(x)["recon"].pow(2).mean().backward()
+            gm_model(x_bench)["recon"].pow(2).mean().backward()
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
         for _ in range(iters):
             gm_model.zero_grad(set_to_none=True)
-            gm_model(x)["recon"].pow(2).mean().backward()
+            gm_model(x_bench)["recon"].pow(2).mean().backward()
         if device.type == "cuda":
             torch.cuda.synchronize()
-        ms = (time.perf_counter() - t0) * 1000.0 / iters
-        timings[eng] = ms
+        fb_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+        timings_fwd[eng] = fwd_ms
+        timings_fb[eng] = fb_ms
         rows.append(
             {
                 "svd_engine": eng,
-                "fb_ms": round(ms, 2),
-                "speedup_vs_torch_fp64": round(timings["torch_svd_fp64"] / max(ms, 1e-6), 2),
-                "recon_max_diff": float(f"{recon_diff:.2e}"),
-                "S_max_diff": float(f"{s_diff:.2e}"),
-                "enc_grad_rel_err": float(f"{grad_rel:.2e}"),
+                "fwd_ms": round(fwd_ms, 2),
+                "fb_ms": round(fb_ms, 2),
+                "fb_speedup": round(timings_fb["torch_svd_fp64"] / max(fb_ms, 1e-6), 2),
+                "psnr_s05": m05["psnr_db"],
+                "dPSNR_s05": round(d_psnr05, 5),
+                "ssim_s05": m05["ssim"],
+                "psnr_s10": m10["psnr_db"],
+                "sharp_s05": m05["sharpness_ratio"],
+                "seam_s10": m10["seam_ratio"],
+                "recon_diff": float(f"{recon_max_diff:.2e}"),
+                "grad_rel": float(f"{grad_rel_err:.2e}"),
+                "parity": "PASS" if parity_ok else "FAIL",
             }
         )
 
     gm_model.svd_engine = orig_engine
     gm_model.zero_grad(set_to_none=True)
     gm_model.eval()
-    return {"batch_size": batch_size, "n_patches": batch_size * 64, "rows": rows}
+    return {
+        "batch_size": batch_size,
+        "n_patches": batch_size * 64,
+        "eval_images": eval_n,
+        "all_parity_pass": all(r["parity"] == "PASS" for r in rows),
+        "rows": rows,
+        "_recons_s05": saved_recons_s05,
+    }
+
+
+def _save_recon_visual_grid(
+    out_path: str,
+    columns: Sequence[Tuple[str, torch.Tensor]],
+    n_rows: int = 4,
+) -> Optional[str]:
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    pad, header_h, sz = 4, 24, 128
+    n_rows = min(n_rows, columns[0][1].shape[0])
+    W = len(columns) * (sz + pad) + pad
+    H = header_h + n_rows * (sz + pad) + pad
+    canvas = Image.new("RGB", (W, H), (18, 18, 22))
+    draw = ImageDraw.Draw(canvas)
+    for ci, (title, tens_norm) in enumerate(columns):
+        x0 = pad + ci * (sz + pad)
+        draw.text((x0 + 3, 5), title[:19], fill=(235, 235, 240))
+        img01 = denorm_imagenet_01(tens_norm[:n_rows].cpu())
+        for ri in range(n_rows):
+            y0 = header_h + pad + ri * (sz + pad)
+            arr = (img01[ri].permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+            canvas.paste(Image.fromarray(arr), (x0, y0))
+    canvas.save(out_path)
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -868,10 +1034,11 @@ def run_grandmaster_audit(
     sigmas: Sequence[float] = (0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.5, 2.0),
     include_trajectory: bool = True,
     bench_batch_size: int = 32,
+    artifact_dir: Optional[str] = None,
     profile: Optional[GPUProfile] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Run the complete forensic audit on `v30_grandmaster` vs `v16_johanna_omega` & `v12_imagenet128`."""
+    """Run complete recon-quality parity + Triton D=16 audit on `v30_grandmaster` vs `v16` & `v12`."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     profile = profile or detect_gpu_profile()
 
@@ -928,7 +1095,7 @@ def run_grandmaster_audit(
         "v30_grandmaster": extract_alpha_profile(grandmaster),
     }
 
-    # 3. Real images clean + Gaussian sigma curve + Cell-14 mixed noise
+    # 3. Real images clean + Gaussian sigma curve + true RGB quality metrics (PSNR/SSIM/sharpness/HF/seams)
     if verbose:
         print(f"[GRANDMASTER AUDIT] Loading {n_images} real 128x128 validation images...")
     real_imgs, dataset_label = load_real_eval_images(n=n_images, img_size=128)
@@ -937,17 +1104,14 @@ def run_grandmaster_audit(
     g_clean = _batched_eval(grandmaster, real_imgs, device)
 
     clean_spectral_summary = {
-        "v12_fresnel": {
-            "mse_vs_orig": round(float(F.mse_loss(f_clean["recon"], real_imgs).item()), 6),
-            **_spectral_stats(f_clean),
-        },
+        "v12_fresnel": {**recon_quality_metrics(f_clean["recon"], real_imgs), **_spectral_stats(f_clean)},
         "v16_johanna": {
-            "mse_vs_orig": round(float(F.mse_loss(j_clean["recon"], real_imgs).item()), 6),
+            **recon_quality_metrics(j_clean["recon"], real_imgs),
             "mse_vs_fresnel": round(float(F.mse_loss(j_clean["recon"], f_clean["recon"]).item()), 6),
             **_spectral_stats(j_clean),
         },
         "v30_grandmaster": {
-            "mse_vs_orig": round(float(F.mse_loss(g_clean["recon"], real_imgs).item()), 6),
+            **recon_quality_metrics(g_clean["recon"], real_imgs),
             "mse_vs_fresnel": round(float(F.mse_loss(g_clean["recon"], f_clean["recon"]).item()), 6),
             "omega_mse_vs_fresnel": round(float(F.mse_loss(g_clean["S"], f_clean["S"]).item()), 6),
             **_spectral_stats(g_clean),
@@ -955,7 +1119,7 @@ def run_grandmaster_audit(
     }
 
     sigma_rows: List[Dict[str, Any]] = []
-    cached_noisy_outs: Dict[float, Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]] = {}
+    cached_noisy: Dict[float, Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]] = {}
     for sig in sigmas:
         sig_f = float(sig)
         if sig_f == 0.0:
@@ -967,31 +1131,33 @@ def run_grandmaster_audit(
             g_out = _batched_eval(grandmaster, noisy, device)
             j_out = _batched_eval(johanna, noisy, device)
             f_n_out = _batched_eval(fresnel, noisy, device)
-        if sig_f in (0.5, 1.0):
-            cached_noisy_outs[sig_f] = (g_out, j_out)
+        if sig_f in (0.2, 0.5, 1.0, 1.5):
+            cached_noisy[sig_f] = (noisy, g_out, j_out)
 
-        in_mse = float(F.mse_loss(noisy, real_imgs).item())
-        gm_vs_clean = float(F.mse_loss(g_out["recon"], real_imgs).item())
+        m_in = recon_quality_metrics(noisy, real_imgs)
+        m_gm = recon_quality_metrics(g_out["recon"], real_imgs)
+        m_j = recon_quality_metrics(j_out["recon"], real_imgs)
+        m_f = recon_quality_metrics(f_n_out["recon"], real_imgs)
         gm_vs_fresnel = float(F.mse_loss(g_out["recon"], f_clean["recon"]).item())
-        j_vs_clean = float(F.mse_loss(j_out["recon"], real_imgs).item())
-        f_vs_clean = float(F.mse_loss(f_n_out["recon"], real_imgs).item())
         gm_omega_mse = float(F.mse_loss(g_out["S"], f_clean["S"]).item())
-        psnr_in = _psnr_from_norm_mse(in_mse) if sig_f > 0 else 120.0
-        psnr_gm = _psnr_from_norm_mse(gm_vs_clean)
         g_spec = _spectral_stats(g_out)
         sigma_rows.append(
             {
                 "sigma": sig_f,
-                "input_mse": round(in_mse, 5),
-                "gm_vs_clean": round(gm_vs_clean, 5),
+                "in_psnr": m_in["psnr_db"] if sig_f > 0 else 120.0,
+                "in_ssim": m_in["ssim"] if sig_f > 0 else 1.0,
+                "gm_norm_mse": m_gm["norm_mse"],
                 "gm_vs_fresnel": round(gm_vs_fresnel, 5),
-                "psnr_gm_db": round(psnr_gm, 2),
-                "psnr_gain_db": round(psnr_gm - psnr_in, 2) if sig_f > 0 else 0.0,
-                "johanna_vs_clean": round(j_vs_clean, 5),
-                "fresnel_vs_clean": round(f_vs_clean, 5),
+                "gm_psnr": m_gm["psnr_db"],
+                "psnr_gain": round(m_gm["psnr_db"] - m_in["psnr_db"], 2) if sig_f > 0 else 0.0,
+                "gm_ssim": m_gm["ssim"],
+                "gm_sharp": m_gm["sharpness_ratio"],
+                "gm_hf": m_gm["hf_ratio"],
+                "gm_seam": m_gm["seam_ratio"],
+                "johanna_psnr": m_j["psnr_db"],
+                "fresnel_psnr": m_f["psnr_db"],
                 "gm_omega_mse": round(gm_omega_mse, 6),
                 "gm_erank": g_spec["erank"],
-                "gm_S_delta": g_spec["S_delta"],
             }
         )
 
@@ -999,8 +1165,8 @@ def run_grandmaster_audit(
     noisy_c14 = cell14_random_noise(real_imgs.to(device), seed=1234).cpu()
     g_c14 = _batched_eval(grandmaster, noisy_c14, device)
     c14_metrics = {
-        "input_mse": round(float(F.mse_loss(noisy_c14, real_imgs).item()), 5),
-        "gm_vs_clean": round(float(F.mse_loss(g_c14["recon"], real_imgs).item()), 5),
+        "input": recon_quality_metrics(noisy_c14, real_imgs),
+        "grandmaster": recon_quality_metrics(g_c14["recon"], real_imgs),
         "gm_vs_fresnel": round(float(F.mse_loss(g_c14["recon"], f_clean["recon"]).item()), 5),
         "gm_omega_mse_vs_fresnel": round(float(F.mse_loss(g_c14["S"], f_clean["S"]).item()), 6),
         **_spectral_stats(g_c14),
@@ -1008,25 +1174,67 @@ def run_grandmaster_audit(
 
     # Iterative multi-pass stability (k = 1, 2, 3, 5) at sigma = 0.5 and 1.0
     multipass_rows: List[Dict[str, Any]] = []
+    gm_2pass_recons: Dict[float, torch.Tensor] = {}
     for sig_f in (0.5, 1.0):
-        gen = torch.Generator().manual_seed(2026 + int(round(sig_f * 1000)))
-        cur = (real_imgs + torch.randn(real_imgs.shape, generator=gen) * sig_f).clamp(-4.0, 4.0)
+        cur = cached_noisy[sig_f][0]
         for k in range(1, 6):
             cur = _batched_eval(grandmaster, cur, device)["recon"]
+            if k == 2:
+                gm_2pass_recons[sig_f] = cur
             if k in (1, 2, 3, 5):
-                m_c = float(F.mse_loss(cur, real_imgs).item())
-                m_f = float(F.mse_loss(cur, f_clean["recon"]).item())
+                mk = recon_quality_metrics(cur, real_imgs)
                 multipass_rows.append(
                     {
                         "sigma": sig_f,
                         "passes": k,
-                        "gm_vs_clean": round(m_c, 5),
-                        "gm_vs_fresnel": round(m_f, 5),
-                        "psnr_db": round(_psnr_from_norm_mse(m_c), 2),
+                        "psnr_db": mk["psnr_db"],
+                        "ssim": mk["ssim"],
+                        "sharpness": mk["sharpness_ratio"],
+                        "hf_ratio": mk["hf_ratio"],
+                        "seam_ratio": mk["seam_ratio"],
+                        "norm_mse": mk["norm_mse"],
                     }
                 )
 
-    # 4. Pure 16-Noise-Type Battery (reconstruction vs suppression)
+    # 4. 6-way mechanistic bottleneck decomposition at sigma = 0.5 & 1.0
+    decomp_rows: List[Dict[str, Any]] = []
+    no_xattn_recon_s05 = None
+    gh = gw = 128 // 16
+    sub_n = min(32, real_imgs.shape[0])
+    with torch.no_grad():
+        clean_sub = real_imgs[:sub_n]
+        for sig_f in (0.5, 1.0):
+            _, g_o, _ = cached_noisy[sig_f]
+            r_full = g_o["recon"][:sub_n]
+            r_no_x = grandmaster.decode_from_svd(
+                g_o["U"][:sub_n].to(device), g_o["S_orig"][:sub_n].to(device), g_o["Vt"][:sub_n].to(device), gh, gw
+            ).cpu()
+            if sig_f == 0.5:
+                no_xattn_recon_s05 = r_no_x
+            r_gm_cS = grandmaster.decode_from_svd(
+                g_o["U"][:sub_n].to(device), g_clean["S"][:sub_n].to(device), g_o["Vt"][:sub_n].to(device), gh, gw
+            ).cpu()
+            r_f_cS = grandmaster.decode_from_svd(
+                g_o["U"][:sub_n].to(device), f_clean["S"][:sub_n].to(device), g_o["Vt"][:sub_n].to(device), gh, gw
+            ).cpu()
+            r_gm_cUV = grandmaster.decode_from_svd(
+                g_clean["U"][:sub_n].to(device), g_o["S"][:sub_n].to(device), g_clean["Vt"][:sub_n].to(device), gh, gw
+            ).cpu()
+            r_f_cUV_gmS = fresnel.decode_from_svd(
+                f_clean["U"][:sub_n].to(device), g_o["S"][:sub_n].to(device), f_clean["Vt"][:sub_n].to(device), gh, gw
+            ).cpu()
+            for variant, pred in [
+                ("GM(noisy) full 1-pass", r_full),
+                ("GM(noisy) NO cross-attn (S_orig)", r_no_x),
+                ("GM(noisy U,Vt) + GM(clean S)", r_gm_cS),
+                ("GM(noisy U,Vt) + Fresnel(clean S)", r_f_cS),
+                ("GM(clean U,Vt) + GM(noisy S)", r_gm_cUV),
+                ("Fresnel(clean U,Vt) + GM(noisy S)", r_f_cUV_gmS),
+            ]:
+                mq = recon_quality_metrics(pred, clean_sub)
+                decomp_rows.append({"sigma": sig_f, "variant": variant, **mq})
+
+    # 5. Pure 16-Noise-Type Battery (reconstruction vs suppression)
     noise16_rows: List[Dict[str, Any]] = []
     pure_gauss_for_u5 = None
     for ntype in range(16):
@@ -1049,11 +1257,11 @@ def run_grandmaster_audit(
             }
         )
 
-    # 5. Procrustes Basis Alignment & Zero-Shot Cross-Wiring (on first 16 real images -> 1024 patches)
-    sub_n = min(16, real_imgs.shape[0])
-    U_f_sub = f_clean["U"][:sub_n].reshape(-1, 256, 16).to(device)
-    U_j_c_sub = j_clean["U"][:sub_n].reshape(-1, 256, 16).to(device)
-    U_g_c_sub = g_clean["U"][:sub_n].reshape(-1, 256, 16).to(device)
+    # 6. Procrustes Basis Alignment & Raw Cross-Wiring
+    p_sub = min(16, real_imgs.shape[0])
+    U_f_sub = f_clean["U"][:p_sub].reshape(-1, 256, 16).to(device)
+    U_j_c_sub = j_clean["U"][:p_sub].reshape(-1, 256, 16).to(device)
+    U_g_c_sub = g_clean["U"][:p_sub].reshape(-1, 256, 16).to(device)
 
     procrustes_rows: List[Dict[str, Any]] = []
     for pair_name, Ua, Ub in [
@@ -1067,9 +1275,9 @@ def run_grandmaster_audit(
         )
 
     for sig_f in (0.5, 1.0):
-        g_o, j_o = cached_noisy_outs[sig_f]
-        U_gn = g_o["U"][:sub_n].reshape(-1, 256, 16).to(device)
-        U_jn = j_o["U"][:sub_n].reshape(-1, 256, 16).to(device)
+        _, g_o, j_o = cached_noisy[sig_f]
+        U_gn = g_o["U"][:p_sub].reshape(-1, 256, 16).to(device)
+        U_jn = j_o["U"][:p_sub].reshape(-1, 256, 16).to(device)
         for pair_name, Ua, Ub in [
             (f"GM(sig={sig_f}) -> Fresnel(clean)", U_gn, U_f_sub),
             (f"GM(sig={sig_f}) -> Johanna(sig={sig_f})", U_gn, U_jn),
@@ -1080,44 +1288,31 @@ def run_grandmaster_audit(
                 {"pair": pair_name, "procrustes_rel_err": round(rel_e, 5), "mean_R_minus_I": round(r_dist, 4)}
             )
 
-    # Zero-shot cross-wiring test (clean & sigma=0.5)
     cross_wire_rows: List[Dict[str, Any]] = []
-    gh = gw = 128 // 16
     with torch.no_grad():
         for tag, g_src, j_src in [
             ("clean", g_clean, j_clean),
-            ("sigma=0.5", cached_noisy_outs[0.5][0], cached_noisy_outs[0.5][1]),
+            ("sigma=0.5", cached_noisy[0.5][1], cached_noisy[0.5][2]),
         ]:
-            imgs_sub = real_imgs[:sub_n].to(device)
-            # Raw swaps (no rotation)
+            imgs_sub = real_imgs[:p_sub]
             rec_g_to_f = fresnel.decode_from_svd(
-                g_src["U"][:sub_n].to(device), g_src["S"][:sub_n].to(device), g_src["Vt"][:sub_n].to(device), gh, gw
-            )
+                g_src["U"][:p_sub].to(device), g_src["S"][:p_sub].to(device), g_src["Vt"][:p_sub].to(device), gh, gw
+            ).cpu()
             rec_j_to_g = grandmaster.decode_from_svd(
-                j_src["U"][:sub_n].to(device), j_src["S"][:sub_n].to(device), j_src["Vt"][:sub_n].to(device), gh, gw
-            )
+                j_src["U"][:p_sub].to(device), j_src["S"][:p_sub].to(device), j_src["Vt"][:p_sub].to(device), gh, gw
+            ).cpu()
             rec_f_to_g = grandmaster.decode_from_svd(
-                f_clean["U"][:sub_n].to(device), f_clean["S"][:sub_n].to(device), f_clean["Vt"][:sub_n].to(device), gh, gw
-            )
-            # Omega-only transplant: Fresnel (U_f, Vt_f) + Grandmaster S
-            rec_gmS_fUV = fresnel.decode_from_svd(
-                f_clean["U"][:sub_n].to(device), g_src["S"][:sub_n].to(device), f_clean["Vt"][:sub_n].to(device), gh, gw
-            )
-            # Grandmaster (U_gm, Vt_gm) + Fresnel clean S (tests whether basis or S limits denoising)
-            rec_fS_gmUV = grandmaster.decode_from_svd(
-                g_src["U"][:sub_n].to(device), f_clean["S"][:sub_n].to(device), g_src["Vt"][:sub_n].to(device), gh, gw
-            )
-            cross_wire_rows.extend(
-                [
-                    {"condition": tag, "wiring": "GM_enc -> Fresnel_dec (raw)", "mse_vs_clean": round(float(F.mse_loss(rec_g_to_f, imgs_sub).item()), 5)},
-                    {"condition": tag, "wiring": "Johanna_enc -> GM_dec (raw)", "mse_vs_clean": round(float(F.mse_loss(rec_j_to_g, imgs_sub).item()), 5)},
-                    {"condition": tag, "wiring": "Fresnel_enc -> GM_dec (raw)", "mse_vs_clean": round(float(F.mse_loss(rec_f_to_g, imgs_sub).item()), 5)},
-                    {"condition": tag, "wiring": "Fresnel(U,Vt) + GM(S) -> Fresnel_dec", "mse_vs_clean": round(float(F.mse_loss(rec_gmS_fUV, imgs_sub).item()), 5)},
-                    {"condition": tag, "wiring": "GM(U,Vt) + Fresnel(S) -> GM_dec", "mse_vs_clean": round(float(F.mse_loss(rec_fS_gmUV, imgs_sub).item()), 5)},
-                ]
-            )
+                f_clean["U"][:p_sub].to(device), f_clean["S"][:p_sub].to(device), f_clean["Vt"][:p_sub].to(device), gh, gw
+            ).cpu()
+            for wiring, pred in [
+                ("GM_enc -> Fresnel_dec (raw)", rec_g_to_f),
+                ("Johanna_enc -> GM_dec (raw)", rec_j_to_g),
+                ("Fresnel_enc -> GM_dec (raw)", rec_f_to_g),
+            ]:
+                mq = recon_quality_metrics(pred, imgs_sub)
+                cross_wire_rows.append({"condition": tag, "wiring": wiring, "psnr_db": mq["psnr_db"], "ssim": mq["ssim"], "norm_mse": mq["norm_mse"]})
 
-    # 6. U5 Projective Codebook Probe (RP^15) on BOTH clean ImageNet & pure Gaussian noise
+    # 7. U5 Projective Codebook Probe (RP^15) on BOTH clean ImageNet & pure Gaussian noise
     assert pure_gauss_for_u5 is not None
     f_gauss = _batched_eval(fresnel, pure_gauss_for_u5, device)
     j_gauss = _batched_eval(johanna, pure_gauss_for_u5, device)
@@ -1132,43 +1327,74 @@ def run_grandmaster_audit(
         ("v16_johanna", "gaussian_noise", j_gauss["M"]),
         ("v30_grandmaster", "gaussian_noise", g_gauss["M"]),
     ]:
-        # Average across patches then across images -> [N_total_patches, V, D]
         res = probe_u5_projective_codebook(M_src.reshape(-1, 256, 16))
         u5_rows.append({"model": name, "calibration": cal_name, **res})
 
-    # Free Fresnel & Johanna before Triton F+B peak-batch benchmark
+    # Free Fresnel & Johanna before live Triton recon-parity + F+B benchmark
     del fresnel, johanna
     cleanup_gpu()
 
-    # 7. Real Grandmaster Triton / Factored D=16 SVD F+B benchmark
+    # 8. Unified Recon-Quality Parity + Speed Gate across SVD engines inside real v30_grandmaster
     if verbose:
-        print(f"[GRANDMASTER AUDIT] Benchmarking Triton/Factored D=16 SVD inside live v30_grandmaster (B={bench_batch_size})...")
-    triton_bench = _bench_triton_inside_grandmaster(grandmaster, device=device, batch_size=bench_batch_size)
+        print(f"[GRANDMASTER AUDIT] Running Recon-Quality Parity + Triton D=16 Speed Gate (B={bench_batch_size})...")
+    triton_bench = _bench_triton_recon_parity_and_speed(
+        grandmaster,
+        real_imgs=real_imgs,
+        noisy_s05=cached_noisy[0.5][0],
+        noisy_s10=cached_noisy[1.0][0],
+        device=device,
+        batch_size=bench_batch_size,
+    )
+    recons_s05 = triton_bench.pop("_recons_s05")
+
+    # Save visual comparison grid PNG if artifact_dir provided
+    visual_artifacts: List[str] = []
+    if artifact_dir:
+        grid_path = os.path.join(artifact_dir, "grandmaster_v30_recon_parity.png")
+        cols = [
+            ("Original", real_imgs),
+            ("Fresnel clean", f_clean["recon"]),
+            ("Noisy s=0.5", cached_noisy[0.5][0]),
+            ("GM torch fp64", recons_s05["torch_svd_fp64"]),
+            ("GM Triton fp64", recons_s05["triton_factored_fp64"]),
+            ("GM Triton fp32", recons_s05["triton_factored_fp32"]),
+            ("GM 2-pass s=0.5", gm_2pass_recons[0.5]),
+            ("GM NO xattn", no_xattn_recon_s05),
+            ("Noisy s=1.0", cached_noisy[1.0][0]),
+            ("GM 1-pass s=1.0", cached_noisy[1.0][1]["recon"]),
+            ("GM 2-pass s=1.0", gm_2pass_recons[1.0]),
+        ]
+        saved_png = _save_recon_visual_grid(grid_path, cols, n_rows=4)
+        if saved_png:
+            visual_artifacts.append(saved_png)
 
     md_sections = [
-        f"# Grandmaster (`v30_grandmaster`) Forensic Audit ({profile.device_name})",
+        f"# Grandmaster (`v30_grandmaster`) Recon-Quality Parity & Triton-SVD Audit ({profile.device_name})",
         f"- Dataset: `{dataset_label}`",
+        "## Drop-In Triton / Factored `D=16` SVD — Recon-Quality Parity + Speed Gate (`B=32`, Real Noisy Images)",
+        format_markdown_table(triton_bench["rows"]),
+        "## Real ImageNet-128 Denoising Quality Curve (PSNR / SSIM / Sharpness / HF / 16x16 Seam Ratio)",
+        format_markdown_table(sigma_rows),
+        "## 6-Way Mechanistic Bottleneck Decomposition (`sigma=0.5 & 1.0`)",
+        format_markdown_table(decomp_rows),
+        "## Iterative Multi-Pass Stability (`k=1, 2, 3, 5`)",
+        format_markdown_table(multipass_rows),
         "## Weight Drift Trajectory (`v16_johanna_omega` -> `v30_grandmaster`)",
         format_markdown_table(trajectory_rows) if trajectory_rows else "(skipped)",
-        "## Gaussian Denoising Curve (ImageNet-128)",
-        format_markdown_table(sigma_rows),
-        "## Iterative Multi-Pass Stability",
-        format_markdown_table(multipass_rows),
         "## Pure 16-Noise-Type Response",
         format_markdown_table(noise16_rows),
         "## Procrustes Basis Alignment",
         format_markdown_table(procrustes_rows),
-        "## Zero-Shot Cross-Wiring Ablation",
+        "## Raw Cross-Wiring Swaps",
         format_markdown_table(cross_wire_rows),
         "## U5 Projective Codebook Probe (`RP^15`, `V=256, D=16`)",
         format_markdown_table(u5_rows),
-        "## Drop-In Triton / Factored `D=16` SVD Benchmark Inside Real `v30_grandmaster`",
-        format_markdown_table(triton_bench["rows"]),
     ]
 
     return {
-        "passed": True,
+        "passed": bool(triton_bench["all_parity_pass"]),
         "dataset": dataset_label,
+        "visual_artifacts": visual_artifacts,
         "checkpoints": {"v12_fresnel": f_meta, "v16_johanna": j_meta, "v30_grandmaster": g_meta},
         "weight_drift": {
             "v16_to_v30": drift_j_to_gm,
@@ -1180,6 +1406,7 @@ def run_grandmaster_audit(
         "clean_spectral_summary": clean_spectral_summary,
         "sigma_rows": sigma_rows,
         "cell14_mixed_noise": c14_metrics,
+        "decomp_rows": decomp_rows,
         "multipass_rows": multipass_rows,
         "noise16_rows": noise16_rows,
         "procrustes_rows": procrustes_rows,
