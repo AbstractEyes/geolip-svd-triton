@@ -250,13 +250,18 @@ def compute_spectral_direction(
     """Transform a 2D momentum matrix G (M, N) into its orthogonal/spectral update direction."""
     assert G.ndim == 2, f"Expected 2D matrix, got {G.shape}"
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
+    pe_dt = (
+        torch.bfloat16
+        if compute_dtype == "bf16" and (not G.is_cuda or torch.cuda.is_bf16_supported())
+        else dt
+    )
 
     if mode == "muon_ns5":
         use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
-        delta = newton_schulz_polar(G, steps=ns_steps, schatten8_norm=use_s8)
+        delta = newton_schulz_polar(G, steps=ns_steps, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "polar_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
-        delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
+        delta = polar_express_polar(G, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "spectral_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
         delta = spectral_express_polar(
@@ -264,6 +269,7 @@ def compute_spectral_direction(
             spectral_gamma=spectral_gamma,
             steps=ns_steps,
             lower_bound=polar_lower_bound,
+            compute_dtype=pe_dt,
             schatten8_norm=use_s8,
         )
     elif mode == "spectral_rational":
@@ -355,14 +361,19 @@ def compute_spectral_direction_batched(
     B, M, N = X_batch.shape
     orig_dtype = X_batch.dtype
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
+    pe_dt = (
+        torch.bfloat16
+        if compute_dtype == "bf16" and (not X_batch.is_cuda or torch.cuda.is_bf16_supported())
+        else dt
+    )
     new_v: Optional[Tensor] = None
 
     if mode == "muon_ns5":
         use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
-        delta = newton_schulz_polar(X_batch, steps=ns_steps, schatten8_norm=use_s8)
+        delta = newton_schulz_polar(X_batch, steps=ns_steps, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "polar_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
-        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, schatten8_norm=use_s8)
+        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8)
     elif mode == "spectral_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
         delta = spectral_express_polar(
@@ -370,6 +381,7 @@ def compute_spectral_direction_batched(
             spectral_gamma=spectral_gamma,
             steps=ns_steps,
             lower_bound=polar_lower_bound,
+            compute_dtype=pe_dt,
             schatten8_norm=use_s8,
         )
     elif mode == "spectral_rational":

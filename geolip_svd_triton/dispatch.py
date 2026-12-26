@@ -374,20 +374,26 @@ def spectral_express_coeffs(
     spectral_gamma: float = -0.10,
     poly_lo: float = 1e-3,
     floor: float = 1e-3,
+    poly_deg: int = 8,
 ) -> Tuple[float, ...]:
-    """Cached degree-8 Lawson-minimax Chebyshev coefficients for f(s) = max(s, floor)^spectral_gamma on [poly_lo, 1.0]."""
+    """Cached Lawson-minimax Chebyshev coefficients for f(s) = max(s, floor)^spectral_gamma on [poly_lo, 1.0].
+
+    Supports `poly_deg=8` (3 tiny N x N GEMMs) and `poly_deg=12` (5 tiny N x N GEMMs for kappa >= 1000).
+    """
+    deg = int(poly_deg)
+    assert deg in (8, 12), f"poly_deg must be 8 or 12, got {deg}"
     grid = np.unique(
         np.concatenate([
-            np.geomspace(poly_lo, 1.0, 2000),
+            np.geomspace(poly_lo, 1.0, 2500),
             np.linspace(poly_lo, 1.0, 2000),
         ])
     )
     target = np.maximum(grid, floor) ** float(spectral_gamma)
     u = 2.0 * (grid - poly_lo) / (1.0 - poly_lo) - 1.0
-    V = np.polynomial.chebyshev.chebvander(u, 8)
+    V = np.polynomial.chebyshev.chebvander(u, deg)
     w = np.ones_like(grid) / np.maximum(np.abs(target), 1e-6)
-    c = np.zeros(9, dtype=np.float64)
-    for _ in range(30):
+    c = np.zeros(deg + 1, dtype=np.float64)
+    for _ in range(35):
         sw = np.sqrt(w)
         c, *_ = np.linalg.lstsq(V * sw[:, None], target * sw, rcond=None)
         err = np.abs(V @ c - target) / np.maximum(np.abs(target), 1e-6)
@@ -402,18 +408,20 @@ def spectral_express_polar(
     steps: int = 6,
     lower_bound: float = 2e-3,
     poly_lo: float = 1e-3,
+    poly_deg: int = 8,
     safety: float = 1.01,
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = True,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
-    1. Computes exact Polar factor Q ~= U V^T via Schatten-8 Polar Express (`steps` quintic steps).
-    2. Forms symmetric H = 0.5*(Q^T X + X^T Q) = V diag(S) V^T on the smaller side (N x N) and
-       normalizes by its Schatten-4 upper bound ||H^2||_F^{1/2} (reusing H^2 for T_2 at 0 extra GEMMs!).
-    3. Evaluates degree-8 Lawson-minimax Chebyshev polynomial p(H_n) ~= S^gamma using only 3 tiny
-       (N x N) Paterson-Stockmeyer GEMMs (T_3, T_4, T_4 @ B_high) and returns Q @ p(H_n).
-    Achieves cos ~= 0.9993 against exact U S^{-0.10} V^T at kappa=500 with pure cuBLAS Tensor Cores.
+    1. Computes Polar factor Q ~= U V^T via Schatten-8 Polar Express (`steps` quintic steps) in `compute_dtype`
+       (bf16 for peak 312 TFLOPS Tensor Cores, or fp32/TF32 for tighter tail alignment).
+    2. Always evaluates the small (N x N) Hermitian factor H = 0.5*(Q^T X + X^T Q) and Lawson-minimax
+       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 (never bf16, eliminating degree-8/12 bf16
+       cancellation instability at small lower_bound while adding negligible N x N cost).
+    3. Reuses H^2 from Schatten-4 norm for T_2 at 0 extra GEMMs; requires only 3 tiny (N x N) GEMMs for
+       poly_deg=8 (or 5 for poly_deg=12) and returns Q @ p(H_n).
     """
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     orig_shape = G.shape
@@ -428,9 +436,10 @@ def spectral_express_polar(
     dt = compute_dtype if compute_dtype is not None else (
         torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
     )
-    X = X3.to(dt)
-    Q = polar_express_polar(
-        X,
+    poly_dt = torch.float64 if dt == torch.float64 else torch.float32
+    X_pe = X3.to(dt)
+    Q_pe = polar_express_polar(
+        X_pe,
         steps=steps,
         lower_bound=lower_bound,
         safety=safety,
@@ -438,22 +447,26 @@ def spectral_express_polar(
         schatten8_norm=schatten8_norm,
     )
     if abs(float(spectral_gamma)) < 1e-9:
-        out = Q
+        out = Q_pe
     else:
-        c0, c1, c2, c3, c4, c5, c6, c7, c8 = spectral_express_coeffs(
+        coeffs = spectral_express_coeffs(
             spectral_gamma=float(spectral_gamma),
             poly_lo=float(poly_lo),
             floor=float(poly_lo),
+            poly_deg=int(poly_deg),
         )
-        H = torch.bmm(Q.transpose(1, 2), X)
+        # Keep the small N x N Chebyshev evaluation in fp32/fp64 to avoid 7-bit bf16 cancellation
+        Q_p = Q_pe.to(poly_dt)
+        X_p = X3.to(poly_dt)
+        H = torch.bmm(Q_p.transpose(1, 2), X_p)
         H = 0.5 * (H + H.transpose(1, 2))
         H2 = torch.bmm(H, H)
         s4 = H2.float().flatten(1).norm(dim=-1).clamp_min(1e-24).sqrt() * float(safety)
-        inv_s4 = (1.0 / s4).to(dt).view(B, 1, 1)
+        inv_s4 = (1.0 / s4).to(poly_dt).view(B, 1, 1)
         Hn = H * inv_s4
         Hn2 = H2 * (inv_s4 * inv_s4)
 
-        eye = torch.eye(N, device=G.device, dtype=dt).unsqueeze(0)
+        eye = torch.eye(N, device=G.device, dtype=poly_dt).unsqueeze(0)
         alpha = 2.0 / (1.0 - float(poly_lo))
         beta = -(1.0 + float(poly_lo)) / (1.0 - float(poly_lo))
         U = alpha * Hn + beta * eye
@@ -461,16 +474,33 @@ def spectral_express_polar(
         T2 = 2.0 * U2 - eye
         T3 = 2.0 * torch.bmm(U, T2) - U
         T4 = 2.0 * torch.bmm(T2, T2) - eye
-        B_high = c5 * U + c6 * T2 + c7 * T3 + c8 * T4
-        P = (
-            (c0 - c8) * eye
-            + (c1 - c7) * U
-            + (c2 - c6) * T2
-            + (c3 - c5) * T3
-            + c4 * T4
-            + 2.0 * torch.bmm(T4, B_high)
-        )
-        out = torch.bmm(Q, P)
+        if int(poly_deg) == 8:
+            c0, c1, c2, c3, c4, c5, c6, c7, c8 = coeffs
+            B_high = c5 * U + c6 * T2 + c7 * T3 + c8 * T4
+            P = (
+                (c0 - c8) * eye
+                + (c1 - c7) * U
+                + (c2 - c6) * T2
+                + (c3 - c5) * T3
+                + c4 * T4
+                + 2.0 * torch.bmm(T4, B_high)
+            )
+        else:
+            c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12 = coeffs
+            T8 = 2.0 * torch.bmm(T4, T4) - eye
+            B8 = c9 * U + c10 * T2 + c11 * T3 + c12 * T4
+            d5, d6, d7, d8 = c5 - c11, c6 - c10, c7 - c9, c8
+            B4 = d5 * U + d6 * T2 + d7 * T3 + d8 * T4
+            P = (
+                (c0 - d8) * eye
+                + (c1 - d7) * U
+                + (c2 - d6) * T2
+                + (c3 - d5) * T3
+                + (c4 - c12) * T4
+                + 2.0 * torch.bmm(T4, B4)
+                + 2.0 * torch.bmm(T8, B8)
+            )
+        out = torch.bmm(Q_p, P)
 
     if transposed:
         out = out.transpose(1, 2).contiguous()
@@ -522,7 +552,11 @@ def spectral_rational_polar(
 
     Executes ALL m SPD shifts in ONE batched `torch.linalg.cholesky_ex` + ONE `torch.cholesky_solve`
     against I_N (no `eigh`, no `Polar Express`, works for any gamma in (-1, 1) across kappa=1000).
+    Uses IEEE fp32 matmul on the single Gram product X_n^T X_n so tiny eigenvalues near lower_bound
+    are never perturbed by 10-bit TF32 truncation before shifted Cholesky.
     """
+    from .hardware import ieee_fp32_matmul
+
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     orig_shape = G.shape
     orig_dtype = G.dtype
@@ -541,7 +575,7 @@ def spectral_rational_polar(
     )
     m = len(poles)
 
-    with torch.amp.autocast("cuda", enabled=False):
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
         X_c = X3.to(dt)
         frob = X_c.flatten(1).norm(dim=-1).clamp_min(1e-12).view(B, 1, 1)
         X_n = X_c / frob

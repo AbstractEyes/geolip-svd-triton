@@ -243,4 +243,50 @@ def test_fast_inverse_spectral_whitening_accuracy_and_cached_steps():
     assert all(torch.isfinite(p).all() for p in model.parameters())
 
 
+def test_spectral_express_bf16_hybrid_safety_and_deg12():
+    """Hybrid bf16 PE + fp32 Chebyshev must never explode at lower_bound=1e-3, and deg-12 must tighten kappa=1000."""
+    from geolip_svd_triton.dispatch import spectral_express_polar
+    from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer, compute_spectral_direction_batched
 
+    torch.manual_seed(2027)
+    U0, _ = torch.linalg.qr(torch.randn((2, 64, 32), dtype=torch.float32))
+    V0, _ = torch.linalg.qr(torch.randn((2, 32, 32), dtype=torch.float32))
+    s0 = torch.logspace(0.0, -3.0, 32, dtype=torch.float32).unsqueeze(0).expand(2, 32)
+    X = torch.bmm(U0 * s0.unsqueeze(1), V0.transpose(1, 2))
+
+    exact = compute_spectral_direction_batched(X, mode="spectral_power", spectral_gamma=-0.10)
+    out_hyb = compute_spectral_direction_batched(
+        X, mode="spectral_express", ns_steps=6, polar_lower_bound=1e-3, spectral_gamma=-0.10, compute_dtype="bf16"
+    )
+    out_d12 = spectral_express_polar(
+        X, spectral_gamma=-0.10, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12, compute_dtype=torch.float32
+    )
+
+    def _cos(a, b):
+        return float(((a * b).sum(dim=(1, 2)) / (a.flatten(1).norm(dim=-1) * b.flatten(1).norm(dim=-1))).mean().item())
+
+    assert torch.isfinite(out_hyb).all()
+    assert _cos(out_hyb, exact) > 0.95, f"Hybrid bf16-PE + fp32-P(H) exploded at lb=1e-3, kappa=1000: {_cos(out_hyb, exact):.5f}"
+    assert _cos(out_d12, exact) > 0.997, f"Degree-12 spectral_express cos too low at kappa=1000: {_cos(out_d12, exact):.5f}"
+
+    # At realistic LM kappa=316, hybrid bf16-PE + fp32-P(H) stays > 0.99
+    s_lm = torch.logspace(0.0, -2.5, 32, dtype=torch.float32).unsqueeze(0).expand(2, 32)
+    X_lm = torch.bmm(U0 * s_lm.unsqueeze(1), V0.transpose(1, 2))
+    exact_lm = compute_spectral_direction_batched(X_lm, mode="spectral_power", spectral_gamma=-0.10)
+    out_hyb_lm = compute_spectral_direction_batched(
+        X_lm, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=-0.10, compute_dtype="bf16"
+    )
+    assert _cos(out_hyb_lm, exact_lm) > 0.99, f"Hybrid bf16-PE cos too low at kappa=316: {_cos(out_hyb_lm, exact_lm):.5f}"
+
+    # Verify SVDTextOptimizer step with compute_dtype="bf16"
+    model = build_text_lm("tiny_cpu", seed=43, max_seq_len=32)
+    opt = SVDTextOptimizer.from_model(
+        model, mode="spectral_express", lr=3e-3, ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=-0.10, compute_dtype="bf16"
+    )
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    opt.zero_grad(set_to_none=True)
+    _, loss = model(x, targets=y)
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())

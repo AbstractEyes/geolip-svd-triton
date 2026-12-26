@@ -573,8 +573,9 @@ def run_extreme_scale_and_degenerate_gate(
 
             # Reference unit-scale Polar gradient (note: Q(c*A) = Q(A) => dQ/d(c*A) = (1/c) * dQ/dA)
             A_ref = A_unit.detach().clone().requires_grad_(True)
-            U_r, S_r, Vh_r = torch.linalg.svd(A_ref, full_matrices=False)
-            ((torch.bmm(U_r, Vh_r) * W_q).sum()).backward()
+            with ieee_fp32_matmul(dt_name == "fp32"):
+                U_r, S_r, Vh_r = torch.linalg.svd(A_ref, full_matrices=False)
+                ((torch.bmm(U_r, Vh_r) * W_q).sum()).backward()
             grad_unit_ref = A_ref.grad.detach()
 
             for sc in scales:
@@ -593,8 +594,9 @@ def run_extreme_scale_and_degenerate_gate(
                 )
 
                 A_pol = (A_unit * sc).detach().requires_grad_(True)
-                Q_p = batched_polar(A_pol, method="auto", compute_dtype=dt_name, bwd_method="auto")
-                (Q_p * W_q).sum().backward()
+                with ieee_fp32_matmul(dt_name == "fp32"):
+                    Q_p = batched_polar(A_pol, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                    (Q_p * W_q).sum().backward()
                 g_pol = A_pol.grad.detach()
                 pol_grad_rel = float(
                     (g_pol * sc - grad_unit_ref).abs().max().item()
@@ -622,11 +624,13 @@ def run_extreme_scale_and_degenerate_gate(
             # Exact degenerate spectrum s_i == s_j == 2.0 via BOTH batched_svd(U@Vh) AND batched_polar!
             A_deg = (2.0 * torch.bmm(U_base, V_base.transpose(1, 2))).to(torch_dt)
             A_d1 = A_deg.detach().clone().requires_grad_(True)
-            U_d, _, Vh_d = batched_svd(A_d1, method="auto", compute_dtype=dt_name, bwd_method="auto")
-            (torch.bmm(U_d, Vh_d) * W_q).sum().backward()
+            with ieee_fp32_matmul(dt_name == "fp32"):
+                U_d, _, Vh_d = batched_svd(A_d1, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                (torch.bmm(U_d, Vh_d) * W_q).sum().backward()
             A_d2 = A_deg.detach().clone().requires_grad_(True)
-            Q_d = batched_polar(A_d2, method="auto", compute_dtype=dt_name, bwd_method="auto")
-            (Q_d * W_q).sum().backward()
+            with ieee_fp32_matmul(dt_name == "fp32"):
+                Q_d = batched_polar(A_d2, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                (Q_d * W_q).sum().backward()
             deg_diff = float(
                 (A_d1.grad - A_d2.grad).abs().max().item()
                 / (A_d2.grad.abs().max().item() + 1e-12)
@@ -693,6 +697,8 @@ def run_fast_whitening_benchmark(
         ("small45m_mlp", 18, 1792, 640),
         ("med85m_attn", 32, 768, 768),
         ("med85m_mlp", 24, 2048, 768),
+        ("large150m_attn", 36, 1024, 1024),
+        ("large150m_mlp", 27, 2816, 1024),
     ),
     spectral_gamma: float = -0.10,
     refresh_interval: int = 8,
@@ -700,15 +706,20 @@ def run_fast_whitening_benchmark(
     iters: int = 15,
 ) -> Dict[str, Any]:
     """Benchmark fast inverse-spectral whitening operators vs exact batched eigh on real LM shape buckets."""
-    from ..dispatch import newton_schulz_polar, polar_express_polar, spectral_express_polar, spectral_rational_polar
+    from ..dispatch import newton_schulz_polar, polar_express_polar, spectral_express_polar
     from ..optim.svd_optim import compute_spectral_direction_batched
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows: List[Dict[str, Any]] = []
 
+    def _cos(a: Tensor, b: Tensor) -> float:
+        return float(
+            ((a * b).sum(dim=(1, 2)) / (a.flatten(1).norm(dim=-1) * b.flatten(1).norm(dim=-1) + 1e-12)).mean().item()
+        )
+
     for label, B, M, N in buckets:
         torch.manual_seed(7700 + N)
-        # Build realistic power-law spectrum (kappa ~ 300) mimicking LM momentum matrices
+        # Build realistic power-law spectrum (kappa ~ 316) mimicking LM momentum matrices
         U_r, _ = torch.linalg.qr(torch.randn((B, M, N), device=device, dtype=torch.float32))
         V_r, _ = torch.linalg.qr(torch.randn((B, N, N), device=device, dtype=torch.float32))
         s_r = torch.logspace(0.0, -2.5, N, device=device, dtype=torch.float32).unsqueeze(0).expand(B, N)
@@ -721,55 +732,68 @@ def run_fast_whitening_benchmark(
             iters=iters,
         )
 
-        # 1) spectral_express (bf16 on CUDA like live LM optimizer + fp32)
-        dt_fast = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-        X_fast = X.to(dt_fast)
-        out_se = compute_spectral_direction_batched(
-            X_fast, mode="spectral_express", ns_steps=6, spectral_gamma=spectral_gamma
+        # 1) spectral_express Hybrid (bf16 PE_6 + fp32 P_8(H))
+        dt_hyb = "bf16" if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else "fp32"
+        out_hyb = compute_spectral_direction_batched(
+            X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
         ).float()
-        t_se = _sync_time(
-            lambda: compute_spectral_direction_batched(X_fast, mode="spectral_express", ns_steps=6, spectral_gamma=spectral_gamma),
-            warmup=warmup,
-            iters=iters,
-        )
-        cos_se = float(
-            ((out_se * ref).sum(dim=(1, 2)) / (out_se.flatten(1).norm(dim=-1) * ref.flatten(1).norm(dim=-1) + 1e-12)).mean().item()
-        )
-
-        # 2) spectral_rational (6-pole batched shifted Cholesky on G = X^T X)
-        out_sr = compute_spectral_direction_batched(
-            X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma
-        ).float()
-        t_sr = _sync_time(
-            lambda: compute_spectral_direction_batched(X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma),
-            warmup=warmup,
-            iters=iters,
-        )
-        cos_sr = float(
-            ((out_sr * ref).sum(dim=(1, 2)) / (out_sr.flatten(1).norm(dim=-1) * ref.flatten(1).norm(dim=-1) + 1e-12)).mean().item()
-        )
-
-        # 3) cached_spec_pow (amortized 1/K eigh + (K-1)/K 2-GEMM projection)
-        _, V_cache = compute_spectral_direction_batched(
-            X, mode="cached_spec_pow", spectral_gamma=spectral_gamma, return_v=True
-        )
-        t_cache_step = _sync_time(
+        t_hyb = _sync_time(
             lambda: compute_spectral_direction_batched(
-                X, mode="cached_spec_pow", spectral_gamma=spectral_gamma, cached_v=V_cache
+                X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
             ),
             warmup=warmup,
             iters=iters,
         )
-        t_cache_eff = (t_eigh + (refresh_interval - 1) * t_cache_step) / refresh_interval
+        cos_hyb = _cos(out_hyb, ref)
 
-        # 4) Reference Polar Express k=6 & Muon NS_5 timings on same bucket
+        # 2) spectral_express TF32 (fp32/TF32 PE_6 + fp32 P_8(H), lb=1e-3 — exact Task 30 champion config!)
+        out_tf32 = compute_spectral_direction_batched(
+            X, mode="spectral_express", ns_steps=6, polar_lower_bound=1e-3, spectral_gamma=spectral_gamma, compute_dtype="fp32"
+        ).float()
+        t_tf32 = _sync_time(
+            lambda: compute_spectral_direction_batched(
+                X, mode="spectral_express", ns_steps=6, polar_lower_bound=1e-3, spectral_gamma=spectral_gamma, compute_dtype="fp32"
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_tf32 = _cos(out_tf32, ref)
+
+        # 3) spectral_express deg-12 (fp32/TF32 PE_6 + fp32 P_12(H), poly_lo=3e-4)
+        out_d12 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12, compute_dtype=torch.float32
+        ).float()
+        t_d12 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12, compute_dtype=torch.float32
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_d12 = _cos(out_d12, ref)
+
+        # 4) spectral_rational (6-pole IEEE-Gram shifted Cholesky)
+        out_sr = compute_spectral_direction_batched(
+            X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma
+        ).float()
+        t_sr = _sync_time(
+            lambda: compute_spectral_direction_batched(
+                X, mode="spectral_rational", rational_poles=6, spectral_gamma=spectral_gamma
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_sr = _cos(out_sr, ref)
+
+        # 5) Reference Polar Express k=6 & Muon NS_5 timings on same bucket
+        dt_pe = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
         t_pe6 = _sync_time(
-            lambda: polar_express_polar(X_fast, steps=6, schatten8_norm=True),
+            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_pe, schatten8_norm=True),
             warmup=warmup,
             iters=iters,
         )
         t_ns5 = _sync_time(
-            lambda: newton_schulz_polar(X_fast, steps=5),
+            lambda: newton_schulz_polar(X, steps=5, compute_dtype=dt_pe),
             warmup=warmup,
             iters=iters,
         )
@@ -777,16 +801,19 @@ def run_fast_whitening_benchmark(
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
-            "se6_ms": t_se,
-            "se6_speedup": t_eigh / max(t_se, 1e-9),
-            "se6_cos": cos_se,
+            "hyb_ms": t_hyb,
+            "hyb_x": t_eigh / max(t_hyb, 1e-9),
+            "hyb_cos": cos_hyb,
+            "tf32_ms": t_tf32,
+            "tf32_x": t_eigh / max(t_tf32, 1e-9),
+            "tf32_cos": cos_tf32,
+            "d12_ms": t_d12,
+            "d12_cos": cos_d12,
             "rat6_ms": t_sr,
-            "rat6_speedup": t_eigh / max(t_sr, 1e-9),
+            "rat6_x": t_eigh / max(t_sr, 1e-9),
             "rat6_cos": cos_sr,
-            f"cache{refresh_interval}_ms": t_cache_eff,
-            f"cache{refresh_interval}_speedup": t_eigh / max(t_cache_eff, 1e-9),
-            "pe6_ms": t_pe6,
-            "ns5_ms": t_ns5,
+            "pe6_bf16": t_pe6,
+            "ns5_bf16": t_ns5,
         })
         cleanup_gpu(synchronize=True)
 
