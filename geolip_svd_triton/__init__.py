@@ -58,6 +58,7 @@ from .hf_sync import (
     resolve_hf_token,
 )
 from .ortho import CayleyLinear, OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
+from .svae_audit import run_grandmaster_audit
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
 __version__ = "0.1.0"
@@ -119,4 +120,5 @@ __all__ = [
     "list_hf_tree",
     "fetch_hf_text",
     "poll_latest_results",
+    "run_grandmaster_audit",
 ]

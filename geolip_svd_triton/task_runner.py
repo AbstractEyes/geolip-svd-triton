@@ -429,11 +429,24 @@ def run_task(
                     hf_sync=hf_sync,
                     hf_rel_prefix=f"sweeps/{task_id}",
                 )
+        elif task_type == "grandmaster_audit":
+            from .svae_audit import run_grandmaster_audit
+
+            output = run_grandmaster_audit(
+                n_images=int(params.get("n_images", 64)),
+                n_noise_per_type=int(params.get("n_noise_per_type", 16)),
+                sigmas=tuple(float(s) for s in params.get("sigmas", (0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.5, 2.0))),
+                include_trajectory=bool(params.get("include_trajectory", True)),
+                bench_batch_size=int(params.get("bench_batch_size", 32)),
+                profile=profile,
+                verbose=verbose,
+            )
         else:
             raise ValueError(
                 f"Unknown task type {task_type!r}. Supported: "
-                "parity_gate, bench_fwd_bwd, bench_deep_methods, bench_medium_bwd, bench_svae_integration, "
-                "bench_conditioning, bench_polar_vs_ns5, ortho_smoke, text_parity, text_sweep"
+                "parity_gate, extreme_scale_gate, bench_fwd_bwd, bench_deep_methods, bench_medium_bwd, "
+                "bench_svae_integration, bench_fast_whitening, bench_conditioning, bench_polar_vs_ns5, "
+                "ortho_smoke, grandmaster_audit, text_parity, text_sweep"
             )
 
         dt_s = time.perf_counter() - t0
