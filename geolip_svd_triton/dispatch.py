@@ -98,6 +98,30 @@ def batched_polar(
     if differentiable and torch.is_grad_enabled() and A.requires_grad:
         return PolarFactorFunction.apply(A, method, dt, bwd_method, block_m, jacobi_iters)
 
+    from .hardware import ieee_fp32_matmul
+    from .kernels import HAS_TRITON_SMALL, triton_small_polar_fwd
+
+    B, M, N = A.shape
+    transposed = M < N
+    A_work = A.transpose(-2, -1).contiguous() if transposed else A
+    n_work = A_work.shape[2]
+
+    use_fused_small = (
+        A_work.is_cuda
+        and HAS_TRITON_SMALL
+        and 2 <= n_work <= 8
+        and (method == "triton" or (method == "auto" and (dt == torch.float32 or n_work <= 6)))
+    )
+    if use_fused_small:
+        Q_w = triton_small_polar_fwd(
+            A_work,
+            compute_dtype=dt,
+            block_m=block_m,
+            jacobi_iters=jacobi_iters,
+            return_usv=False,
+        )
+        return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
     U, _, Vh = batched_svd(
         A,
         method=method,
@@ -106,8 +130,6 @@ def batched_polar(
         jacobi_iters=jacobi_iters,
         differentiable=False,
     )
-    from .hardware import ieee_fp32_matmul
-
     with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(dt == torch.float32):
         return torch.bmm(U.to(dt), Vh.to(dt)).to(A.dtype)
 

@@ -58,9 +58,10 @@ def emit_fwd_kernel(n: int) -> str:
     lines: List[str] = [
         f"{I1}@triton.jit",
         f"{I1}def _svd{n}_fwd_kernel(",
-        f"{I2}A_ptr, U_ptr, S_ptr, Vh_ptr,",
+        f"{I2}A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,",
         f"{I2}M, JACOBI_ITERS,",
         f"{I2}BLOCK_M: tl.constexpr,",
+        f"{I2}WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,",
         f"{I2}DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,",
         f"{I1}):",
         f"{I2}bid = tl.program_id(0)",
@@ -135,43 +136,68 @@ def emit_fwd_kernel(n: int) -> str:
                         chunk.append(f"{_v(r + 1, p)} = {_nv(r + 1, p)}; {_v(r + 1, q)} = {_nv(r + 1, q)}")
                     lines.append(I3 + "; ".join(chunk))
 
-    lines.append(f"{I2}# Singular values & descending selection sort.")
+    lines.append(f"{I2}# Singular values.")
     for i in range(n):
         lines.append(f"{I2}s{i} = tl.sqrt(tl.maximum({_g(i, i)}, 0.0))")
+
+    # Sorting & storing S, Vh is only required when WRITE_USV is True (Polar P = V S^{-1} V^T is permutation-invariant!)
+    lines.append(f"{I2}if WRITE_USV:")
     for i in range(n):
         for j in range(i + 1, n):
-            lines.append(f"{I2}do_swap = s{i} < s{j}")
-            lines.append(f"{I2}s{i}, s{j} = tl.where(do_swap, s{j}, s{i}), tl.where(do_swap, s{i}, s{j})")
+            lines.append(f"{I3}do_swap = s{i} < s{j}")
+            lines.append(f"{I3}s{i}, s{j} = tl.where(do_swap, s{j}, s{i}), tl.where(do_swap, s{i}, s{j})")
             for r in range(n):
                 vri, vrj = _v(r, i), _v(r, j)
                 lines.append(
-                    f"{I2}tv = {vri}; {vri} = tl.where(do_swap, {vrj}, {vri}); {vrj} = tl.where(do_swap, tv, {vrj})"
+                    f"{I3}tv = {vri}; {vri} = tl.where(do_swap, {vrj}, {vri}); {vrj} = tl.where(do_swap, tv, {vrj})"
                 )
-
-    lines.append(f"{I2}# Store S and Vh = V^T.")
-    lines.append(f"{I2}s_base = bid * {n}; vh_base = bid * {n * n}")
+    lines.append(f"{I3}s_base = bid * {n}; vh_base = bid * {n * n}")
     for i in range(n):
-        lines.append(f"{I2}tl.store(S_ptr + s_base + {i}, s{i})")
+        lines.append(f"{I3}tl.store(S_ptr + s_base + {i}, s{i})")
     for r in range(n):
         for k in range(n):
-            lines.append(f"{I2}tl.store(Vh_ptr + vh_base + {r * n + k}, {_v(k, r)})")
+            lines.append(f"{I3}tl.store(Vh_ptr + vh_base + {r * n + k}, {_v(k, r)})")
 
-    lines.append(f"{I2}# Pass 2: Recover U = A V S^{{-1}}.")
     for i in range(n):
         lines.append(f"{I2}inv_s{i} = tl.where(s{i} > S_MIN, 1.0 / s{i}, 0.0)")
+
+    # Pass 2: Recover U (and/or fused exact Polar factor Q = U V^T = A (V S^{-1} V^T))
+    lines.append(f"{I2}if WRITE_USV:")
     lines += [
-        f"{I2}for block_start in range(0, M, BLOCK_M):",
-        f"{I3}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+        f"{I3}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
     for k in range(n):
         lines.append(
-            f"{I3}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
     for c in range(n):
         terms = " + ".join(f"a{k} * {_v(k, c)}" for k in range(n))
-        lines.append(f"{I3}u{c} = ({terms}) * inv_s{c}")
+        lines.append(f"{I4}u{c} = ({terms}) * inv_s{c}")
     for c in range(n):
-        lines.append(f"{I3}tl.store(U_ptr + base + row_idx * {n} + {c}, u{c}, mask=mask)")
+        lines.append(f"{I4}tl.store(U_ptr + base + row_idx * {n} + {c}, u{c}, mask=mask)")
+    lines.append(f"{I4}if WRITE_Q:")
+    for c in range(n):
+        qterms = " + ".join(f"u{j} * {_v(c, j)}" for j in range(n))
+        lines.append(f"{I4}    tl.store(Q_ptr + base + row_idx * {n} + {c}, {qterms}, mask=mask)")
+
+    # Fast Polar-only path (WRITE_Q=True, WRITE_USV=False): form symmetric P = V diag(S^{-1}) V^T ONCE in registers!
+    lines.append(f"{I2}if WRITE_Q and (not WRITE_USV):")
+    for r in range(n):
+        for c in range(r, n):
+            pterms = " + ".join(f"{_v(r, j)} * inv_s{j} * {_v(c, j)}" for j in range(n))
+            lines.append(f"{I3}p{r}_{c} = {pterms}")
+    lines += [
+        f"{I3}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+    ]
+    for k in range(n):
+        lines.append(
+            f"{I4}a{k} = tl.load(A_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+        )
+    for c in range(n):
+        qterms = " + ".join(f"a{k} * p{min(k, c)}_{max(k, c)}" for k in range(n))
+        lines.append(f"{I4}tl.store(Q_ptr + base + row_idx * {n} + {c}, {qterms}, mask=mask)")
 
     return "\n".join(lines)
 

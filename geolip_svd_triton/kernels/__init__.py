@@ -3,6 +3,7 @@ from .triton_small import (
     HAS_TRITON_SMALL,
     dtype_tolerances,
     triton_small_polar_bwd,
+    triton_small_polar_fwd,
     triton_small_svd_bwd,
     triton_small_svd_fwd,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "HAS_TRITON_HESTENES",
     "dtype_tolerances",
     "triton_small_svd_fwd",
+    "triton_small_polar_fwd",
     "triton_small_svd_bwd",
     "triton_small_polar_bwd",
     "triton_block_jacobi_svd",

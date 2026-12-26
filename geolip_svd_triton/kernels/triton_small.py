@@ -87,14 +87,70 @@ def triton_small_svd_fwd(
         U,
         S,
         Vh,
+        U,  # dummy non-null Q_ptr (unused when WRITE_Q=False)
         M,
         iters,
         BLOCK_M=block_m,
+        WRITE_USV=True,
+        WRITE_Q=False,
         DTYPE=_tl_dtype(compute_dtype),
         EPS=rot_eps,
         S_MIN=s_min,
     )
     return U, S, Vh
+
+
+def triton_small_polar_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    block_m: int = 128,
+    jacobi_iters: Optional[int] = None,
+    return_usv: bool = False,
+):
+    """Single-kernel fused Triton Polar factor Q = U V^T for tall A (B, M, N), N in 2..8.
+
+    When `return_usv=False` (inference / optimizer block_svd_polar): skips sorting and skips
+    storing U/S/Vh entirely — computes symmetric P = V S^{-1} V^T in registers and writes only Q.
+    When `return_usv=True` (PolarFactorFunction autograd): writes Q, U, S, Vh in ONE kernel pass.
+    """
+    assert HAS_TRITON_SMALL and A.is_cuda, "Triton small-N polar forward requires CUDA + Triton."
+    assert A.ndim == 3 and A.shape[1] >= A.shape[2], f"Expected tall (B, M, N), got {A.shape}"
+    B, M, N = A.shape
+    if N not in FWD_KERNELS:
+        raise ValueError(f"Register-resident Polar forward supports N=2..8, got N={N}")
+
+    A_c = A.contiguous()
+    Q = torch.empty((B, M, N), dtype=A.dtype, device=A.device)
+    rot_eps, s_min, _ = dtype_tolerances(compute_dtype)
+    iters = DEFAULT_SMALL_JACOBI_ITERS[N] if jacobi_iters is None else int(jacobi_iters)
+
+    if return_usv:
+        U = torch.empty((B, M, N), dtype=A.dtype, device=A.device)
+        S = torch.empty((B, N), dtype=A.dtype, device=A.device)
+        Vh = torch.empty((B, N, N), dtype=A.dtype, device=A.device)
+        FWD_KERNELS[N][(B,)](
+            A_c, U, S, Vh, Q,
+            M, iters,
+            BLOCK_M=block_m,
+            WRITE_USV=True,
+            WRITE_Q=True,
+            DTYPE=_tl_dtype(compute_dtype),
+            EPS=rot_eps,
+            S_MIN=s_min,
+        )
+        return Q, U, S, Vh
+
+    FWD_KERNELS[N][(B,)](
+        A_c, Q, Q, Q, Q,  # dummy non-null U/S/Vh ptrs (unused when WRITE_USV=False)
+        M, iters,
+        BLOCK_M=block_m,
+        WRITE_USV=False,
+        WRITE_Q=True,
+        DTYPE=_tl_dtype(compute_dtype),
+        EPS=rot_eps,
+        S_MIN=s_min,
+    )
+    return Q
 
 
 def triton_small_svd_bwd(

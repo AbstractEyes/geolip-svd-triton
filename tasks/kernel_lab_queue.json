@@ -123,6 +123,40 @@
           {"name": "spectral_power_025", "mode": "spectral_power", "lr": 0.003, "adamw_lr": 0.0006, "spectral_gamma": 0.25, "seed": 42}
         ]
       }
+    },
+    {
+      "task_id": "10_parity_gate_fused_polar_n2_64",
+      "type": "parity_gate",
+      "params": {
+        "small_ns": [2, 3, 4, 5, 6, 7, 8],
+        "deep_ns": [12, 16, 24, 32, 48, 64],
+        "deep_B": 8,
+        "deep_M": 128,
+        "deep_fp32_tol": 1e-3,
+        "run_degenerate_gradcheck": true
+      }
+    },
+    {
+      "task_id": "11_bench_optimal_dispatch_n2_128",
+      "type": "bench_fwd_bwd",
+      "params": {
+        "ns": [2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128],
+        "B": 256,
+        "M": 256,
+        "dtypes": ["fp32", "fp64"],
+        "warmup": 3,
+        "iters": 12
+      }
+    },
+    {
+      "task_id": "12_bench_polar_vs_ns5_v2_fused",
+      "type": "bench_polar_vs_ns5",
+      "params": {
+        "shapes": [[512, 512], [640, 640], [1792, 640], [1024, 1024]],
+        "block_ns": [8, 16, 32, 64],
+        "warmup": 5,
+        "iters": 20
+      }
     }
   ]
 }

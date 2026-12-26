@@ -18,9 +18,10 @@ try:
 
     @triton.jit
     def _svd2_fwd_kernel(
-        A_ptr, U_ptr, S_ptr, Vh_ptr,
+        A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,
         M, JACOBI_ITERS,
         BLOCK_M: tl.constexpr,
+        WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
         bid = tl.program_id(0)
@@ -46,38 +47,52 @@ try:
         ng1 = s*s*g0_0 + 2.0*s*c*g0_1 + c*c*g1_1
         g0_0 = ng0; g1_1 = ng1
         v0_0 = c; v0_1 = s; v1_0 = -s; v1_1 = c
-        # Singular values & descending selection sort.
+        # Singular values.
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
-        do_swap = s0 < s1
-        s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
-        # Store S and Vh = V^T.
-        s_base = bid * 2; vh_base = bid * 4
-        tl.store(S_ptr + s_base + 0, s0)
-        tl.store(S_ptr + s_base + 1, s1)
-        tl.store(Vh_ptr + vh_base + 0, v0_0)
-        tl.store(Vh_ptr + vh_base + 1, v1_0)
-        tl.store(Vh_ptr + vh_base + 2, v0_1)
-        tl.store(Vh_ptr + vh_base + 3, v1_1)
-        # Pass 2: Recover U = A V S^{-1}.
+        if WRITE_USV:
+            do_swap = s0 < s1
+            s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
+            s_base = bid * 2; vh_base = bid * 4
+            tl.store(S_ptr + s_base + 0, s0)
+            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(Vh_ptr + vh_base + 0, v0_0)
+            tl.store(Vh_ptr + vh_base + 1, v1_0)
+            tl.store(Vh_ptr + vh_base + 2, v0_1)
+            tl.store(Vh_ptr + vh_base + 3, v1_1)
         inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-            u0 = (a0 * v0_0 + a1 * v1_0) * inv_s0
-            u1 = (a0 * v0_1 + a1 * v1_1) * inv_s1
-            tl.store(U_ptr + base + row_idx * 2 + 0, u0, mask=mask)
-            tl.store(U_ptr + base + row_idx * 2 + 1, u1, mask=mask)
+        if WRITE_USV:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                u0 = (a0 * v0_0 + a1 * v1_0) * inv_s0
+                u1 = (a0 * v0_1 + a1 * v1_1) * inv_s1
+                tl.store(U_ptr + base + row_idx * 2 + 0, u0, mask=mask)
+                tl.store(U_ptr + base + row_idx * 2 + 1, u1, mask=mask)
+                if WRITE_Q:
+                    tl.store(Q_ptr + base + row_idx * 2 + 0, u0 * v0_0 + u1 * v0_1, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 2 + 1, u0 * v1_0 + u1 * v1_1, mask=mask)
+        if WRITE_Q and (not WRITE_USV):
+            p0_0 = v0_0 * inv_s0 * v0_0 + v0_1 * inv_s1 * v0_1
+            p0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1
+            p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                tl.store(Q_ptr + base + row_idx * 2 + 0, a0 * p0_0 + a1 * p0_1, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 2 + 1, a0 * p0_1 + a1 * p1_1, mask=mask)
 
     @triton.jit
     def _svd3_fwd_kernel(
-        A_ptr, U_ptr, S_ptr, Vh_ptr,
+        A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,
         M, JACOBI_ITERS,
         BLOCK_M: tl.constexpr,
+        WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
         bid = tl.program_id(0)
@@ -141,60 +156,80 @@ try:
             nv2_1 = c*v2_1 - s*v2_2; nv2_2 = s*v2_1 + c*v2_2
             v0_1 = nv0_1; v0_2 = nv0_2; v1_1 = nv1_1; v1_2 = nv1_2
             v2_1 = nv2_1; v2_2 = nv2_2
-        # Singular values & descending selection sort.
+        # Singular values.
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
-        do_swap = s0 < s1
-        s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
-        do_swap = s0 < s2
-        s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
-        do_swap = s1 < s2
-        s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
-        # Store S and Vh = V^T.
-        s_base = bid * 3; vh_base = bid * 9
-        tl.store(S_ptr + s_base + 0, s0)
-        tl.store(S_ptr + s_base + 1, s1)
-        tl.store(S_ptr + s_base + 2, s2)
-        tl.store(Vh_ptr + vh_base + 0, v0_0)
-        tl.store(Vh_ptr + vh_base + 1, v1_0)
-        tl.store(Vh_ptr + vh_base + 2, v2_0)
-        tl.store(Vh_ptr + vh_base + 3, v0_1)
-        tl.store(Vh_ptr + vh_base + 4, v1_1)
-        tl.store(Vh_ptr + vh_base + 5, v2_1)
-        tl.store(Vh_ptr + vh_base + 6, v0_2)
-        tl.store(Vh_ptr + vh_base + 7, v1_2)
-        tl.store(Vh_ptr + vh_base + 8, v2_2)
-        # Pass 2: Recover U = A V S^{-1}.
+        if WRITE_USV:
+            do_swap = s0 < s1
+            s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
+            do_swap = s0 < s2
+            s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
+            do_swap = s1 < s2
+            s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
+            s_base = bid * 3; vh_base = bid * 9
+            tl.store(S_ptr + s_base + 0, s0)
+            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(S_ptr + s_base + 2, s2)
+            tl.store(Vh_ptr + vh_base + 0, v0_0)
+            tl.store(Vh_ptr + vh_base + 1, v1_0)
+            tl.store(Vh_ptr + vh_base + 2, v2_0)
+            tl.store(Vh_ptr + vh_base + 3, v0_1)
+            tl.store(Vh_ptr + vh_base + 4, v1_1)
+            tl.store(Vh_ptr + vh_base + 5, v2_1)
+            tl.store(Vh_ptr + vh_base + 6, v0_2)
+            tl.store(Vh_ptr + vh_base + 7, v1_2)
+            tl.store(Vh_ptr + vh_base + 8, v2_2)
         inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-            u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0) * inv_s0
-            u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1) * inv_s1
-            u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2) * inv_s2
-            tl.store(U_ptr + base + row_idx * 3 + 0, u0, mask=mask)
-            tl.store(U_ptr + base + row_idx * 3 + 1, u1, mask=mask)
-            tl.store(U_ptr + base + row_idx * 3 + 2, u2, mask=mask)
+        if WRITE_USV:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0) * inv_s0
+                u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1) * inv_s1
+                u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2) * inv_s2
+                tl.store(U_ptr + base + row_idx * 3 + 0, u0, mask=mask)
+                tl.store(U_ptr + base + row_idx * 3 + 1, u1, mask=mask)
+                tl.store(U_ptr + base + row_idx * 3 + 2, u2, mask=mask)
+                if WRITE_Q:
+                    tl.store(Q_ptr + base + row_idx * 3 + 0, u0 * v0_0 + u1 * v0_1 + u2 * v0_2, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 3 + 1, u0 * v1_0 + u1 * v1_1 + u2 * v1_2, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 3 + 2, u0 * v2_0 + u1 * v2_1 + u2 * v2_2, mask=mask)
+        if WRITE_Q and (not WRITE_USV):
+            p0_0 = v0_0 * inv_s0 * v0_0 + v0_1 * inv_s1 * v0_1 + v0_2 * inv_s2 * v0_2
+            p0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1 + v0_2 * inv_s2 * v1_2
+            p0_2 = v0_0 * inv_s0 * v2_0 + v0_1 * inv_s1 * v2_1 + v0_2 * inv_s2 * v2_2
+            p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1 + v1_2 * inv_s2 * v1_2
+            p1_2 = v1_0 * inv_s0 * v2_0 + v1_1 * inv_s1 * v2_1 + v1_2 * inv_s2 * v2_2
+            p2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                tl.store(Q_ptr + base + row_idx * 3 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 3 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 3 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2, mask=mask)
 
     @triton.jit
     def _svd4_fwd_kernel(
-        A_ptr, U_ptr, S_ptr, Vh_ptr,
+        A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,
         M, JACOBI_ITERS,
         BLOCK_M: tl.constexpr,
+        WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
         bid = tl.program_id(0)
@@ -316,94 +351,121 @@ try:
             nv3_2 = c*v3_2 - s*v3_3; nv3_3 = s*v3_2 + c*v3_3
             v0_2 = nv0_2; v0_3 = nv0_3; v1_2 = nv1_2; v1_3 = nv1_3
             v2_2 = nv2_2; v2_3 = nv2_3; v3_2 = nv3_2; v3_3 = nv3_3
-        # Singular values & descending selection sort.
+        # Singular values.
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
         s3 = tl.sqrt(tl.maximum(g3_3, 0.0))
-        do_swap = s0 < s1
-        s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
-        do_swap = s0 < s2
-        s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
-        do_swap = s0 < s3
-        s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
-        do_swap = s1 < s2
-        s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
-        do_swap = s1 < s3
-        s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
-        do_swap = s2 < s3
-        s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
-        # Store S and Vh = V^T.
-        s_base = bid * 4; vh_base = bid * 16
-        tl.store(S_ptr + s_base + 0, s0)
-        tl.store(S_ptr + s_base + 1, s1)
-        tl.store(S_ptr + s_base + 2, s2)
-        tl.store(S_ptr + s_base + 3, s3)
-        tl.store(Vh_ptr + vh_base + 0, v0_0)
-        tl.store(Vh_ptr + vh_base + 1, v1_0)
-        tl.store(Vh_ptr + vh_base + 2, v2_0)
-        tl.store(Vh_ptr + vh_base + 3, v3_0)
-        tl.store(Vh_ptr + vh_base + 4, v0_1)
-        tl.store(Vh_ptr + vh_base + 5, v1_1)
-        tl.store(Vh_ptr + vh_base + 6, v2_1)
-        tl.store(Vh_ptr + vh_base + 7, v3_1)
-        tl.store(Vh_ptr + vh_base + 8, v0_2)
-        tl.store(Vh_ptr + vh_base + 9, v1_2)
-        tl.store(Vh_ptr + vh_base + 10, v2_2)
-        tl.store(Vh_ptr + vh_base + 11, v3_2)
-        tl.store(Vh_ptr + vh_base + 12, v0_3)
-        tl.store(Vh_ptr + vh_base + 13, v1_3)
-        tl.store(Vh_ptr + vh_base + 14, v2_3)
-        tl.store(Vh_ptr + vh_base + 15, v3_3)
-        # Pass 2: Recover U = A V S^{-1}.
+        if WRITE_USV:
+            do_swap = s0 < s1
+            s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
+            do_swap = s0 < s2
+            s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
+            do_swap = s0 < s3
+            s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
+            do_swap = s1 < s2
+            s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
+            do_swap = s1 < s3
+            s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
+            do_swap = s2 < s3
+            s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
+            s_base = bid * 4; vh_base = bid * 16
+            tl.store(S_ptr + s_base + 0, s0)
+            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(S_ptr + s_base + 2, s2)
+            tl.store(S_ptr + s_base + 3, s3)
+            tl.store(Vh_ptr + vh_base + 0, v0_0)
+            tl.store(Vh_ptr + vh_base + 1, v1_0)
+            tl.store(Vh_ptr + vh_base + 2, v2_0)
+            tl.store(Vh_ptr + vh_base + 3, v3_0)
+            tl.store(Vh_ptr + vh_base + 4, v0_1)
+            tl.store(Vh_ptr + vh_base + 5, v1_1)
+            tl.store(Vh_ptr + vh_base + 6, v2_1)
+            tl.store(Vh_ptr + vh_base + 7, v3_1)
+            tl.store(Vh_ptr + vh_base + 8, v0_2)
+            tl.store(Vh_ptr + vh_base + 9, v1_2)
+            tl.store(Vh_ptr + vh_base + 10, v2_2)
+            tl.store(Vh_ptr + vh_base + 11, v3_2)
+            tl.store(Vh_ptr + vh_base + 12, v0_3)
+            tl.store(Vh_ptr + vh_base + 13, v1_3)
+            tl.store(Vh_ptr + vh_base + 14, v2_3)
+            tl.store(Vh_ptr + vh_base + 15, v3_3)
         inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-            u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0) * inv_s0
-            u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1) * inv_s1
-            u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2) * inv_s2
-            u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3) * inv_s3
-            tl.store(U_ptr + base + row_idx * 4 + 0, u0, mask=mask)
-            tl.store(U_ptr + base + row_idx * 4 + 1, u1, mask=mask)
-            tl.store(U_ptr + base + row_idx * 4 + 2, u2, mask=mask)
-            tl.store(U_ptr + base + row_idx * 4 + 3, u3, mask=mask)
+        if WRITE_USV:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0) * inv_s0
+                u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1) * inv_s1
+                u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2) * inv_s2
+                u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3) * inv_s3
+                tl.store(U_ptr + base + row_idx * 4 + 0, u0, mask=mask)
+                tl.store(U_ptr + base + row_idx * 4 + 1, u1, mask=mask)
+                tl.store(U_ptr + base + row_idx * 4 + 2, u2, mask=mask)
+                tl.store(U_ptr + base + row_idx * 4 + 3, u3, mask=mask)
+                if WRITE_Q:
+                    tl.store(Q_ptr + base + row_idx * 4 + 0, u0 * v0_0 + u1 * v0_1 + u2 * v0_2 + u3 * v0_3, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 4 + 1, u0 * v1_0 + u1 * v1_1 + u2 * v1_2 + u3 * v1_3, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 4 + 2, u0 * v2_0 + u1 * v2_1 + u2 * v2_2 + u3 * v2_3, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 4 + 3, u0 * v3_0 + u1 * v3_1 + u2 * v3_2 + u3 * v3_3, mask=mask)
+        if WRITE_Q and (not WRITE_USV):
+            p0_0 = v0_0 * inv_s0 * v0_0 + v0_1 * inv_s1 * v0_1 + v0_2 * inv_s2 * v0_2 + v0_3 * inv_s3 * v0_3
+            p0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1 + v0_2 * inv_s2 * v1_2 + v0_3 * inv_s3 * v1_3
+            p0_2 = v0_0 * inv_s0 * v2_0 + v0_1 * inv_s1 * v2_1 + v0_2 * inv_s2 * v2_2 + v0_3 * inv_s3 * v2_3
+            p0_3 = v0_0 * inv_s0 * v3_0 + v0_1 * inv_s1 * v3_1 + v0_2 * inv_s2 * v3_2 + v0_3 * inv_s3 * v3_3
+            p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1 + v1_2 * inv_s2 * v1_2 + v1_3 * inv_s3 * v1_3
+            p1_2 = v1_0 * inv_s0 * v2_0 + v1_1 * inv_s1 * v2_1 + v1_2 * inv_s2 * v2_2 + v1_3 * inv_s3 * v2_3
+            p1_3 = v1_0 * inv_s0 * v3_0 + v1_1 * inv_s1 * v3_1 + v1_2 * inv_s2 * v3_2 + v1_3 * inv_s3 * v3_3
+            p2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2 + v2_3 * inv_s3 * v2_3
+            p2_3 = v2_0 * inv_s0 * v3_0 + v2_1 * inv_s1 * v3_1 + v2_2 * inv_s2 * v3_2 + v2_3 * inv_s3 * v3_3
+            p3_3 = v3_0 * inv_s0 * v3_0 + v3_1 * inv_s1 * v3_1 + v3_2 * inv_s2 * v3_2 + v3_3 * inv_s3 * v3_3
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                tl.store(Q_ptr + base + row_idx * 4 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 4 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 4 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 4 + 3, a0 * p0_3 + a1 * p1_3 + a2 * p2_3 + a3 * p3_3, mask=mask)
 
     @triton.jit
     def _svd5_fwd_kernel(
-        A_ptr, U_ptr, S_ptr, Vh_ptr,
+        A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,
         M, JACOBI_ITERS,
         BLOCK_M: tl.constexpr,
+        WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
         bid = tl.program_id(0)
@@ -623,143 +685,178 @@ try:
             v0_3 = nv0_3; v0_4 = nv0_4; v1_3 = nv1_3; v1_4 = nv1_4
             v2_3 = nv2_3; v2_4 = nv2_4; v3_3 = nv3_3; v3_4 = nv3_4
             v4_3 = nv4_3; v4_4 = nv4_4
-        # Singular values & descending selection sort.
+        # Singular values.
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
         s3 = tl.sqrt(tl.maximum(g3_3, 0.0))
         s4 = tl.sqrt(tl.maximum(g4_4, 0.0))
-        do_swap = s0 < s1
-        s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_1, v4_0); v4_1 = tl.where(do_swap, tv, v4_1)
-        do_swap = s0 < s2
-        s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_2, v4_0); v4_2 = tl.where(do_swap, tv, v4_2)
-        do_swap = s0 < s3
-        s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_3, v4_0); v4_3 = tl.where(do_swap, tv, v4_3)
-        do_swap = s0 < s4
-        s0, s4 = tl.where(do_swap, s4, s0), tl.where(do_swap, s0, s4)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_4, v0_0); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_4, v1_0); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_4, v2_0); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_4, v3_0); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_4, v4_0); v4_4 = tl.where(do_swap, tv, v4_4)
-        do_swap = s1 < s2
-        s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_2, v4_1); v4_2 = tl.where(do_swap, tv, v4_2)
-        do_swap = s1 < s3
-        s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_3, v4_1); v4_3 = tl.where(do_swap, tv, v4_3)
-        do_swap = s1 < s4
-        s1, s4 = tl.where(do_swap, s4, s1), tl.where(do_swap, s1, s4)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_4, v0_1); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_4, v1_1); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_4, v2_1); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_4, v3_1); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_4, v4_1); v4_4 = tl.where(do_swap, tv, v4_4)
-        do_swap = s2 < s3
-        s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_2; v4_2 = tl.where(do_swap, v4_3, v4_2); v4_3 = tl.where(do_swap, tv, v4_3)
-        do_swap = s2 < s4
-        s2, s4 = tl.where(do_swap, s4, s2), tl.where(do_swap, s2, s4)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_4, v0_2); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_4, v1_2); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_4, v2_2); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_4, v3_2); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_2; v4_2 = tl.where(do_swap, v4_4, v4_2); v4_4 = tl.where(do_swap, tv, v4_4)
-        do_swap = s3 < s4
-        s3, s4 = tl.where(do_swap, s4, s3), tl.where(do_swap, s3, s4)
-        tv = v0_3; v0_3 = tl.where(do_swap, v0_4, v0_3); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_3; v1_3 = tl.where(do_swap, v1_4, v1_3); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_3; v2_3 = tl.where(do_swap, v2_4, v2_3); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_3; v3_3 = tl.where(do_swap, v3_4, v3_3); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_3; v4_3 = tl.where(do_swap, v4_4, v4_3); v4_4 = tl.where(do_swap, tv, v4_4)
-        # Store S and Vh = V^T.
-        s_base = bid * 5; vh_base = bid * 25
-        tl.store(S_ptr + s_base + 0, s0)
-        tl.store(S_ptr + s_base + 1, s1)
-        tl.store(S_ptr + s_base + 2, s2)
-        tl.store(S_ptr + s_base + 3, s3)
-        tl.store(S_ptr + s_base + 4, s4)
-        tl.store(Vh_ptr + vh_base + 0, v0_0)
-        tl.store(Vh_ptr + vh_base + 1, v1_0)
-        tl.store(Vh_ptr + vh_base + 2, v2_0)
-        tl.store(Vh_ptr + vh_base + 3, v3_0)
-        tl.store(Vh_ptr + vh_base + 4, v4_0)
-        tl.store(Vh_ptr + vh_base + 5, v0_1)
-        tl.store(Vh_ptr + vh_base + 6, v1_1)
-        tl.store(Vh_ptr + vh_base + 7, v2_1)
-        tl.store(Vh_ptr + vh_base + 8, v3_1)
-        tl.store(Vh_ptr + vh_base + 9, v4_1)
-        tl.store(Vh_ptr + vh_base + 10, v0_2)
-        tl.store(Vh_ptr + vh_base + 11, v1_2)
-        tl.store(Vh_ptr + vh_base + 12, v2_2)
-        tl.store(Vh_ptr + vh_base + 13, v3_2)
-        tl.store(Vh_ptr + vh_base + 14, v4_2)
-        tl.store(Vh_ptr + vh_base + 15, v0_3)
-        tl.store(Vh_ptr + vh_base + 16, v1_3)
-        tl.store(Vh_ptr + vh_base + 17, v2_3)
-        tl.store(Vh_ptr + vh_base + 18, v3_3)
-        tl.store(Vh_ptr + vh_base + 19, v4_3)
-        tl.store(Vh_ptr + vh_base + 20, v0_4)
-        tl.store(Vh_ptr + vh_base + 21, v1_4)
-        tl.store(Vh_ptr + vh_base + 22, v2_4)
-        tl.store(Vh_ptr + vh_base + 23, v3_4)
-        tl.store(Vh_ptr + vh_base + 24, v4_4)
-        # Pass 2: Recover U = A V S^{-1}.
+        if WRITE_USV:
+            do_swap = s0 < s1
+            s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_1, v4_0); v4_1 = tl.where(do_swap, tv, v4_1)
+            do_swap = s0 < s2
+            s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_2, v4_0); v4_2 = tl.where(do_swap, tv, v4_2)
+            do_swap = s0 < s3
+            s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_3, v4_0); v4_3 = tl.where(do_swap, tv, v4_3)
+            do_swap = s0 < s4
+            s0, s4 = tl.where(do_swap, s4, s0), tl.where(do_swap, s0, s4)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_4, v0_0); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_4, v1_0); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_4, v2_0); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_4, v3_0); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_4, v4_0); v4_4 = tl.where(do_swap, tv, v4_4)
+            do_swap = s1 < s2
+            s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_2, v4_1); v4_2 = tl.where(do_swap, tv, v4_2)
+            do_swap = s1 < s3
+            s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_3, v4_1); v4_3 = tl.where(do_swap, tv, v4_3)
+            do_swap = s1 < s4
+            s1, s4 = tl.where(do_swap, s4, s1), tl.where(do_swap, s1, s4)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_4, v0_1); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_4, v1_1); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_4, v2_1); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_4, v3_1); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_4, v4_1); v4_4 = tl.where(do_swap, tv, v4_4)
+            do_swap = s2 < s3
+            s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_2; v4_2 = tl.where(do_swap, v4_3, v4_2); v4_3 = tl.where(do_swap, tv, v4_3)
+            do_swap = s2 < s4
+            s2, s4 = tl.where(do_swap, s4, s2), tl.where(do_swap, s2, s4)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_4, v0_2); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_4, v1_2); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_4, v2_2); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_4, v3_2); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_2; v4_2 = tl.where(do_swap, v4_4, v4_2); v4_4 = tl.where(do_swap, tv, v4_4)
+            do_swap = s3 < s4
+            s3, s4 = tl.where(do_swap, s4, s3), tl.where(do_swap, s3, s4)
+            tv = v0_3; v0_3 = tl.where(do_swap, v0_4, v0_3); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_3; v1_3 = tl.where(do_swap, v1_4, v1_3); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_3; v2_3 = tl.where(do_swap, v2_4, v2_3); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_3; v3_3 = tl.where(do_swap, v3_4, v3_3); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_3; v4_3 = tl.where(do_swap, v4_4, v4_3); v4_4 = tl.where(do_swap, tv, v4_4)
+            s_base = bid * 5; vh_base = bid * 25
+            tl.store(S_ptr + s_base + 0, s0)
+            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(S_ptr + s_base + 2, s2)
+            tl.store(S_ptr + s_base + 3, s3)
+            tl.store(S_ptr + s_base + 4, s4)
+            tl.store(Vh_ptr + vh_base + 0, v0_0)
+            tl.store(Vh_ptr + vh_base + 1, v1_0)
+            tl.store(Vh_ptr + vh_base + 2, v2_0)
+            tl.store(Vh_ptr + vh_base + 3, v3_0)
+            tl.store(Vh_ptr + vh_base + 4, v4_0)
+            tl.store(Vh_ptr + vh_base + 5, v0_1)
+            tl.store(Vh_ptr + vh_base + 6, v1_1)
+            tl.store(Vh_ptr + vh_base + 7, v2_1)
+            tl.store(Vh_ptr + vh_base + 8, v3_1)
+            tl.store(Vh_ptr + vh_base + 9, v4_1)
+            tl.store(Vh_ptr + vh_base + 10, v0_2)
+            tl.store(Vh_ptr + vh_base + 11, v1_2)
+            tl.store(Vh_ptr + vh_base + 12, v2_2)
+            tl.store(Vh_ptr + vh_base + 13, v3_2)
+            tl.store(Vh_ptr + vh_base + 14, v4_2)
+            tl.store(Vh_ptr + vh_base + 15, v0_3)
+            tl.store(Vh_ptr + vh_base + 16, v1_3)
+            tl.store(Vh_ptr + vh_base + 17, v2_3)
+            tl.store(Vh_ptr + vh_base + 18, v3_3)
+            tl.store(Vh_ptr + vh_base + 19, v4_3)
+            tl.store(Vh_ptr + vh_base + 20, v0_4)
+            tl.store(Vh_ptr + vh_base + 21, v1_4)
+            tl.store(Vh_ptr + vh_base + 22, v2_4)
+            tl.store(Vh_ptr + vh_base + 23, v3_4)
+            tl.store(Vh_ptr + vh_base + 24, v4_4)
         inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-            u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0) * inv_s0
-            u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1) * inv_s1
-            u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2) * inv_s2
-            u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3 + a4 * v4_3) * inv_s3
-            u4 = (a0 * v0_4 + a1 * v1_4 + a2 * v2_4 + a3 * v3_4 + a4 * v4_4) * inv_s4
-            tl.store(U_ptr + base + row_idx * 5 + 0, u0, mask=mask)
-            tl.store(U_ptr + base + row_idx * 5 + 1, u1, mask=mask)
-            tl.store(U_ptr + base + row_idx * 5 + 2, u2, mask=mask)
-            tl.store(U_ptr + base + row_idx * 5 + 3, u3, mask=mask)
-            tl.store(U_ptr + base + row_idx * 5 + 4, u4, mask=mask)
+        if WRITE_USV:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0) * inv_s0
+                u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1) * inv_s1
+                u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2) * inv_s2
+                u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3 + a4 * v4_3) * inv_s3
+                u4 = (a0 * v0_4 + a1 * v1_4 + a2 * v2_4 + a3 * v3_4 + a4 * v4_4) * inv_s4
+                tl.store(U_ptr + base + row_idx * 5 + 0, u0, mask=mask)
+                tl.store(U_ptr + base + row_idx * 5 + 1, u1, mask=mask)
+                tl.store(U_ptr + base + row_idx * 5 + 2, u2, mask=mask)
+                tl.store(U_ptr + base + row_idx * 5 + 3, u3, mask=mask)
+                tl.store(U_ptr + base + row_idx * 5 + 4, u4, mask=mask)
+                if WRITE_Q:
+                    tl.store(Q_ptr + base + row_idx * 5 + 0, u0 * v0_0 + u1 * v0_1 + u2 * v0_2 + u3 * v0_3 + u4 * v0_4, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 5 + 1, u0 * v1_0 + u1 * v1_1 + u2 * v1_2 + u3 * v1_3 + u4 * v1_4, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 5 + 2, u0 * v2_0 + u1 * v2_1 + u2 * v2_2 + u3 * v2_3 + u4 * v2_4, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 5 + 3, u0 * v3_0 + u1 * v3_1 + u2 * v3_2 + u3 * v3_3 + u4 * v3_4, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 5 + 4, u0 * v4_0 + u1 * v4_1 + u2 * v4_2 + u3 * v4_3 + u4 * v4_4, mask=mask)
+        if WRITE_Q and (not WRITE_USV):
+            p0_0 = v0_0 * inv_s0 * v0_0 + v0_1 * inv_s1 * v0_1 + v0_2 * inv_s2 * v0_2 + v0_3 * inv_s3 * v0_3 + v0_4 * inv_s4 * v0_4
+            p0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1 + v0_2 * inv_s2 * v1_2 + v0_3 * inv_s3 * v1_3 + v0_4 * inv_s4 * v1_4
+            p0_2 = v0_0 * inv_s0 * v2_0 + v0_1 * inv_s1 * v2_1 + v0_2 * inv_s2 * v2_2 + v0_3 * inv_s3 * v2_3 + v0_4 * inv_s4 * v2_4
+            p0_3 = v0_0 * inv_s0 * v3_0 + v0_1 * inv_s1 * v3_1 + v0_2 * inv_s2 * v3_2 + v0_3 * inv_s3 * v3_3 + v0_4 * inv_s4 * v3_4
+            p0_4 = v0_0 * inv_s0 * v4_0 + v0_1 * inv_s1 * v4_1 + v0_2 * inv_s2 * v4_2 + v0_3 * inv_s3 * v4_3 + v0_4 * inv_s4 * v4_4
+            p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1 + v1_2 * inv_s2 * v1_2 + v1_3 * inv_s3 * v1_3 + v1_4 * inv_s4 * v1_4
+            p1_2 = v1_0 * inv_s0 * v2_0 + v1_1 * inv_s1 * v2_1 + v1_2 * inv_s2 * v2_2 + v1_3 * inv_s3 * v2_3 + v1_4 * inv_s4 * v2_4
+            p1_3 = v1_0 * inv_s0 * v3_0 + v1_1 * inv_s1 * v3_1 + v1_2 * inv_s2 * v3_2 + v1_3 * inv_s3 * v3_3 + v1_4 * inv_s4 * v3_4
+            p1_4 = v1_0 * inv_s0 * v4_0 + v1_1 * inv_s1 * v4_1 + v1_2 * inv_s2 * v4_2 + v1_3 * inv_s3 * v4_3 + v1_4 * inv_s4 * v4_4
+            p2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2 + v2_3 * inv_s3 * v2_3 + v2_4 * inv_s4 * v2_4
+            p2_3 = v2_0 * inv_s0 * v3_0 + v2_1 * inv_s1 * v3_1 + v2_2 * inv_s2 * v3_2 + v2_3 * inv_s3 * v3_3 + v2_4 * inv_s4 * v3_4
+            p2_4 = v2_0 * inv_s0 * v4_0 + v2_1 * inv_s1 * v4_1 + v2_2 * inv_s2 * v4_2 + v2_3 * inv_s3 * v4_3 + v2_4 * inv_s4 * v4_4
+            p3_3 = v3_0 * inv_s0 * v3_0 + v3_1 * inv_s1 * v3_1 + v3_2 * inv_s2 * v3_2 + v3_3 * inv_s3 * v3_3 + v3_4 * inv_s4 * v3_4
+            p3_4 = v3_0 * inv_s0 * v4_0 + v3_1 * inv_s1 * v4_1 + v3_2 * inv_s2 * v4_2 + v3_3 * inv_s3 * v4_3 + v3_4 * inv_s4 * v4_4
+            p4_4 = v4_0 * inv_s0 * v4_0 + v4_1 * inv_s1 * v4_1 + v4_2 * inv_s2 * v4_2 + v4_3 * inv_s3 * v4_3 + v4_4 * inv_s4 * v4_4
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                a4 = tl.load(A_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                tl.store(Q_ptr + base + row_idx * 5 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3 + a4 * p0_4, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 5 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3 + a4 * p1_4, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 5 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3 + a4 * p2_4, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 5 + 3, a0 * p0_3 + a1 * p1_3 + a2 * p2_3 + a3 * p3_3 + a4 * p3_4, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 5 + 4, a0 * p0_4 + a1 * p1_4 + a2 * p2_4 + a3 * p3_4 + a4 * p4_4, mask=mask)
 
     @triton.jit
     def _svd6_fwd_kernel(
-        A_ptr, U_ptr, S_ptr, Vh_ptr,
+        A_ptr, U_ptr, S_ptr, Vh_ptr, Q_ptr,
         M, JACOBI_ITERS,
         BLOCK_M: tl.constexpr,
+        WRITE_USV: tl.constexpr, WRITE_Q: tl.constexpr,
         DTYPE: tl.constexpr, EPS: tl.constexpr, S_MIN: tl.constexpr,
     ):
         bid = tl.program_id(0)
@@ -1108,204 +1205,247 @@ try:
             v0_4 = nv0_4; v0_5 = nv0_5; v1_4 = nv1_4; v1_5 = nv1_5
             v2_4 = nv2_4; v2_5 = nv2_5; v3_4 = nv3_4; v3_5 = nv3_5
             v4_4 = nv4_4; v4_5 = nv4_5; v5_4 = nv5_4; v5_5 = nv5_5
-        # Singular values & descending selection sort.
+        # Singular values.
         s0 = tl.sqrt(tl.maximum(g0_0, 0.0))
         s1 = tl.sqrt(tl.maximum(g1_1, 0.0))
         s2 = tl.sqrt(tl.maximum(g2_2, 0.0))
         s3 = tl.sqrt(tl.maximum(g3_3, 0.0))
         s4 = tl.sqrt(tl.maximum(g4_4, 0.0))
         s5 = tl.sqrt(tl.maximum(g5_5, 0.0))
-        do_swap = s0 < s1
-        s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_1, v4_0); v4_1 = tl.where(do_swap, tv, v4_1)
-        tv = v5_0; v5_0 = tl.where(do_swap, v5_1, v5_0); v5_1 = tl.where(do_swap, tv, v5_1)
-        do_swap = s0 < s2
-        s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_2, v4_0); v4_2 = tl.where(do_swap, tv, v4_2)
-        tv = v5_0; v5_0 = tl.where(do_swap, v5_2, v5_0); v5_2 = tl.where(do_swap, tv, v5_2)
-        do_swap = s0 < s3
-        s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_3, v4_0); v4_3 = tl.where(do_swap, tv, v4_3)
-        tv = v5_0; v5_0 = tl.where(do_swap, v5_3, v5_0); v5_3 = tl.where(do_swap, tv, v5_3)
-        do_swap = s0 < s4
-        s0, s4 = tl.where(do_swap, s4, s0), tl.where(do_swap, s0, s4)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_4, v0_0); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_4, v1_0); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_4, v2_0); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_4, v3_0); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_4, v4_0); v4_4 = tl.where(do_swap, tv, v4_4)
-        tv = v5_0; v5_0 = tl.where(do_swap, v5_4, v5_0); v5_4 = tl.where(do_swap, tv, v5_4)
-        do_swap = s0 < s5
-        s0, s5 = tl.where(do_swap, s5, s0), tl.where(do_swap, s0, s5)
-        tv = v0_0; v0_0 = tl.where(do_swap, v0_5, v0_0); v0_5 = tl.where(do_swap, tv, v0_5)
-        tv = v1_0; v1_0 = tl.where(do_swap, v1_5, v1_0); v1_5 = tl.where(do_swap, tv, v1_5)
-        tv = v2_0; v2_0 = tl.where(do_swap, v2_5, v2_0); v2_5 = tl.where(do_swap, tv, v2_5)
-        tv = v3_0; v3_0 = tl.where(do_swap, v3_5, v3_0); v3_5 = tl.where(do_swap, tv, v3_5)
-        tv = v4_0; v4_0 = tl.where(do_swap, v4_5, v4_0); v4_5 = tl.where(do_swap, tv, v4_5)
-        tv = v5_0; v5_0 = tl.where(do_swap, v5_5, v5_0); v5_5 = tl.where(do_swap, tv, v5_5)
-        do_swap = s1 < s2
-        s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_2, v4_1); v4_2 = tl.where(do_swap, tv, v4_2)
-        tv = v5_1; v5_1 = tl.where(do_swap, v5_2, v5_1); v5_2 = tl.where(do_swap, tv, v5_2)
-        do_swap = s1 < s3
-        s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_3, v4_1); v4_3 = tl.where(do_swap, tv, v4_3)
-        tv = v5_1; v5_1 = tl.where(do_swap, v5_3, v5_1); v5_3 = tl.where(do_swap, tv, v5_3)
-        do_swap = s1 < s4
-        s1, s4 = tl.where(do_swap, s4, s1), tl.where(do_swap, s1, s4)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_4, v0_1); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_4, v1_1); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_4, v2_1); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_4, v3_1); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_4, v4_1); v4_4 = tl.where(do_swap, tv, v4_4)
-        tv = v5_1; v5_1 = tl.where(do_swap, v5_4, v5_1); v5_4 = tl.where(do_swap, tv, v5_4)
-        do_swap = s1 < s5
-        s1, s5 = tl.where(do_swap, s5, s1), tl.where(do_swap, s1, s5)
-        tv = v0_1; v0_1 = tl.where(do_swap, v0_5, v0_1); v0_5 = tl.where(do_swap, tv, v0_5)
-        tv = v1_1; v1_1 = tl.where(do_swap, v1_5, v1_1); v1_5 = tl.where(do_swap, tv, v1_5)
-        tv = v2_1; v2_1 = tl.where(do_swap, v2_5, v2_1); v2_5 = tl.where(do_swap, tv, v2_5)
-        tv = v3_1; v3_1 = tl.where(do_swap, v3_5, v3_1); v3_5 = tl.where(do_swap, tv, v3_5)
-        tv = v4_1; v4_1 = tl.where(do_swap, v4_5, v4_1); v4_5 = tl.where(do_swap, tv, v4_5)
-        tv = v5_1; v5_1 = tl.where(do_swap, v5_5, v5_1); v5_5 = tl.where(do_swap, tv, v5_5)
-        do_swap = s2 < s3
-        s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
-        tv = v4_2; v4_2 = tl.where(do_swap, v4_3, v4_2); v4_3 = tl.where(do_swap, tv, v4_3)
-        tv = v5_2; v5_2 = tl.where(do_swap, v5_3, v5_2); v5_3 = tl.where(do_swap, tv, v5_3)
-        do_swap = s2 < s4
-        s2, s4 = tl.where(do_swap, s4, s2), tl.where(do_swap, s2, s4)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_4, v0_2); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_4, v1_2); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_4, v2_2); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_4, v3_2); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_2; v4_2 = tl.where(do_swap, v4_4, v4_2); v4_4 = tl.where(do_swap, tv, v4_4)
-        tv = v5_2; v5_2 = tl.where(do_swap, v5_4, v5_2); v5_4 = tl.where(do_swap, tv, v5_4)
-        do_swap = s2 < s5
-        s2, s5 = tl.where(do_swap, s5, s2), tl.where(do_swap, s2, s5)
-        tv = v0_2; v0_2 = tl.where(do_swap, v0_5, v0_2); v0_5 = tl.where(do_swap, tv, v0_5)
-        tv = v1_2; v1_2 = tl.where(do_swap, v1_5, v1_2); v1_5 = tl.where(do_swap, tv, v1_5)
-        tv = v2_2; v2_2 = tl.where(do_swap, v2_5, v2_2); v2_5 = tl.where(do_swap, tv, v2_5)
-        tv = v3_2; v3_2 = tl.where(do_swap, v3_5, v3_2); v3_5 = tl.where(do_swap, tv, v3_5)
-        tv = v4_2; v4_2 = tl.where(do_swap, v4_5, v4_2); v4_5 = tl.where(do_swap, tv, v4_5)
-        tv = v5_2; v5_2 = tl.where(do_swap, v5_5, v5_2); v5_5 = tl.where(do_swap, tv, v5_5)
-        do_swap = s3 < s4
-        s3, s4 = tl.where(do_swap, s4, s3), tl.where(do_swap, s3, s4)
-        tv = v0_3; v0_3 = tl.where(do_swap, v0_4, v0_3); v0_4 = tl.where(do_swap, tv, v0_4)
-        tv = v1_3; v1_3 = tl.where(do_swap, v1_4, v1_3); v1_4 = tl.where(do_swap, tv, v1_4)
-        tv = v2_3; v2_3 = tl.where(do_swap, v2_4, v2_3); v2_4 = tl.where(do_swap, tv, v2_4)
-        tv = v3_3; v3_3 = tl.where(do_swap, v3_4, v3_3); v3_4 = tl.where(do_swap, tv, v3_4)
-        tv = v4_3; v4_3 = tl.where(do_swap, v4_4, v4_3); v4_4 = tl.where(do_swap, tv, v4_4)
-        tv = v5_3; v5_3 = tl.where(do_swap, v5_4, v5_3); v5_4 = tl.where(do_swap, tv, v5_4)
-        do_swap = s3 < s5
-        s3, s5 = tl.where(do_swap, s5, s3), tl.where(do_swap, s3, s5)
-        tv = v0_3; v0_3 = tl.where(do_swap, v0_5, v0_3); v0_5 = tl.where(do_swap, tv, v0_5)
-        tv = v1_3; v1_3 = tl.where(do_swap, v1_5, v1_3); v1_5 = tl.where(do_swap, tv, v1_5)
-        tv = v2_3; v2_3 = tl.where(do_swap, v2_5, v2_3); v2_5 = tl.where(do_swap, tv, v2_5)
-        tv = v3_3; v3_3 = tl.where(do_swap, v3_5, v3_3); v3_5 = tl.where(do_swap, tv, v3_5)
-        tv = v4_3; v4_3 = tl.where(do_swap, v4_5, v4_3); v4_5 = tl.where(do_swap, tv, v4_5)
-        tv = v5_3; v5_3 = tl.where(do_swap, v5_5, v5_3); v5_5 = tl.where(do_swap, tv, v5_5)
-        do_swap = s4 < s5
-        s4, s5 = tl.where(do_swap, s5, s4), tl.where(do_swap, s4, s5)
-        tv = v0_4; v0_4 = tl.where(do_swap, v0_5, v0_4); v0_5 = tl.where(do_swap, tv, v0_5)
-        tv = v1_4; v1_4 = tl.where(do_swap, v1_5, v1_4); v1_5 = tl.where(do_swap, tv, v1_5)
-        tv = v2_4; v2_4 = tl.where(do_swap, v2_5, v2_4); v2_5 = tl.where(do_swap, tv, v2_5)
-        tv = v3_4; v3_4 = tl.where(do_swap, v3_5, v3_4); v3_5 = tl.where(do_swap, tv, v3_5)
-        tv = v4_4; v4_4 = tl.where(do_swap, v4_5, v4_4); v4_5 = tl.where(do_swap, tv, v4_5)
-        tv = v5_4; v5_4 = tl.where(do_swap, v5_5, v5_4); v5_5 = tl.where(do_swap, tv, v5_5)
-        # Store S and Vh = V^T.
-        s_base = bid * 6; vh_base = bid * 36
-        tl.store(S_ptr + s_base + 0, s0)
-        tl.store(S_ptr + s_base + 1, s1)
-        tl.store(S_ptr + s_base + 2, s2)
-        tl.store(S_ptr + s_base + 3, s3)
-        tl.store(S_ptr + s_base + 4, s4)
-        tl.store(S_ptr + s_base + 5, s5)
-        tl.store(Vh_ptr + vh_base + 0, v0_0)
-        tl.store(Vh_ptr + vh_base + 1, v1_0)
-        tl.store(Vh_ptr + vh_base + 2, v2_0)
-        tl.store(Vh_ptr + vh_base + 3, v3_0)
-        tl.store(Vh_ptr + vh_base + 4, v4_0)
-        tl.store(Vh_ptr + vh_base + 5, v5_0)
-        tl.store(Vh_ptr + vh_base + 6, v0_1)
-        tl.store(Vh_ptr + vh_base + 7, v1_1)
-        tl.store(Vh_ptr + vh_base + 8, v2_1)
-        tl.store(Vh_ptr + vh_base + 9, v3_1)
-        tl.store(Vh_ptr + vh_base + 10, v4_1)
-        tl.store(Vh_ptr + vh_base + 11, v5_1)
-        tl.store(Vh_ptr + vh_base + 12, v0_2)
-        tl.store(Vh_ptr + vh_base + 13, v1_2)
-        tl.store(Vh_ptr + vh_base + 14, v2_2)
-        tl.store(Vh_ptr + vh_base + 15, v3_2)
-        tl.store(Vh_ptr + vh_base + 16, v4_2)
-        tl.store(Vh_ptr + vh_base + 17, v5_2)
-        tl.store(Vh_ptr + vh_base + 18, v0_3)
-        tl.store(Vh_ptr + vh_base + 19, v1_3)
-        tl.store(Vh_ptr + vh_base + 20, v2_3)
-        tl.store(Vh_ptr + vh_base + 21, v3_3)
-        tl.store(Vh_ptr + vh_base + 22, v4_3)
-        tl.store(Vh_ptr + vh_base + 23, v5_3)
-        tl.store(Vh_ptr + vh_base + 24, v0_4)
-        tl.store(Vh_ptr + vh_base + 25, v1_4)
-        tl.store(Vh_ptr + vh_base + 26, v2_4)
-        tl.store(Vh_ptr + vh_base + 27, v3_4)
-        tl.store(Vh_ptr + vh_base + 28, v4_4)
-        tl.store(Vh_ptr + vh_base + 29, v5_4)
-        tl.store(Vh_ptr + vh_base + 30, v0_5)
-        tl.store(Vh_ptr + vh_base + 31, v1_5)
-        tl.store(Vh_ptr + vh_base + 32, v2_5)
-        tl.store(Vh_ptr + vh_base + 33, v3_5)
-        tl.store(Vh_ptr + vh_base + 34, v4_5)
-        tl.store(Vh_ptr + vh_base + 35, v5_5)
-        # Pass 2: Recover U = A V S^{-1}.
+        if WRITE_USV:
+            do_swap = s0 < s1
+            s0, s1 = tl.where(do_swap, s1, s0), tl.where(do_swap, s0, s1)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_1, v0_0); v0_1 = tl.where(do_swap, tv, v0_1)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_1, v1_0); v1_1 = tl.where(do_swap, tv, v1_1)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_1, v2_0); v2_1 = tl.where(do_swap, tv, v2_1)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_1, v3_0); v3_1 = tl.where(do_swap, tv, v3_1)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_1, v4_0); v4_1 = tl.where(do_swap, tv, v4_1)
+            tv = v5_0; v5_0 = tl.where(do_swap, v5_1, v5_0); v5_1 = tl.where(do_swap, tv, v5_1)
+            do_swap = s0 < s2
+            s0, s2 = tl.where(do_swap, s2, s0), tl.where(do_swap, s0, s2)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_2, v0_0); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_2, v1_0); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_2, v2_0); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_2, v3_0); v3_2 = tl.where(do_swap, tv, v3_2)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_2, v4_0); v4_2 = tl.where(do_swap, tv, v4_2)
+            tv = v5_0; v5_0 = tl.where(do_swap, v5_2, v5_0); v5_2 = tl.where(do_swap, tv, v5_2)
+            do_swap = s0 < s3
+            s0, s3 = tl.where(do_swap, s3, s0), tl.where(do_swap, s0, s3)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_3, v0_0); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_3, v1_0); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_3, v2_0); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_3, v3_0); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_3, v4_0); v4_3 = tl.where(do_swap, tv, v4_3)
+            tv = v5_0; v5_0 = tl.where(do_swap, v5_3, v5_0); v5_3 = tl.where(do_swap, tv, v5_3)
+            do_swap = s0 < s4
+            s0, s4 = tl.where(do_swap, s4, s0), tl.where(do_swap, s0, s4)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_4, v0_0); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_4, v1_0); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_4, v2_0); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_4, v3_0); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_4, v4_0); v4_4 = tl.where(do_swap, tv, v4_4)
+            tv = v5_0; v5_0 = tl.where(do_swap, v5_4, v5_0); v5_4 = tl.where(do_swap, tv, v5_4)
+            do_swap = s0 < s5
+            s0, s5 = tl.where(do_swap, s5, s0), tl.where(do_swap, s0, s5)
+            tv = v0_0; v0_0 = tl.where(do_swap, v0_5, v0_0); v0_5 = tl.where(do_swap, tv, v0_5)
+            tv = v1_0; v1_0 = tl.where(do_swap, v1_5, v1_0); v1_5 = tl.where(do_swap, tv, v1_5)
+            tv = v2_0; v2_0 = tl.where(do_swap, v2_5, v2_0); v2_5 = tl.where(do_swap, tv, v2_5)
+            tv = v3_0; v3_0 = tl.where(do_swap, v3_5, v3_0); v3_5 = tl.where(do_swap, tv, v3_5)
+            tv = v4_0; v4_0 = tl.where(do_swap, v4_5, v4_0); v4_5 = tl.where(do_swap, tv, v4_5)
+            tv = v5_0; v5_0 = tl.where(do_swap, v5_5, v5_0); v5_5 = tl.where(do_swap, tv, v5_5)
+            do_swap = s1 < s2
+            s1, s2 = tl.where(do_swap, s2, s1), tl.where(do_swap, s1, s2)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_2, v0_1); v0_2 = tl.where(do_swap, tv, v0_2)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_2, v1_1); v1_2 = tl.where(do_swap, tv, v1_2)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_2, v2_1); v2_2 = tl.where(do_swap, tv, v2_2)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_2, v3_1); v3_2 = tl.where(do_swap, tv, v3_2)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_2, v4_1); v4_2 = tl.where(do_swap, tv, v4_2)
+            tv = v5_1; v5_1 = tl.where(do_swap, v5_2, v5_1); v5_2 = tl.where(do_swap, tv, v5_2)
+            do_swap = s1 < s3
+            s1, s3 = tl.where(do_swap, s3, s1), tl.where(do_swap, s1, s3)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_3, v0_1); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_3, v1_1); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_3, v2_1); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_3, v3_1); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_3, v4_1); v4_3 = tl.where(do_swap, tv, v4_3)
+            tv = v5_1; v5_1 = tl.where(do_swap, v5_3, v5_1); v5_3 = tl.where(do_swap, tv, v5_3)
+            do_swap = s1 < s4
+            s1, s4 = tl.where(do_swap, s4, s1), tl.where(do_swap, s1, s4)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_4, v0_1); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_4, v1_1); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_4, v2_1); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_4, v3_1); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_4, v4_1); v4_4 = tl.where(do_swap, tv, v4_4)
+            tv = v5_1; v5_1 = tl.where(do_swap, v5_4, v5_1); v5_4 = tl.where(do_swap, tv, v5_4)
+            do_swap = s1 < s5
+            s1, s5 = tl.where(do_swap, s5, s1), tl.where(do_swap, s1, s5)
+            tv = v0_1; v0_1 = tl.where(do_swap, v0_5, v0_1); v0_5 = tl.where(do_swap, tv, v0_5)
+            tv = v1_1; v1_1 = tl.where(do_swap, v1_5, v1_1); v1_5 = tl.where(do_swap, tv, v1_5)
+            tv = v2_1; v2_1 = tl.where(do_swap, v2_5, v2_1); v2_5 = tl.where(do_swap, tv, v2_5)
+            tv = v3_1; v3_1 = tl.where(do_swap, v3_5, v3_1); v3_5 = tl.where(do_swap, tv, v3_5)
+            tv = v4_1; v4_1 = tl.where(do_swap, v4_5, v4_1); v4_5 = tl.where(do_swap, tv, v4_5)
+            tv = v5_1; v5_1 = tl.where(do_swap, v5_5, v5_1); v5_5 = tl.where(do_swap, tv, v5_5)
+            do_swap = s2 < s3
+            s2, s3 = tl.where(do_swap, s3, s2), tl.where(do_swap, s2, s3)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_3, v0_2); v0_3 = tl.where(do_swap, tv, v0_3)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_3, v1_2); v1_3 = tl.where(do_swap, tv, v1_3)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_3, v2_2); v2_3 = tl.where(do_swap, tv, v2_3)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_3, v3_2); v3_3 = tl.where(do_swap, tv, v3_3)
+            tv = v4_2; v4_2 = tl.where(do_swap, v4_3, v4_2); v4_3 = tl.where(do_swap, tv, v4_3)
+            tv = v5_2; v5_2 = tl.where(do_swap, v5_3, v5_2); v5_3 = tl.where(do_swap, tv, v5_3)
+            do_swap = s2 < s4
+            s2, s4 = tl.where(do_swap, s4, s2), tl.where(do_swap, s2, s4)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_4, v0_2); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_4, v1_2); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_4, v2_2); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_4, v3_2); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_2; v4_2 = tl.where(do_swap, v4_4, v4_2); v4_4 = tl.where(do_swap, tv, v4_4)
+            tv = v5_2; v5_2 = tl.where(do_swap, v5_4, v5_2); v5_4 = tl.where(do_swap, tv, v5_4)
+            do_swap = s2 < s5
+            s2, s5 = tl.where(do_swap, s5, s2), tl.where(do_swap, s2, s5)
+            tv = v0_2; v0_2 = tl.where(do_swap, v0_5, v0_2); v0_5 = tl.where(do_swap, tv, v0_5)
+            tv = v1_2; v1_2 = tl.where(do_swap, v1_5, v1_2); v1_5 = tl.where(do_swap, tv, v1_5)
+            tv = v2_2; v2_2 = tl.where(do_swap, v2_5, v2_2); v2_5 = tl.where(do_swap, tv, v2_5)
+            tv = v3_2; v3_2 = tl.where(do_swap, v3_5, v3_2); v3_5 = tl.where(do_swap, tv, v3_5)
+            tv = v4_2; v4_2 = tl.where(do_swap, v4_5, v4_2); v4_5 = tl.where(do_swap, tv, v4_5)
+            tv = v5_2; v5_2 = tl.where(do_swap, v5_5, v5_2); v5_5 = tl.where(do_swap, tv, v5_5)
+            do_swap = s3 < s4
+            s3, s4 = tl.where(do_swap, s4, s3), tl.where(do_swap, s3, s4)
+            tv = v0_3; v0_3 = tl.where(do_swap, v0_4, v0_3); v0_4 = tl.where(do_swap, tv, v0_4)
+            tv = v1_3; v1_3 = tl.where(do_swap, v1_4, v1_3); v1_4 = tl.where(do_swap, tv, v1_4)
+            tv = v2_3; v2_3 = tl.where(do_swap, v2_4, v2_3); v2_4 = tl.where(do_swap, tv, v2_4)
+            tv = v3_3; v3_3 = tl.where(do_swap, v3_4, v3_3); v3_4 = tl.where(do_swap, tv, v3_4)
+            tv = v4_3; v4_3 = tl.where(do_swap, v4_4, v4_3); v4_4 = tl.where(do_swap, tv, v4_4)
+            tv = v5_3; v5_3 = tl.where(do_swap, v5_4, v5_3); v5_4 = tl.where(do_swap, tv, v5_4)
+            do_swap = s3 < s5
+            s3, s5 = tl.where(do_swap, s5, s3), tl.where(do_swap, s3, s5)
+            tv = v0_3; v0_3 = tl.where(do_swap, v0_5, v0_3); v0_5 = tl.where(do_swap, tv, v0_5)
+            tv = v1_3; v1_3 = tl.where(do_swap, v1_5, v1_3); v1_5 = tl.where(do_swap, tv, v1_5)
+            tv = v2_3; v2_3 = tl.where(do_swap, v2_5, v2_3); v2_5 = tl.where(do_swap, tv, v2_5)
+            tv = v3_3; v3_3 = tl.where(do_swap, v3_5, v3_3); v3_5 = tl.where(do_swap, tv, v3_5)
+            tv = v4_3; v4_3 = tl.where(do_swap, v4_5, v4_3); v4_5 = tl.where(do_swap, tv, v4_5)
+            tv = v5_3; v5_3 = tl.where(do_swap, v5_5, v5_3); v5_5 = tl.where(do_swap, tv, v5_5)
+            do_swap = s4 < s5
+            s4, s5 = tl.where(do_swap, s5, s4), tl.where(do_swap, s4, s5)
+            tv = v0_4; v0_4 = tl.where(do_swap, v0_5, v0_4); v0_5 = tl.where(do_swap, tv, v0_5)
+            tv = v1_4; v1_4 = tl.where(do_swap, v1_5, v1_4); v1_5 = tl.where(do_swap, tv, v1_5)
+            tv = v2_4; v2_4 = tl.where(do_swap, v2_5, v2_4); v2_5 = tl.where(do_swap, tv, v2_5)
+            tv = v3_4; v3_4 = tl.where(do_swap, v3_5, v3_4); v3_5 = tl.where(do_swap, tv, v3_5)
+            tv = v4_4; v4_4 = tl.where(do_swap, v4_5, v4_4); v4_5 = tl.where(do_swap, tv, v4_5)
+            tv = v5_4; v5_4 = tl.where(do_swap, v5_5, v5_4); v5_5 = tl.where(do_swap, tv, v5_5)
+            s_base = bid * 6; vh_base = bid * 36
+            tl.store(S_ptr + s_base + 0, s0)
+            tl.store(S_ptr + s_base + 1, s1)
+            tl.store(S_ptr + s_base + 2, s2)
+            tl.store(S_ptr + s_base + 3, s3)
+            tl.store(S_ptr + s_base + 4, s4)
+            tl.store(S_ptr + s_base + 5, s5)
+            tl.store(Vh_ptr + vh_base + 0, v0_0)
+            tl.store(Vh_ptr + vh_base + 1, v1_0)
+            tl.store(Vh_ptr + vh_base + 2, v2_0)
+            tl.store(Vh_ptr + vh_base + 3, v3_0)
+            tl.store(Vh_ptr + vh_base + 4, v4_0)
+            tl.store(Vh_ptr + vh_base + 5, v5_0)
+            tl.store(Vh_ptr + vh_base + 6, v0_1)
+            tl.store(Vh_ptr + vh_base + 7, v1_1)
+            tl.store(Vh_ptr + vh_base + 8, v2_1)
+            tl.store(Vh_ptr + vh_base + 9, v3_1)
+            tl.store(Vh_ptr + vh_base + 10, v4_1)
+            tl.store(Vh_ptr + vh_base + 11, v5_1)
+            tl.store(Vh_ptr + vh_base + 12, v0_2)
+            tl.store(Vh_ptr + vh_base + 13, v1_2)
+            tl.store(Vh_ptr + vh_base + 14, v2_2)
+            tl.store(Vh_ptr + vh_base + 15, v3_2)
+            tl.store(Vh_ptr + vh_base + 16, v4_2)
+            tl.store(Vh_ptr + vh_base + 17, v5_2)
+            tl.store(Vh_ptr + vh_base + 18, v0_3)
+            tl.store(Vh_ptr + vh_base + 19, v1_3)
+            tl.store(Vh_ptr + vh_base + 20, v2_3)
+            tl.store(Vh_ptr + vh_base + 21, v3_3)
+            tl.store(Vh_ptr + vh_base + 22, v4_3)
+            tl.store(Vh_ptr + vh_base + 23, v5_3)
+            tl.store(Vh_ptr + vh_base + 24, v0_4)
+            tl.store(Vh_ptr + vh_base + 25, v1_4)
+            tl.store(Vh_ptr + vh_base + 26, v2_4)
+            tl.store(Vh_ptr + vh_base + 27, v3_4)
+            tl.store(Vh_ptr + vh_base + 28, v4_4)
+            tl.store(Vh_ptr + vh_base + 29, v5_4)
+            tl.store(Vh_ptr + vh_base + 30, v0_5)
+            tl.store(Vh_ptr + vh_base + 31, v1_5)
+            tl.store(Vh_ptr + vh_base + 32, v2_5)
+            tl.store(Vh_ptr + vh_base + 33, v3_5)
+            tl.store(Vh_ptr + vh_base + 34, v4_5)
+            tl.store(Vh_ptr + vh_base + 35, v5_5)
         inv_s0 = tl.where(s0 > S_MIN, 1.0 / s0, 0.0)
         inv_s1 = tl.where(s1 > S_MIN, 1.0 / s1, 0.0)
         inv_s2 = tl.where(s2 > S_MIN, 1.0 / s2, 0.0)
         inv_s3 = tl.where(s3 > S_MIN, 1.0 / s3, 0.0)
         inv_s4 = tl.where(s4 > S_MIN, 1.0 / s4, 0.0)
         inv_s5 = tl.where(s5 > S_MIN, 1.0 / s5, 0.0)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-            u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0 + a5 * v5_0) * inv_s0
-            u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1 + a5 * v5_1) * inv_s1
-            u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2 + a5 * v5_2) * inv_s2
-            u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3 + a4 * v4_3 + a5 * v5_3) * inv_s3
-            u4 = (a0 * v0_4 + a1 * v1_4 + a2 * v2_4 + a3 * v3_4 + a4 * v4_4 + a5 * v5_4) * inv_s4
-            u5 = (a0 * v0_5 + a1 * v1_5 + a2 * v2_5 + a3 * v3_5 + a4 * v4_5 + a5 * v5_5) * inv_s5
-            tl.store(U_ptr + base + row_idx * 6 + 0, u0, mask=mask)
-            tl.store(U_ptr + base + row_idx * 6 + 1, u1, mask=mask)
-            tl.store(U_ptr + base + row_idx * 6 + 2, u2, mask=mask)
-            tl.store(U_ptr + base + row_idx * 6 + 3, u3, mask=mask)
-            tl.store(U_ptr + base + row_idx * 6 + 4, u4, mask=mask)
-            tl.store(U_ptr + base + row_idx * 6 + 5, u5, mask=mask)
+        if WRITE_USV:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                u0 = (a0 * v0_0 + a1 * v1_0 + a2 * v2_0 + a3 * v3_0 + a4 * v4_0 + a5 * v5_0) * inv_s0
+                u1 = (a0 * v0_1 + a1 * v1_1 + a2 * v2_1 + a3 * v3_1 + a4 * v4_1 + a5 * v5_1) * inv_s1
+                u2 = (a0 * v0_2 + a1 * v1_2 + a2 * v2_2 + a3 * v3_2 + a4 * v4_2 + a5 * v5_2) * inv_s2
+                u3 = (a0 * v0_3 + a1 * v1_3 + a2 * v2_3 + a3 * v3_3 + a4 * v4_3 + a5 * v5_3) * inv_s3
+                u4 = (a0 * v0_4 + a1 * v1_4 + a2 * v2_4 + a3 * v3_4 + a4 * v4_4 + a5 * v5_4) * inv_s4
+                u5 = (a0 * v0_5 + a1 * v1_5 + a2 * v2_5 + a3 * v3_5 + a4 * v4_5 + a5 * v5_5) * inv_s5
+                tl.store(U_ptr + base + row_idx * 6 + 0, u0, mask=mask)
+                tl.store(U_ptr + base + row_idx * 6 + 1, u1, mask=mask)
+                tl.store(U_ptr + base + row_idx * 6 + 2, u2, mask=mask)
+                tl.store(U_ptr + base + row_idx * 6 + 3, u3, mask=mask)
+                tl.store(U_ptr + base + row_idx * 6 + 4, u4, mask=mask)
+                tl.store(U_ptr + base + row_idx * 6 + 5, u5, mask=mask)
+                if WRITE_Q:
+                    tl.store(Q_ptr + base + row_idx * 6 + 0, u0 * v0_0 + u1 * v0_1 + u2 * v0_2 + u3 * v0_3 + u4 * v0_4 + u5 * v0_5, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 6 + 1, u0 * v1_0 + u1 * v1_1 + u2 * v1_2 + u3 * v1_3 + u4 * v1_4 + u5 * v1_5, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 6 + 2, u0 * v2_0 + u1 * v2_1 + u2 * v2_2 + u3 * v2_3 + u4 * v2_4 + u5 * v2_5, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 6 + 3, u0 * v3_0 + u1 * v3_1 + u2 * v3_2 + u3 * v3_3 + u4 * v3_4 + u5 * v3_5, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 6 + 4, u0 * v4_0 + u1 * v4_1 + u2 * v4_2 + u3 * v4_3 + u4 * v4_4 + u5 * v4_5, mask=mask)
+                    tl.store(Q_ptr + base + row_idx * 6 + 5, u0 * v5_0 + u1 * v5_1 + u2 * v5_2 + u3 * v5_3 + u4 * v5_4 + u5 * v5_5, mask=mask)
+        if WRITE_Q and (not WRITE_USV):
+            p0_0 = v0_0 * inv_s0 * v0_0 + v0_1 * inv_s1 * v0_1 + v0_2 * inv_s2 * v0_2 + v0_3 * inv_s3 * v0_3 + v0_4 * inv_s4 * v0_4 + v0_5 * inv_s5 * v0_5
+            p0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1 + v0_2 * inv_s2 * v1_2 + v0_3 * inv_s3 * v1_3 + v0_4 * inv_s4 * v1_4 + v0_5 * inv_s5 * v1_5
+            p0_2 = v0_0 * inv_s0 * v2_0 + v0_1 * inv_s1 * v2_1 + v0_2 * inv_s2 * v2_2 + v0_3 * inv_s3 * v2_3 + v0_4 * inv_s4 * v2_4 + v0_5 * inv_s5 * v2_5
+            p0_3 = v0_0 * inv_s0 * v3_0 + v0_1 * inv_s1 * v3_1 + v0_2 * inv_s2 * v3_2 + v0_3 * inv_s3 * v3_3 + v0_4 * inv_s4 * v3_4 + v0_5 * inv_s5 * v3_5
+            p0_4 = v0_0 * inv_s0 * v4_0 + v0_1 * inv_s1 * v4_1 + v0_2 * inv_s2 * v4_2 + v0_3 * inv_s3 * v4_3 + v0_4 * inv_s4 * v4_4 + v0_5 * inv_s5 * v4_5
+            p0_5 = v0_0 * inv_s0 * v5_0 + v0_1 * inv_s1 * v5_1 + v0_2 * inv_s2 * v5_2 + v0_3 * inv_s3 * v5_3 + v0_4 * inv_s4 * v5_4 + v0_5 * inv_s5 * v5_5
+            p1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1 + v1_2 * inv_s2 * v1_2 + v1_3 * inv_s3 * v1_3 + v1_4 * inv_s4 * v1_4 + v1_5 * inv_s5 * v1_5
+            p1_2 = v1_0 * inv_s0 * v2_0 + v1_1 * inv_s1 * v2_1 + v1_2 * inv_s2 * v2_2 + v1_3 * inv_s3 * v2_3 + v1_4 * inv_s4 * v2_4 + v1_5 * inv_s5 * v2_5
+            p1_3 = v1_0 * inv_s0 * v3_0 + v1_1 * inv_s1 * v3_1 + v1_2 * inv_s2 * v3_2 + v1_3 * inv_s3 * v3_3 + v1_4 * inv_s4 * v3_4 + v1_5 * inv_s5 * v3_5
+            p1_4 = v1_0 * inv_s0 * v4_0 + v1_1 * inv_s1 * v4_1 + v1_2 * inv_s2 * v4_2 + v1_3 * inv_s3 * v4_3 + v1_4 * inv_s4 * v4_4 + v1_5 * inv_s5 * v4_5
+            p1_5 = v1_0 * inv_s0 * v5_0 + v1_1 * inv_s1 * v5_1 + v1_2 * inv_s2 * v5_2 + v1_3 * inv_s3 * v5_3 + v1_4 * inv_s4 * v5_4 + v1_5 * inv_s5 * v5_5
+            p2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2 + v2_3 * inv_s3 * v2_3 + v2_4 * inv_s4 * v2_4 + v2_5 * inv_s5 * v2_5
+            p2_3 = v2_0 * inv_s0 * v3_0 + v2_1 * inv_s1 * v3_1 + v2_2 * inv_s2 * v3_2 + v2_3 * inv_s3 * v3_3 + v2_4 * inv_s4 * v3_4 + v2_5 * inv_s5 * v3_5
+            p2_4 = v2_0 * inv_s0 * v4_0 + v2_1 * inv_s1 * v4_1 + v2_2 * inv_s2 * v4_2 + v2_3 * inv_s3 * v4_3 + v2_4 * inv_s4 * v4_4 + v2_5 * inv_s5 * v4_5
+            p2_5 = v2_0 * inv_s0 * v5_0 + v2_1 * inv_s1 * v5_1 + v2_2 * inv_s2 * v5_2 + v2_3 * inv_s3 * v5_3 + v2_4 * inv_s4 * v5_4 + v2_5 * inv_s5 * v5_5
+            p3_3 = v3_0 * inv_s0 * v3_0 + v3_1 * inv_s1 * v3_1 + v3_2 * inv_s2 * v3_2 + v3_3 * inv_s3 * v3_3 + v3_4 * inv_s4 * v3_4 + v3_5 * inv_s5 * v3_5
+            p3_4 = v3_0 * inv_s0 * v4_0 + v3_1 * inv_s1 * v4_1 + v3_2 * inv_s2 * v4_2 + v3_3 * inv_s3 * v4_3 + v3_4 * inv_s4 * v4_4 + v3_5 * inv_s5 * v4_5
+            p3_5 = v3_0 * inv_s0 * v5_0 + v3_1 * inv_s1 * v5_1 + v3_2 * inv_s2 * v5_2 + v3_3 * inv_s3 * v5_3 + v3_4 * inv_s4 * v5_4 + v3_5 * inv_s5 * v5_5
+            p4_4 = v4_0 * inv_s0 * v4_0 + v4_1 * inv_s1 * v4_1 + v4_2 * inv_s2 * v4_2 + v4_3 * inv_s3 * v4_3 + v4_4 * inv_s4 * v4_4 + v4_5 * inv_s5 * v4_5
+            p4_5 = v4_0 * inv_s0 * v5_0 + v4_1 * inv_s1 * v5_1 + v4_2 * inv_s2 * v5_2 + v4_3 * inv_s3 * v5_3 + v4_4 * inv_s4 * v5_4 + v4_5 * inv_s5 * v5_5
+            p5_5 = v5_0 * inv_s0 * v5_0 + v5_1 * inv_s1 * v5_1 + v5_2 * inv_s2 * v5_2 + v5_3 * inv_s3 * v5_3 + v5_4 * inv_s4 * v5_4 + v5_5 * inv_s5 * v5_5
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                a0 = tl.load(A_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                a1 = tl.load(A_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                a2 = tl.load(A_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                a3 = tl.load(A_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                a4 = tl.load(A_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                a5 = tl.load(A_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                tl.store(Q_ptr + base + row_idx * 6 + 0, a0 * p0_0 + a1 * p0_1 + a2 * p0_2 + a3 * p0_3 + a4 * p0_4 + a5 * p0_5, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 6 + 1, a0 * p0_1 + a1 * p1_1 + a2 * p1_2 + a3 * p1_3 + a4 * p1_4 + a5 * p1_5, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 6 + 2, a0 * p0_2 + a1 * p1_2 + a2 * p2_2 + a3 * p2_3 + a4 * p2_4 + a5 * p2_5, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 6 + 3, a0 * p0_3 + a1 * p1_3 + a2 * p2_3 + a3 * p3_3 + a4 * p3_4 + a5 * p3_5, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 6 + 4, a0 * p0_4 + a1 * p1_4 + a2 * p2_4 + a3 * p3_4 + a4 * p4_4 + a5 * p4_5, mask=mask)
+                tl.store(Q_ptr + base + row_idx * 6 + 5, a0 * p0_5 + a1 * p1_5 + a2 * p2_5 + a3 * p3_5 + a4 * p4_5 + a5 * p5_5, mask=mask)
 
     HAS_TRITON_FWD = True
 except ImportError:

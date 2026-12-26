@@ -38,6 +38,7 @@ from .kernels import (
     triton_block_jacobi_svd,
     triton_hestenes_svd,
     triton_small_polar_bwd,
+    triton_small_polar_fwd,
     triton_small_svd_bwd,
     triton_small_svd_fwd,
 )
@@ -118,18 +119,26 @@ def _forward_tall_raw(
             "'auto', 'triton', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
-    # Auto-dispatch ladder:
-    #   N in 2..8  + CUDA + Triton -> register-resident fused Triton Jacobi
-    #   N in 9..32 + CUDA + Triton -> L1-vectorized Triton Block-Jacobi (beats cuSOLVER serialization!)
-    #   N > 32     + CUDA          -> Gram + eigh (or torch.linalg.svd if square/CPU)
-    #   CPU                        -> torch.linalg.svd
+    # Empirically optimal A100-40GB dispatch ladder (measured in SVD003 across N=2..64):
+    #   fp32 CUDA: 2..8 -> triton_small (472-2331x), 9..16 -> block_jacobi (251-303x), >=17 -> gram_eigh (261-322x)
+    #   fp64 CUDA: 2..6 -> triton_small (511-2239x), 7..8 -> hestenes (363x, kappa-safe), 9..12 -> block_jacobi (335x), >=13 -> gram_eigh (295-377x)
     if A.is_cuda:
-        if 2 <= N <= 8 and HAS_TRITON_SMALL:
-            return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
-        if 9 <= N <= 32 and HAS_TRITON_BLOCK:
-            return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
-        if M >= 2 * N:
-            return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+        if compute_dtype == torch.float32:
+            if 2 <= N <= 8 and HAS_TRITON_SMALL:
+                return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if 9 <= N <= 16 and HAS_TRITON_BLOCK:
+                return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
+            if N >= 2:
+                return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+        else:
+            if 2 <= N <= 6 and HAS_TRITON_SMALL:
+                return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if 7 <= N <= 8 and HAS_TRITON_HESTENES:
+                return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
+            if 9 <= N <= 12 and HAS_TRITON_BLOCK:
+                return triton_block_jacobi_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters)
+            if N >= 2:
+                return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     return torch_svd_safe(A, compute_dtype=compute_dtype)
 
 
@@ -351,17 +360,32 @@ class PolarFactorFunction(torch.autograd.Function):
         B, M, N = A.shape
         transposed = M < N
         A_work = A.transpose(-2, -1).contiguous() if transposed else A
+        n_work = A_work.shape[2]
 
-        U_w, S_w, Vh_w = _forward_tall_raw(
-            A_work,
-            method=method,
-            compute_dtype=compute_dtype,
-            block_m=block_m,
-            jacobi_iters=jacobi_iters,
+        use_fused_small = (
+            A_work.is_cuda
+            and HAS_TRITON_SMALL
+            and 2 <= n_work <= 8
+            and (method == "triton" or (method == "auto" and (compute_dtype == torch.float32 or n_work <= 6)))
         )
-
-        with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
-            Q_w = torch.bmm(U_w.to(compute_dtype), Vh_w.to(compute_dtype)).to(A.dtype)
+        if use_fused_small:
+            Q_w, U_w, S_w, Vh_w = triton_small_polar_fwd(
+                A_work,
+                compute_dtype=compute_dtype,
+                block_m=block_m,
+                jacobi_iters=jacobi_iters,
+                return_usv=True,
+            )
+        else:
+            U_w, S_w, Vh_w = _forward_tall_raw(
+                A_work,
+                method=method,
+                compute_dtype=compute_dtype,
+                block_m=block_m,
+                jacobi_iters=jacobi_iters,
+            )
+            with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(compute_dtype == torch.float32):
+                Q_w = torch.bmm(U_w.to(compute_dtype), Vh_w.to(compute_dtype)).to(A.dtype)
 
         ctx.save_for_backward(U_w, S_w, Vh_w)
         ctx.transposed = transposed
