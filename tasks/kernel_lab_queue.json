@@ -2513,6 +2513,55 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "130_wikitext103_large150m_2000s_v20_phase_switch_and_annealed_spec_exp",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 2000,
+        "warmup_steps": 100,
+        "eval_interval": 250,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "phase_ns7s8_500_to_ns8_bf16_2000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 7,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "phase_switch_step": 500,
+            "phase2_ns_steps": 8,
+            "phase2_schatten8_norm": false,
+            "phase2_compute_dtype": "bf16",
+            "seed": 42
+          },
+          {
+            "name": "spec_exp6_d8_fp16_inv_ramp_g010_2000s_s42",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 8,
+            "poly_lo": 0.001,
+            "spectral_gamma": -0.1,
+            "gamma_schedule": "inverse_ramp",
+            "compute_dtype": "fp16",
+            "cheb_dtype": "fp16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }

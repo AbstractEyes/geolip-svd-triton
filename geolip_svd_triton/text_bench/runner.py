@@ -69,6 +69,10 @@ class ArmSpec:
     cheb_dtype: Optional[str] = None
     exclude_residual_readout: bool = False
     rms_normalize: bool = True
+    phase_switch_step: int = 0
+    phase2_ns_steps: Optional[int] = None
+    phase2_schatten8_norm: Optional[bool] = None
+    phase2_compute_dtype: Optional[str] = None
     seed: int = 42
 
     def to_dict(self) -> Dict[str, Any]:
@@ -430,6 +434,13 @@ def run_single_arm(
             for g, blr in zip(optimizer.param_groups, base_lrs):
                 g["lr"] = blr * mult
                 g["gamma_blend"] = g_blend
+                if arm.phase_switch_step > 0 and step > arm.phase_switch_step and g.get("use_svd", False):
+                    if arm.phase2_ns_steps is not None:
+                        g["ns_steps"] = int(arm.phase2_ns_steps)
+                    if arm.phase2_schatten8_norm is not None:
+                        g["schatten8_norm"] = bool(arm.phase2_schatten8_norm)
+                    if arm.phase2_compute_dtype is not None:
+                        g["compute_dtype"] = str(arm.phase2_compute_dtype)
 
             if device.type == "cuda":
                 torch.cuda.synchronize()
