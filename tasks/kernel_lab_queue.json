@@ -1552,6 +1552,56 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "98_wikitext103_large150m_1000s_v11_odd_ladder_ns9_2seed_and_ns5",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 1000,
+        "warmup_steps": 100,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "muon_ns9_s8_fp16_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 9,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 42
+          },
+          {
+            "name": "muon_ns9_s8_fp16_s43",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 9,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 43
+          },
+          {
+            "name": "muon_ns5_s8_fp16_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 5,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
