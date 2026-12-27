@@ -593,7 +593,7 @@ def triton_medium_polar_bwd(
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
         eff_block_m = (32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override)
-        n_warps = (8 if block_n >= 64 else 4) if num_warps is None else int(num_warps)
+        n_warps = (8 if block_n >= 64 else (4 if block_n >= 32 else 2)) if num_warps is None else int(num_warps)
         _tiled_polar_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -620,7 +620,7 @@ def triton_medium_polar_bwd(
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
-            n_warps = (8 if block_n >= 32 else 4) if num_warps is None else int(num_warps)
+            n_warps = 4 if num_warps is None else int(num_warps)
             _tiled_polar_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
@@ -715,7 +715,7 @@ def triton_medium_svd_bwd(
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
         eff_block_m = (32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override)
-        n_warps = (8 if block_n >= 64 else 4) if num_warps is None else int(num_warps)
+        n_warps = (8 if block_n >= 64 else (4 if block_n >= 32 else 2)) if num_warps is None else int(num_warps)
         _tiled_svd_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -750,7 +750,7 @@ def triton_medium_svd_bwd(
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
-            n_warps = (8 if block_n >= 32 else 4) if num_warps is None else int(num_warps)
+            n_warps = 4 if num_warps is None else int(num_warps)
             _tiled_svd_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
