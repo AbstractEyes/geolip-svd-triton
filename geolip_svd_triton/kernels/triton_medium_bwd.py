@@ -94,10 +94,12 @@ try:
         B_mat = tl.dot(P, V, input_precision="ieee")
         half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
         K_pol = (B_mat - tl.trans(B_mat)) * r_sum
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
         W_pol = tl.dot(M_pol, Vt, input_precision="ieee")
         Z_pol = tl.dot(V * inv_s[None, :], Vt, input_precision="ieee")
@@ -167,16 +169,19 @@ try:
         half_t = 0.5 * t_floor
 
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
         # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
         s_diff = S[None, :] - S[:, None]
         h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+        inv_hd = 1.0 / h_diff
+        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
 
         half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
@@ -269,10 +274,12 @@ try:
 
         half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
         K_pol = (B_mat - tl.trans(B_mat)) * r_sum
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
 
         tl.store(M_pol_ptr + nn_idx, M_pol, mask=nn_mask)
@@ -325,15 +332,18 @@ try:
         half_t = 0.5 * t_floor
 
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
         s_diff = S[None, :] - S[:, None]
         h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+        inv_hd = 1.0 / h_diff
+        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
 
         half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(DTYPE)
@@ -418,10 +428,12 @@ try:
         B_mat = tl.dot(P, V)
         half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
         K_pol = (B_mat - tl.trans(B_mat)) * r_sum
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
         W_pol = tl.dot(M_pol, Vt)
         Z_pol = tl.dot(V * inv_s[None, :], Vt)
@@ -490,15 +502,18 @@ try:
         half_t = 0.5 * t_floor
 
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
+        inv_hs = 1.0 / hs
+        inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
         s_diff = S[None, :] - S[:, None]
         h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+        inv_hd = 1.0 / h_diff
+        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
 
         half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        inv_hsum = 1.0 / h_sum
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)

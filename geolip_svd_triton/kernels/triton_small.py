@@ -206,13 +206,9 @@ def triton_small_svd_bwd(
     eff_bm = (
         int(block_m_override)
         if block_m_override is not None
-        else (64 if (M <= 64 or (compute_dtype == torch.float64 and N >= 6)) else block_m)
+        else (64 if (M <= 64 or compute_dtype == torch.float32) else block_m)
     )
-    eff_nw = (
-        int(num_warps)
-        if num_warps is not None
-        else (1 if (N <= 4 or (compute_dtype == torch.float32 and N <= 8)) else 2)
-    )
+    eff_nw = int(num_warps) if num_warps is not None else 1
 
     SVD_BWD_KERNELS[N][(B,)](
         U_c,
@@ -263,13 +259,9 @@ def triton_small_polar_bwd(
     eff_bm = (
         int(block_m_override)
         if block_m_override is not None
-        else (64 if (M <= 64 or (compute_dtype == torch.float64 and N >= 6)) else block_m)
+        else (64 if (M <= 64 or compute_dtype == torch.float32) else block_m)
     )
-    eff_nw = (
-        int(num_warps)
-        if num_warps is not None
-        else (1 if (N <= 4 or (compute_dtype == torch.float32 and N <= 8)) else 2)
-    )
+    eff_nw = int(num_warps) if num_warps is not None else 1
     POLAR_BWD_KERNELS[N][(B,)](
         U_c,
         S_c,

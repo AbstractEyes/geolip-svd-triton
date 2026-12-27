@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import torch
 
 from ..dispatch import batched_polar, batched_svd, newton_schulz_polar
-from ..hardware import GPUProfile, cleanup_gpu, detect_gpu_profile, ieee_fp32_matmul
+from ..hardware import GPUProfile, cleanup_gpu, detect_gpu_profile, ieee_fp32_matmul, query_gpu_telemetry
 
 
 def _sync_time(fn, warmup: int = 5, iters: int = 20) -> float:
@@ -904,8 +904,16 @@ def run_svae_integration_benchmark(
                 small_bwd_tune_rows.append(row_s)
                 cleanup_gpu(synchronize=True)
 
+    gpu_tel = query_gpu_telemetry()
+    tel_line = (
+        f"\n\n- GPU Telemetry at benchmark end: `SM {gpu_tel['sm_mhz']:.0f} / {gpu_tel['max_sm_mhz']:.0f} MHz`, "
+        f"`{gpu_tel['temp_c']:.0f} C`, `{gpu_tel['power_w']:.1f} W`\n"
+        if gpu_tel
+        else ""
+    )
     md = (
         format_markdown_table(rows)
+        + tel_line
         + "\n\n### Fresnel/Grandmaster `2048x256x16` Stage Breakdown (`triton_gram_fwd` vs `bjacobi16` vs `hjacobi16`)\n\n"
         + format_markdown_table(stage_rows)
         + ("\n\n### Full-Spectrum Hypercube Gray-Code Jacobi (`N = 4..32`, ZERO cuSOLVER)\n\n" + format_markdown_table(hjacobi_rows) if hjacobi_rows else "")
@@ -917,6 +925,7 @@ def run_svae_integration_benchmark(
     )
     return {
         "passed": all(r.get("status") == "PASS" for r in cudagraph_rows) if cudagraph_rows else True,
+        "gpu_telemetry": gpu_tel,
         "rows": rows,
         "stage_rows": stage_rows,
         "hjacobi_rows": hjacobi_rows,

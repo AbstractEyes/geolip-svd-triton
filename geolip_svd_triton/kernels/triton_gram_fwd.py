@@ -69,6 +69,7 @@ try:
         tl.store(Scale_ptr + bid, scale)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         G = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
@@ -76,7 +77,7 @@ try:
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
 
         tl.store(
@@ -119,6 +120,7 @@ try:
         tl.store(Scale_ptr + bid, scale)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         G = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
         for m0 in range(0, M, BLOCK_M):
@@ -126,7 +128,7 @@ try:
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             G = tl.dot(tl.trans(a_n), a_n, acc=G)
 
         tl.store(
@@ -175,6 +177,7 @@ try:
         scale = tl.load(Scale_ptr + bid).to(tl.float32)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         ev = tl.load(Evals_ptr + base_e + rev_n.to(tl.int64) * stride_en, mask=n_mask, other=0.0).to(tl.float32)
         s_n = tl.sqrt(tl.maximum(ev, 0.0))
@@ -204,7 +207,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             u_idx = base_mn + m64 * N + n_offs[None, :]
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             u_t = tl.dot(a_n, v_scaled, input_precision="ieee")
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
@@ -248,6 +251,7 @@ try:
         scale = tl.load(Scale_ptr + bid).to(tl.float64)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         ev = tl.load(Evals_ptr + base_e + rev_n.to(tl.int64) * stride_en, mask=n_mask, other=0.0).to(tl.float64)
         s_n = tl.sqrt(tl.maximum(ev, 0.0))
@@ -276,7 +280,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             u_idx = base_mn + m64 * N + n_offs[None, :]
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             u_t = tl.dot(a_n, v_scaled)
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
@@ -315,6 +319,7 @@ try:
         scale = tl.load(Scale_ptr + bid).to(tl.float32)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         ev = tl.load(Evals_ptr + base_e + n_offs.to(tl.int64) * stride_en, mask=n_mask, other=0.0).to(tl.float32)
         s_n = tl.sqrt(tl.maximum(ev, 0.0))
@@ -334,7 +339,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             q_idx = base_mn + m64 * N + n_offs[None, :]
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             q_t = tl.dot(a_n, p_mat, input_precision="ieee")
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
@@ -373,6 +378,7 @@ try:
         scale = tl.load(Scale_ptr + bid).to(tl.float64)
         nonzero = scale > 0.0
         safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
 
         ev = tl.load(Evals_ptr + base_e + n_offs.to(tl.int64) * stride_en, mask=n_mask, other=0.0).to(tl.float64)
         s_n = tl.sqrt(tl.maximum(ev, 0.0))
@@ -392,7 +398,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             q_idx = base_mn + m64 * N + n_offs[None, :]
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            a_n = a_t * inv_scale
             q_t = tl.dot(a_n, p_mat)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 

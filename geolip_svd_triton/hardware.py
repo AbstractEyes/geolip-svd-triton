@@ -308,3 +308,33 @@ def configure_runtime_env(cache_root: Optional[str] = None) -> str:
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(root, "triton_cache"))
     os.makedirs(os.environ["TRITON_CACHE_DIR"], exist_ok=True)
     return root
+
+
+def query_gpu_telemetry(device_index: int = 0) -> Dict[str, Any]:
+    """Query live GPU SM clock (MHz), max SM clock, temperature (C), and power draw (W) via nvidia-smi."""
+    if not torch.cuda.is_available():
+        return {}
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                f"--id={device_index}",
+                "--query-gpu=clocks.sm,clocks.max.sm,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode().strip()
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        if len(parts) >= 4:
+            return {
+                "sm_mhz": float(parts[0]),
+                "max_sm_mhz": float(parts[1]),
+                "temp_c": float(parts[2]),
+                "power_w": float(parts[3]),
+            }
+    except Exception:
+        pass
+    return {}
