@@ -220,3 +220,26 @@ def test_task_runner_cli_subprocess(tmp_path):
     assert os.path.isfile(os.path.join(res_dir, "tasks", "cli_ortho.json"))
 
 
+def test_task_queue_tier_filtering(tmp_path):
+    """Tasks with `tiers` only execute on matching GPU profiles; untagged tasks run everywhere."""
+    calls = []
+
+    def _rec(params, profile):
+        calls.append(params["id"])
+        return {"passed": True}
+
+    tasks = [
+        {"task_id": "t_all", "type": "rec", "params": {"id": "all"}},
+        {"task_id": "t_g4_only", "type": "rec", "tiers": ["g4_blackwell_96g"], "params": {"id": "g4"}},
+        {"task_id": "t_cpu_only", "type": "rec", "tiers": ["cpu"], "params": {"id": "cpu"}},
+    ]
+    summary = run_task_queue(
+        tasks,
+        results_dir=str(tmp_path / "res"),
+        cache_dir=str(tmp_path / "cache"),
+        custom_handlers={"rec": _rec},
+        verbose=False,
+    )
+    ran_ids = [r["task_id"] for r in summary["receipts"]]
+    assert ran_ids == ["t_all", "t_cpu_only"]
+    assert calls == ["all", "cpu"]

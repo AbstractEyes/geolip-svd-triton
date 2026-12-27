@@ -996,10 +996,17 @@ def run_svae_integration_benchmark(
                     g.replay()
                     torch.cuda.synchronize()
                     cg_finite = bool(A_static.grad is not None and torch.isfinite(A_static.grad).all().item())
-                    # Goldilocks ~200W bounded fp32 GEMM boost snap: lifts 1095 -> 1410 MHz without tripping 400W TDP throttle
+                    # Goldilocks bounded fp32 GEMM boost snap: lifts idle -> active boost without tripping TDP throttle
                     _wa = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
                     _wb = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
                     _wc = torch.empty((2048, 2048), device=device, dtype=torch.float32)
+                    _tel0 = query_gpu_telemetry()
+                    _max_mhz = float(_tel0.get("max_sm_mhz", 0.0)) if _tel0 else 0.0
+                    _target_mhz = (
+                        (0.98 * _max_mhz if _max_mhz < 1410.0 else max(1410.0, 0.95 * _max_mhz))
+                        if _max_mhz > 0.0
+                        else 1410.0
+                    )
                     for _attempt in range(3):
                         t_boost = time.perf_counter()
                         while time.perf_counter() - t_boost < 0.06:
@@ -1007,7 +1014,7 @@ def run_svae_integration_benchmark(
                                 torch.mm(_wa, _wb, out=_wc)
                             torch.cuda.synchronize()
                         _tel = query_gpu_telemetry()
-                        if _tel and _tel.get("sm_mhz", 0) >= 1410:
+                        if _tel and _tel.get("sm_mhz", 0) >= _target_mhz:
                             break
                     del _wa, _wb, _wc
                     t_ramp = time.perf_counter()
@@ -1032,6 +1039,7 @@ def run_svae_integration_benchmark(
                         "cg_vs_eager": t_eager_ref / max(t_cg, 1e-9),
                         "cg_vs_torch": t_torch_ref / max(t_cg, 1e-9),
                         "sm_mhz": int(row_tel["sm_mhz"]) if row_tel else 0,
+                        "max_sm_mhz": int(row_tel["max_sm_mhz"]) if row_tel else 0,
                     })
                     del g
                 except Exception as exc:

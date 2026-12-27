@@ -562,8 +562,16 @@ def run_task_queue(
             verbose=verbose,
         )
 
+    def _tier_allowed(t: Dict[str, Any]) -> bool:
+        allowed = t.get("tiers")
+        return (not allowed) or (profile.tier in allowed)
+
     if not force and eff_repo:
-        q_tids = [str(t.get("task_id") or _default_task_id(t)) for t in tasks if t.get("enabled", True) is not False]
+        q_tids = [
+            str(t.get("task_id") or _default_task_id(t))
+            for t in tasks
+            if t.get("enabled", True) is not False and _tier_allowed(t)
+        ]
         hydrate_completed_from_hf(
             repo_id=eff_repo,
             tier=profile.tier,
@@ -580,6 +588,11 @@ def run_task_queue(
 
     for task in tasks:
         if task.get("enabled", True) is False:
+            continue
+        if not _tier_allowed(task):
+            if verbose:
+                tid_skip = str(task.get("task_id") or _default_task_id(task))
+                print(f"[SKIP-TIER] {tid_skip} restricted to {task.get('tiers')} (current={profile.tier}).")
             continue
         r_path = os.path.join(results_dir, "tasks", f"{task.get('task_id') or _default_task_id(task)}.json")
         prev_mtime = os.path.getmtime(r_path) if os.path.exists(r_path) else -1.0
