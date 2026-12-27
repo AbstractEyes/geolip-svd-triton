@@ -804,7 +804,17 @@ def run_svae_integration_benchmark(
                 t_probe1 = 0.0
                 t_probe2 = 0.0
                 t_probe3 = 0.0
-                if D == 8:
+                if D == 4:
+                    try:
+                        if h_fn(A0, compute_dtype=torch_dt, block_m_override=32) is not None:
+                            t_probe1 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=32),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe1 = -1.0
+                elif D == 8:
                     try:
                         if h_fn(A0, compute_dtype=torch_dt, num_stages=3) is not None:
                             t_probe1 = _sync_time(
@@ -816,59 +826,51 @@ def run_svae_integration_benchmark(
                         t_probe1 = -1.0
                 elif D == 16:
                     try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False) is not None:
                             t_probe1 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe1 = -1.0
+                    try:
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=True) is not None:
+                            t_probe2 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=True),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe2 = -1.0
+                    try:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
+                            t_probe3 = _sync_time(
                                 lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
-                        t_probe1 = -1.0
-                    try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2) is not None:
-                            t_probe2 = _sync_time(
-                                lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2),
-                                warmup=warmup,
-                                iters=iters,
-                            )
-                    except Exception:
-                        t_probe2 = -1.0
+                        t_probe3 = -1.0
                 elif D >= 24:
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64) is not None:
+                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False) is not None:
                             t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=4, block_m_override=64) is not None:
+                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=4, use_ruti=False) is not None:
                             t_probe2 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4, block_m_override=64),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4, use_ruti=False),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe2 = -1.0
-                    try:
-                        if dt_name == "fp32":
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=128) is not None:
-                                t_probe3 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=128),
-                                    warmup=warmup,
-                                    iters=iters,
-                                )
-                        else:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=False) is not None:
-                                t_probe3 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=False),
-                                    warmup=warmup,
-                                    iters=iters,
-                                )
-                    except Exception:
-                        t_probe3 = -1.0
                 hjacobi_rows.append({
                     "regime": label,
                     "shape": f"{B}x{V}x{D}",
