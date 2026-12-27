@@ -698,25 +698,30 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = tl.full([], 0.0, dtype=tl.float32)
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
-        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
-
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = a_t * inv_scale
-            G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+            G = tl.dot(tl.trans(a_t), a_t, acc=G, input_precision="ieee")
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
+        need_rescale = tl.where(nonzero & ((scale > 1e14) | (scale < 1e-12)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
+        if need_rescale != 0:
+            G = tl.zeros([16, 16], dtype=tl.float32)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+                a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                a_n = a_t * inv_scale
+                G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+        else:
+            G = G * (inv_scale * inv_scale)
 
         # Zero-tl.dot Butterfly-Jacobi-16 eigensolver (exact 120/120 15-round Circle Tournament!)
         diag_mask = row == col
@@ -795,7 +800,7 @@ try:
             mask=nn_mask,
         )
 
-        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], 0.0)
+        v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], 0.0)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -803,8 +808,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             u_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = a_t * inv_scale
-            u_t = tl.dot(a_n, v_scaled, input_precision="ieee")
+            u_t = tl.dot(a_t, v_scaled, input_precision="ieee")
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -842,25 +846,32 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = z64
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-
-        nonzero = scale > z64
-        safe_scale = tl.where(nonzero, scale, o64)
-        inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
-
         G = tl.zeros([16, 16], dtype=tl.float64)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = a_t * inv_scale
-            G = tl.dot(tl.trans(a_n), a_n, acc=G)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+            G = tl.dot(tl.trans(a_t), a_t, acc=G)
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+        inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
+        hi_safe64 = tl.full([], 1e120, dtype=tl.float64)
+        lo_safe64 = tl.full([], 1e-110, dtype=tl.float64)
+        need_rescale = tl.where(nonzero & ((scale > hi_safe64) | (scale < lo_safe64)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
+        if need_rescale != 0:
+            G = tl.zeros([16, 16], dtype=tl.float64)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+                a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                a_n = a_t * inv_scale
+                G = tl.dot(tl.trans(a_n), a_n, acc=G)
+        else:
+            G = G * (inv_scale * inv_scale)
 
         diag_mask = row == col
         off_mask = row != col
@@ -939,7 +950,7 @@ try:
             mask=nn_mask,
         )
 
-        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
+        v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], z64)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -947,8 +958,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             u_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = a_t * inv_scale
-            u_t = tl.dot(a_n, v_scaled)
+            u_t = tl.dot(a_t, v_scaled)
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -976,25 +986,30 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = tl.full([], 0.0, dtype=tl.float32)
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
-        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
-
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = a_t * inv_scale
-            G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+            G = tl.dot(tl.trans(a_t), a_t, acc=G, input_precision="ieee")
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+        inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
+        need_rescale = tl.where(nonzero & ((scale > 1e14) | (scale < 1e-12)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
+        if need_rescale != 0:
+            G = tl.zeros([16, 16], dtype=tl.float32)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+                a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                a_n = a_t * inv_scale
+                G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
+        else:
+            G = G * (inv_scale * inv_scale)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1049,7 +1064,7 @@ try:
         s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
         inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
         V_act = tl.where(nn_mask, V, 0.0)
-        p_mat = tl.dot(V_act * inv_sn[None, :], tl.trans(V_act), input_precision="ieee")
+        p_mat = tl.dot(V_act * (inv_sn * inv_scale)[None, :], tl.trans(V_act), input_precision="ieee")
 
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
@@ -1058,8 +1073,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             q_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            a_n = a_t * inv_scale
-            q_t = tl.dot(a_n, p_mat, input_precision="ieee")
+            q_t = tl.dot(a_t, p_mat, input_precision="ieee")
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1093,25 +1107,32 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = z64
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-
-        nonzero = scale > z64
-        safe_scale = tl.where(nonzero, scale, o64)
-        inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
-
         G = tl.zeros([16, 16], dtype=tl.float64)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = a_t * inv_scale
-            G = tl.dot(tl.trans(a_n), a_n, acc=G)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+            G = tl.dot(tl.trans(a_t), a_t, acc=G)
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+        inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
+        hi_safe64 = tl.full([], 1e120, dtype=tl.float64)
+        lo_safe64 = tl.full([], 1e-110, dtype=tl.float64)
+        need_rescale = tl.where(nonzero & ((scale > hi_safe64) | (scale < lo_safe64)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
+        if need_rescale != 0:
+            G = tl.zeros([16, 16], dtype=tl.float64)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+                a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                a_n = a_t * inv_scale
+                G = tl.dot(tl.trans(a_n), a_n, acc=G)
+        else:
+            G = G * (inv_scale * inv_scale)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1168,7 +1189,7 @@ try:
         s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
         inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
         V_act = tl.where(nn_mask, V, z64)
-        p_mat = tl.dot(V_act * inv_sn[None, :], tl.trans(V_act))
+        p_mat = tl.dot(V_act * (inv_sn * inv_scale)[None, :], tl.trans(V_act))
 
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
@@ -1177,8 +1198,7 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             q_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            a_n = a_t * inv_scale
-            q_t = tl.dot(a_n, p_mat)
+            q_t = tl.dot(a_t, p_mat)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     HAS_TRITON_JACOBI16 = True
@@ -1277,6 +1297,8 @@ def triton_bjacobi16_svd_fwd(
     compute_dtype: torch.dtype = torch.float64,
     max_sweeps: Optional[int] = None,
     num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
+    num_stages: Optional[int] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Zero-tl.dot Butterfly-Jacobi-16 thin-SVD (25x fewer solver FLOPs, zero-dot Bitonic sort, N in 2..16)."""
     global _BJACOBI16_FP32_OK, _BJACOBI16_FP64_OK
@@ -1298,9 +1320,11 @@ def triton_bjacobi16_svd_fwd(
         nw = 1 if num_warps is None else int(num_warps)
         sw = 8 if max_sweeps is None else int(max_sweeps)
         try:
+            bm32 = 64 if block_m_override is None else int(block_m_override)
+            st32 = 2 if num_stages is None else int(num_stages)
             _bjacobi16_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
-                BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+                BLOCK_M=bm32, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw, num_stages=st32,
             )
             if num_warps is None:
                 _BJACOBI16_FP32_OK = True
@@ -1316,9 +1340,11 @@ def triton_bjacobi16_svd_fwd(
     nw = 1 if num_warps is None else int(num_warps)
     sw = 9 if max_sweeps is None else int(max_sweeps)
     try:
+        bm64 = 32 if block_m_override is None else int(block_m_override)
+        extra64 = {"num_stages": int(num_stages)} if num_stages is not None else {}
         _bjacobi16_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
-            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw, **extra64,
         )
         if num_warps is None:
             _BJACOBI16_FP64_OK = True
@@ -1356,7 +1382,7 @@ def triton_bjacobi16_polar_fwd(
         try:
             _bjacobi16_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
-                BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+                BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw, num_stages=2,
             )
             if num_warps is None:
                 _BJACOBI16_FP32_OK = True

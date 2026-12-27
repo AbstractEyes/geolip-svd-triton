@@ -800,28 +800,37 @@ def run_svae_integration_benchmark(
                 t_nw1 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1), warmup=warmup, iters=iters) if D <= 16 else 0.0
                 t_nw2 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2), warmup=warmup, iters=iters)
                 t_nw4 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4), warmup=warmup, iters=iters) if D >= 16 else 0.0
-                t_2pass = 0.0
-                t_s2 = 0.0
-                if D >= 8:
-                    try:
-                        if h_fn(A0, compute_dtype=torch_dt, spec_1pass=False) is not None:
-                            t_2pass = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, spec_1pass=False),
-                                warmup=warmup,
-                                iters=iters,
-                            )
-                    except Exception:
-                        t_2pass = -1.0
-                if D >= 24:
+                t_probe1 = 0.0
+                t_probe2 = 0.0
+                if D == 8:
                     try:
                         if h_fn(A0, compute_dtype=torch_dt, num_stages=2) is not None:
-                            t_s2 = _sync_time(
+                            t_probe1 = _sync_time(
                                 lambda: h_fn(A0, compute_dtype=torch_dt, num_stages=2),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
-                        t_s2 = -1.0
+                        t_probe1 = -1.0
+                elif D == 16:
+                    try:
+                        if h_fn(A0, compute_dtype=torch_dt, block_m_override=64) is not None:
+                            t_probe1 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe1 = -1.0
+                    try:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
+                            t_probe2 = _sync_time(
+                                lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe2 = -1.0
                 hjacobi_rows.append({
                     "regime": label,
                     "shape": f"{B}x{V}x{D}",
@@ -833,8 +842,8 @@ def run_svae_integration_benchmark(
                     "fwd_nw1_ms": t_nw1,
                     "fwd_nw2_ms": t_nw2,
                     "fwd_nw4_ms": t_nw4,
-                    "fwd_2pass_ms": t_2pass,
-                    "fwd_s2_ms": t_s2,
+                    "fwd_s2_or_bm64_ms": t_probe1,
+                    "fwd_bj16_nw1_ms": t_probe2,
                     "rec_err": h_rec_err,
                     "s_err": h_s_err,
                 })
