@@ -653,11 +653,10 @@ def run_svae_integration_benchmark(
                         t_hj_nw1 = t_hj
                     else:
                         t_hj_nw2 = t_hj
-            # Opposite use_gf head-to-head: GF(16) in fp32 vs ID_HC in fp64 at matched clocks!
-            alt_gf = (dt_name == "fp32")
+            # Head-to-head Spec1P (default True) vs 2-Pass Gram (spec_1pass=False) at matched clocks!
             for nw_val, slot in ((1, "nw1"), (2, "nw2")):
                 try:
-                    res_alt = triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=nw_val, use_gf=alt_gf)
+                    res_alt = triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=nw_val, spec_1pass=False)
                     if res_alt is not None:
                         Ua, Sa, Vha = res_alt
                         if nw_val == 1:
@@ -666,8 +665,8 @@ def run_svae_integration_benchmark(
                                     (torch.bmm(Ua.double() * Sa.double().unsqueeze(1), Vha.double()) - A_gm.double()).abs().max().item()
                                 )
                         t_alt = _sync_time(
-                            lambda nw=nw_val, ag=alt_gf: triton_hjacobi16_svd_fwd(
-                                A_gm, compute_dtype=torch_dt, num_warps=nw, use_gf=ag
+                            lambda nw=nw_val: triton_hjacobi16_svd_fwd(
+                                A_gm, compute_dtype=torch_dt, num_warps=nw, spec_1pass=False
                             ),
                             warmup=warmup,
                             iters=iters,
@@ -730,15 +729,15 @@ def run_svae_integration_benchmark(
             "bjacobi16_nw4_ms": t_bj_nw4,
             "hjacobi16_nw1_ms": t_hj_nw1,
             "hjacobi16_nw2_ms": t_hj_nw2,
-            "hjacobi16_alt_nw1_ms": t_hj_alt_nw1,
-            "hjacobi16_alt_nw2_ms": t_hj_alt_nw2,
+            "hjacobi16_2pass_nw1_ms": t_hj_alt_nw1,
+            "hjacobi16_2pass_nw2_ms": t_hj_alt_nw2,
             "hjacobi16_bm64_nw1_ms": t_hj_bm64_nw1,
             "hjacobi16_s2_nw1_ms": t_hj_s2_nw1,
             "j16_vs_gram": (t_triton_fwd / max(t_jacobi16, 1e-9)) if j16_ok else 0.0,
             "bj16_rec_err": bj16_rec_err,
             "bj16_s_err": bj16_s_err,
             "hj16_rec_err": hj16_rec_err,
-            "hj16_alt_rec_err": hj16_alt_rec_err,
+            "hj16_2pass_rec_err": hj16_alt_rec_err,
             "hj16_s_err": hj16_s_err,
             "triton_bwd_ms": t_bwd_only,
         })
@@ -801,25 +800,28 @@ def run_svae_integration_benchmark(
                 t_nw1 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1), warmup=warmup, iters=iters) if D <= 16 else 0.0
                 t_nw2 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2), warmup=warmup, iters=iters)
                 t_nw4 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4), warmup=warmup, iters=iters) if D >= 16 else 0.0
-                t_alt = 0.0
-                alt_rec = 0.0
-                if D >= 16:
-                    alt_gf = (dt_name == "fp32")
+                t_2pass = 0.0
+                t_s2 = 0.0
+                if D >= 8:
                     try:
-                        res_a = h_fn(A0, compute_dtype=torch_dt, use_gf=alt_gf)
-                        if res_a is not None:
-                            Ua, Sa, Vha = res_a
-                            with ieee_fp32_matmul(True):
-                                alt_rec = float(
-                                    (torch.bmm(Ua.double() * Sa.double().unsqueeze(1), Vha.double()) - A0.double()).abs().max().item()
-                                )
-                            t_alt = _sync_time(
-                                lambda ag=alt_gf: h_fn(A0, compute_dtype=torch_dt, use_gf=ag),
+                        if h_fn(A0, compute_dtype=torch_dt, spec_1pass=False) is not None:
+                            t_2pass = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, spec_1pass=False),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
-                        t_alt = -1.0
+                        t_2pass = -1.0
+                if D >= 24:
+                    try:
+                        if h_fn(A0, compute_dtype=torch_dt, num_stages=2) is not None:
+                            t_s2 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_stages=2),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_s2 = -1.0
                 hjacobi_rows.append({
                     "regime": label,
                     "shape": f"{B}x{V}x{D}",
@@ -831,9 +833,9 @@ def run_svae_integration_benchmark(
                     "fwd_nw1_ms": t_nw1,
                     "fwd_nw2_ms": t_nw2,
                     "fwd_nw4_ms": t_nw4,
-                    "fwd_alt_ms": t_alt,
+                    "fwd_2pass_ms": t_2pass,
+                    "fwd_s2_ms": t_s2,
                     "rec_err": h_rec_err,
-                    "alt_rec_err": alt_rec,
                     "s_err": h_s_err,
                 })
             cleanup_gpu(synchronize=True)
