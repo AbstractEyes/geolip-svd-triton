@@ -835,30 +835,38 @@ def run_svae_integration_benchmark(
                         t_probe2 = -1.0
                 elif D >= 24:
                     try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64) is not None:
                             t_probe1 = _sync_time(
-                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=4) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=4, block_m_override=64) is not None:
                             t_probe2 = _sync_time(
-                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=4),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4, block_m_override=64),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe2 = -1.0
                     try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=(dt_name == "fp64")) is not None:
-                            t_probe3 = _sync_time(
-                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=(dt_name == "fp64")),
-                                warmup=warmup,
-                                iters=iters,
-                            )
+                        if dt_name == "fp32":
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=128) is not None:
+                                t_probe3 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=128),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        else:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=False) is not None:
+                                t_probe3 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=False),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
                     except Exception:
                         t_probe3 = -1.0
                 hjacobi_rows.append({
@@ -989,7 +997,7 @@ def run_svae_integration_benchmark(
                 if dt_name == "fp32"
                 else [(32, 2, None), (32, 4, None), (32, 4, 2), (32, 8, None), (64, 4, None)]
             )
-            for label, B_t, V_t, D_t in (("Fresnel_base_D16", 2048, 256, 16), ("Depth32_D32", 512, 256, 32)):
+            for label, B_t, V_t, D_t in (("Fresnel_small_D16", 512, 256, 16), ("Fresnel_base_D16", 2048, 256, 16), ("Depth32_D32", 512, 256, 32)):
                 torch.manual_seed(9800 + D_t)
                 A_t = torch.nn.functional.normalize(
                     torch.randn((B_t, V_t, D_t), device=device, dtype=torch.float32), dim=-1
@@ -1046,8 +1054,8 @@ def run_svae_integration_benchmark(
                         row_s[f"bm{bm_v}_nw{nw_v}_ms"] = t_ms
                     except Exception:
                         row_s[f"bm{bm_v}_nw{nw_v}_ms"] = -1.0
-                if D_t == 8:
-                    for nw_m in (2, 4):
+                if D_t in (4, 8):
+                    for nw_m in (1, 2, 4):
                         try:
                             row_s[f"med_bm32_nw{nw_m}_ms"] = _sync_time(
                                 lambda nwm=nw_m: triton_medium_svd_bwd(

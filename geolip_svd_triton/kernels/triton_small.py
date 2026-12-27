@@ -206,7 +206,7 @@ def triton_small_svd_bwd(
     eff_bm = (
         int(block_m_override)
         if block_m_override is not None
-        else (64 if (M <= 64 or (compute_dtype == torch.float32 and N < 8)) else block_m)
+        else (64 if ((M <= 64 and not (N == 4 and M >= 33)) or (compute_dtype == torch.float32 and N < 8 and N != 4)) else block_m)
     )
     eff_nw = int(num_warps) if num_warps is not None else 1
     single_pass = bool(M <= eff_bm and (N <= 4 or (N <= 6 and compute_dtype == torch.float32)))
@@ -261,7 +261,7 @@ def triton_small_polar_bwd(
     eff_bm = (
         int(block_m_override)
         if block_m_override is not None
-        else (64 if (M <= 64 or (compute_dtype == torch.float32 and N < 8)) else block_m)
+        else (64 if ((M <= 64 and not (N == 4 and M >= 33)) or (compute_dtype == torch.float32 and N < 8 and N != 4)) else block_m)
     )
     eff_nw = int(num_warps) if num_warps is not None else 1
     single_pass = bool(M <= eff_bm and (N <= 4 or (N <= 6 and compute_dtype == torch.float32)))

@@ -3159,6 +3159,7 @@ def triton_hjacobi32_svd_fwd(
     compute_dtype: torch.dtype = torch.float64,
     max_sweeps: Optional[int] = None,
     num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
     num_stages: Optional[int] = None,
     use_gf: Optional[bool] = None,
     spec_1pass: Optional[bool] = None,
@@ -3169,7 +3170,7 @@ def triton_hjacobi32_svd_fwd(
     B, M, N = A.shape
     if not (2 <= N <= 32):
         return None
-    is_default = (num_warps is None and num_stages is None and use_gf is None and spec_1pass is None)
+    is_default = (num_warps is None and block_m_override is None and num_stages is None and use_gf is None and spec_1pass is None)
     if _HJ32_OK.get(compute_dtype) is False and is_default:
         return None
 
@@ -3185,11 +3186,12 @@ def triton_hjacobi32_svd_fwd(
     if compute_dtype == torch.float32:
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
+        bm32 = 32 if block_m_override is None else int(block_m_override)
         st32 = 2 if num_stages is None else int(num_stages)
         try:
             _hjacobi32_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
-                BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
+                BLOCK_M=bm32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ32_OK[torch.float32] = True
@@ -3202,10 +3204,11 @@ def triton_hjacobi32_svd_fwd(
 
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
+    bm64 = 32 if block_m_override is None else int(block_m_override)
     try:
         _hjacobi32_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
-            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
+            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
         )
         if is_default:
             _HJ32_OK[torch.float64] = True

@@ -338,6 +338,10 @@ def _forward_tall_raw(
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
             if 9 <= N <= 16:
+                if A.dtype == torch.float64 and A.shape[0] > 1024 and HAS_TRITON_JACOBI16:
+                    res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                    if res is not None:
+                        return res
                 if HAS_TRITON_HJACOBI:
                     res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
@@ -501,13 +505,13 @@ def _backward_tall_dispatch(
     gap_eps: Optional[float],
 ) -> Tensor:
     N = U.shape[2]
-    # Empirically optimal backward dispatch (measured on A100 in Task 19):
-    #   - fp64 N=6..64: single-kernel DMMA tiled `triton_medium_svd_bwd` hits 0.080ms at N=16 (3.8x faster than scalar N=8!)
-    #   - fp32 N=8..64: single-kernel IEEE tiled `triton_medium_svd_bwd` hits 0.080-0.093ms (1.5x faster than scalar N=8!)
-    #   - fp32 N=2..7, fp64 N=2..5: register-resident scalar `triton_small_svd_bwd` is fastest.
+    # Empirically optimal backward dispatch (measured on A100 in Waves 19–38):
+    #   - fp64 N=6..64: single-kernel DMMA tiled `triton_medium_svd_bwd` (nw=2 for N<=8 or N<=16 & B<=1024; 0.117ms at N=8 vs 0.146ms scalar)
+    #   - fp32 N=9..64: single-kernel IEEE tiled `triton_medium_svd_bwd`
+    #   - fp32 N=2..8, fp64 N=2..5: coalesced nw=1 register-resident `triton_small_svd_bwd` (0.082ms at fp32 N=8 vs 0.141ms medium, -41.6%!)
     use_medium_svd = HAS_TRITON_MEDIUM_BWD and (
         (compute_dtype == torch.float64 and 6 <= N <= 64)
-        or (compute_dtype == torch.float32 and 8 <= N <= 64)
+        or (compute_dtype == torch.float32 and 9 <= N <= 64)
     )
     if bwd_method == "triton":
         if use_medium_svd and U.is_cuda:

@@ -971,7 +971,7 @@ try:
             mask=nn_mask,
         )
 
-        v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], z64)
+        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -979,7 +979,8 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             u_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            u_t = tl.dot(a_t, v_scaled)
+            a_n = a_t * inv_scale
+            u_t = tl.dot(a_n, v_scaled)
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1231,7 +1232,7 @@ try:
         s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
         inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
         V_act = tl.where(nn_mask, V, z64)
-        p_mat = tl.dot(V_act * (inv_sn * inv_scale)[None, :], tl.trans(V_act))
+        p_mat = tl.dot(V_act * inv_sn[None, :], tl.trans(V_act))
 
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
@@ -1240,7 +1241,8 @@ try:
             a_idx = base_a + m64 * stride_am + n64 * stride_an
             q_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            q_t = tl.dot(a_t, p_mat)
+            a_n = a_t * inv_scale
+            q_t = tl.dot(a_n, p_mat)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     # =========================================================================
