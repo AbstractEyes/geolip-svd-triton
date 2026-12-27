@@ -275,16 +275,16 @@ def _forward_tall_raw(
     # Empirically optimal A100-40GB dispatch ladder:
     #   fp32 CUDA:
     #     2..3   -> triton_small (exact closed-form / 3-pair)
-    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, ZERO cuSOLVER!)
+    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, single-pass for M<=64, ZERO cuSOLVER!)
     #     5..8   -> hjacobi8 (ZERO cuSOLVER!)
-    #     9..16  -> hjacobi16 (B<=1024) / bjacobi16 (B>1024, nw=1)
-    #     17..32 -> hjacobi32 (nw=2, multi-warp Rutishauser + 1-transpose, ZERO cuSOLVER!)
+    #     9..16  -> hjacobi16 (nw=2 for B<=1024, nw=1 for B>1024; beats bjacobi16 at all B!)
+    #     17..32 -> hjacobi32 (nw=2, 0-div rsqrt Givens + inv_scale, ZERO cuSOLVER!)
     #     >=33   -> triton_gram_fwd + eigh
     #   fp64 CUDA:
     #     2..3   -> triton_small
-    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, ZERO cuSOLVER!)
+    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, single-pass for M<=64, ZERO cuSOLVER!)
     #     5..8   -> hjacobi8 (ZERO cuSOLVER!)
-    #     9..16  -> hjacobi16 (B<=1024) / bjacobi16 (B>1024, nw=1)
+    #     9..16  -> hjacobi16 (beats bjacobi16 at all B in fp64 after Wave 27 1-div Givens!)
     #     >=17   -> hjacobi32 (during CUDAGraph capture) / triton_gram_fwd + eigh
     if A.is_cuda:
         if compute_dtype == torch.float32:
@@ -301,7 +301,7 @@ def _forward_tall_raw(
             if 2 <= N <= 8 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
             if 9 <= N <= 16:
-                if B <= 1024 and HAS_TRITON_HJACOBI:
+                if HAS_TRITON_HJACOBI:
                     res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
                         return res
@@ -331,7 +331,7 @@ def _forward_tall_raw(
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
             if 9 <= N <= 16:
-                if B <= 1024 and HAS_TRITON_HJACOBI:
+                if HAS_TRITON_HJACOBI:
                     res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
                         return res

@@ -154,7 +154,7 @@ def batched_polar(
 
     if (
         method == "hjacobi16"
-        or (method == "auto" and 9 <= n_work <= 16 and B <= 1024)
+        or (method == "auto" and 9 <= n_work <= 16)
     ) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 16:
         Q_w = triton_hjacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:

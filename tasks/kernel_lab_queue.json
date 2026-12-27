@@ -1417,6 +1417,99 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "93_wave28_singlepass_hjacobi16_extreme_scale_gate_130of130",
+      "type": "extreme_scale_gate",
+      "params": {
+        "ns": [
+          3,
+          4,
+          8,
+          12,
+          16,
+          24,
+          32
+        ],
+        "dtypes": [
+          "fp32",
+          "fp64"
+        ],
+        "B": 16,
+        "M": 64
+      }
+    },
+    {
+      "task_id": "94_wave28_svae_singlepass_hjacobi16_12of12_cudagraph_record",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "94b_wave28_grandmaster_v30_hjacobi16_cudagraph_record",
+      "type": "grandmaster_audit",
+      "params": {
+        "n_images": 32,
+        "bench_batch_size": 32,
+        "parity_speed_only": true
+      }
+    },
+    {
+      "task_id": "95_wikitext103_large150m_1000s_v10_ns8s8_fp16_2seed_and_pe7",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 1000,
+        "warmup_steps": 100,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "muon_ns8_s8_fp16_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 8,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 42
+          },
+          {
+            "name": "muon_ns8_s8_fp16_s43",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 8,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 43
+          },
+          {
+            "name": "polar_express7_lb2e4_fp16_s42",
+            "mode": "polar_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 7,
+            "polar_lower_bound": 0.0002,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }

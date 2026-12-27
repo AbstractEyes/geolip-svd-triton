@@ -238,6 +238,7 @@ def emit_svd_bwd_kernel(n: int) -> str:
         f"{I2}M, BLOCK_M: tl.constexpr,",
         f"{I2}HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,",
         f"{I2}DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,",
+        f"{I2}SINGLE_PASS: tl.constexpr = False,",
         f"{I1}):",
         f"{I2}bid = tl.program_id(0).to(tl.int64)",
         f"{I2}base = bid * M * {n}; s_base = bid * {n}; vh_base = bid * {n * n}",
@@ -260,7 +261,7 @@ def emit_svd_bwd_kernel(n: int) -> str:
     ]
     for i in range(n):
         lines.append(
-            f"{I2}hs{i} = tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} / hs{i}) / hs{i}, 0.0)"
+            f"{I2}inv_hs{i} = 1.0 / tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} * inv_hs{i}) * inv_hs{i}, 0.0)"
         )
     lines.append(f"{I2}if HAS_DS:")
     for i in range(n):
@@ -285,48 +286,59 @@ def emit_svd_bwd_kernel(n: int) -> str:
             t_ji = " + ".join(f"{_v(r, j)} * {_mat('dv', r, i)}" for r in range(n))
             lines.append(f"{I3}{_mat('av', i, j)} = ({t_ij}) - ({t_ji})")
 
-    lines.append(f"{I2}# Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).")
+    lines.append(f"{I2}# Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).")
     for i in range(n):
         lines.append(I2 + "; ".join(f"{_mat('cu', i, j)} = tl.zeros([], dtype=DTYPE)" for j in range(n)))
+    lines.append(f"{I2}if SINGLE_PASS:")
+    lines.append(f"{I3}sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M")
+    for k in range(n):
+        lines.append(f"{I3}u{k}_sp = tl.load(U_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    lines.append(f"{I3}if HAS_DU:")
+    for k in range(n):
+        lines.append(f"{I4}du{k}_sp = tl.load(dU_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    for i in range(n):
+        lines.append(
+            I4 + "; ".join(f"{_mat('cu', i, j)} = tl.sum(u{i}_sp * du{j}_sp)" for j in range(n))
+        )
     lines += [
-        f"{I2}if HAS_DU:",
-        f"{I3}for block_start in range(0, M, BLOCK_M):",
-        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+        f"{I2}else:",
+        f"{I3}if HAS_DU:",
+        f"{I4}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
     for k in range(n):
         lines.append(
-            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}    u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
         lines.append(
-            f"{I4}du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}    du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
     for i in range(n):
         lines.append(
-            I4 + "; ".join(f"{_mat('cu', i, j)} += tl.sum(u{i} * du{j})" for j in range(n))
+            f"{I4}    " + "; ".join(f"{_mat('cu', i, j)} += tl.sum(u{i} * du{j})" for j in range(n))
         )
 
     lines.append(
-        f"{I2}# Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j)."
+        f"{I2}# Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties)."
     )
     for i in range(n):
-        for j in range(n):
-            if i == j:
-                lines.append(f"{I2}{_mat('me', i, j)} = ds{i} - {_mat('cu', i, i)} * inv_s{i}")
-            else:
-                av_expr = _mat("av", i, j) if i < j else f"(-{_mat('av', j, i)})"
-                lines.append(
-                    f"{I2}a_ij = {_mat('cu', i, j)} - {_mat('cu', j, i)}; b_ij = {av_expr}"
-                )
-                lines.append(
-                    f"{I2}sd = s{j} - s{i}; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)"
-                )
-                lines.append(
-                    f"{I2}sh = 0.5 * s{j} + 0.5 * s{i}; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)"
-                )
-                lines.append(
-                    f"{I2}k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s"
-                )
-                lines.append(f"{I2}{_mat('me', i, j)} = k_ij - {_mat('cu', i, j)} * inv_s{j}")
+        lines.append(f"{I2}{_mat('me', i, i)} = ds{i} - {_mat('cu', i, i)} * inv_s{i}")
+    for i in range(n):
+        for j in range(i + 1, n):
+            lines.append(
+                f"{I2}a_ij = {_mat('cu', i, j)} - {_mat('cu', j, i)}; b_ij = {_mat('av', i, j)}"
+            )
+            lines.append(
+                f"{I2}sd = s{j} - s{i}; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)"
+            )
+            lines.append(
+                f"{I2}sh = 0.5 * s{j} + 0.5 * s{i}; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)"
+            )
+            lines.append(
+                f"{I2}p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s"
+            )
+            lines.append(f"{I2}{_mat('me', i, j)} = (p_d + p_s) - {_mat('cu', i, j)} * inv_s{j}")
+            lines.append(f"{I2}{_mat('me', j, i)} = (p_d - p_s) - {_mat('cu', j, i)} * inv_s{i}")
 
     lines.append(f"{I2}# Fuse right factors: W = M_eff @ V^T, Z = S^{{-1}} @ V^T.")
     for i in range(n):
@@ -338,29 +350,44 @@ def emit_svd_bwd_kernel(n: int) -> str:
             lines.append(f"{I2}{_mat('z', j, r)} = inv_s{j} * {_v(r, j)}")
 
     lines += [
-        f"{I2}# Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.",
-        f"{I2}for block_start in range(0, M, BLOCK_M):",
-        f"{I3}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+        f"{I2}# Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).",
+        f"{I2}if SINGLE_PASS:",
+        f"{I3}if HAS_DU:",
+    ]
+    for r in range(n):
+        u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
+        du_part = " + ".join(f"du{j}_sp * {_mat('z', j, r)}" for j in range(n))
+        lines.append(f"{I4}da{r} = ({u_part}) + ({du_part})")
+        lines.append(f"{I4}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines.append(f"{I3}else:")
+    for r in range(n):
+        u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
+        lines.append(f"{I4}da{r} = {u_part}")
+        lines.append(f"{I4}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines += [
+        f"{I2}else:",
+        f"{I3}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
     for k in range(n):
         lines.append(
-            f"{I3}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
-    lines.append(f"{I3}if HAS_DU:")
+    lines.append(f"{I4}if HAS_DU:")
     for k in range(n):
         lines.append(
-            f"{I4}du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}    du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
         du_part = " + ".join(f"du{j} * {_mat('z', j, r)}" for j in range(n))
-        lines.append(f"{I4}da{r} = ({u_part}) + ({du_part})")
-        lines.append(f"{I4}tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
-    lines.append(f"{I3}else:")
+        lines.append(f"{I4}    da{r} = ({u_part}) + ({du_part})")
+        lines.append(f"{I4}    tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+    lines.append(f"{I4}else:")
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
-        lines.append(f"{I4}da{r} = {u_part}")
-        lines.append(f"{I4}tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+        lines.append(f"{I4}    da{r} = {u_part}")
+        lines.append(f"{I4}    tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
 
     return "\n".join(lines)
 
@@ -376,6 +403,7 @@ def emit_polar_bwd_kernel(n: int) -> str:
         f"{I2}U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,",
         f"{I2}M, BLOCK_M: tl.constexpr,",
         f"{I2}DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,",
+        f"{I2}SINGLE_PASS: tl.constexpr = False,",
         f"{I1}):",
         f"{I2}bid = tl.program_id(0).to(tl.int64)",
         f"{I2}base = bid * M * {n}; s_base = bid * {n}; vh_base = bid * {n * n}",
@@ -392,28 +420,36 @@ def emit_polar_bwd_kernel(n: int) -> str:
     ]
     for i in range(n):
         lines.append(
-            f"{I2}hs{i} = tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} / hs{i}) / hs{i}, 0.0)"
+            f"{I2}inv_hs{i} = 1.0 / tl.maximum(tl.abs(s{i}), t_floor); inv_s{i} = tl.where(scale_ok, (s{i} * inv_hs{i}) * inv_hs{i}, 0.0)"
         )
     for r in range(n):
         for c in range(n):
             lines.append(f"{I2}{_v(r, c)} = tl.load(Vh_ptr + vh_base + {c * n + r}).to(DTYPE)")
 
-    lines.append(f"{I2}# Pass 1: Accumulate P = U^T @ dQ.")
+    lines.append(f"{I2}# Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).")
     for i in range(n):
         lines.append(I2 + "; ".join(f"{_mat('p', i, j)} = tl.zeros([], dtype=DTYPE)" for j in range(n)))
+    lines.append(f"{I2}if SINGLE_PASS:")
+    lines.append(f"{I3}sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M")
+    for k in range(n):
+        lines.append(f"{I3}u{k}_sp = tl.load(U_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+        lines.append(f"{I3}dq{k}_sp = tl.load(dQ_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    for i in range(n):
+        lines.append(I3 + "; ".join(f"{_mat('p', i, j)} = tl.sum(u{i}_sp * dq{j}_sp)" for j in range(n)))
     lines += [
-        f"{I2}for block_start in range(0, M, BLOCK_M):",
-        f"{I3}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+        f"{I2}else:",
+        f"{I3}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
     for k in range(n):
         lines.append(
-            f"{I3}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
         lines.append(
-            f"{I3}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
     for i in range(n):
-        lines.append(I3 + "; ".join(f"{_mat('p', i, j)} += tl.sum(u{i} * dq{j})" for j in range(n)))
+        lines.append(I4 + "; ".join(f"{_mat('p', i, j)} += tl.sum(u{i} * dq{j})" for j in range(n)))
 
     lines.append(f"{I2}# B = P @ V = U^T @ dQ @ V.")
     for i in range(n):
@@ -421,18 +457,19 @@ def emit_polar_bwd_kernel(n: int) -> str:
             terms = " + ".join(f"{_mat('p', i, k)} * {_v(k, j)}" for k in range(n))
             lines.append(f"{I2}{_mat('b', i, j)} = {terms}")
 
-    lines.append(f"{I2}# M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.")
+    lines.append(f"{I2}# Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).")
     for i in range(n):
-        for j in range(n):
-            if i == j:
-                lines.append(f"{I2}{_mat('mp', i, j)} = -{_mat('b', i, i)} * inv_s{i}")
-            else:
-                lines.append(
-                    f"{I2}sh = 0.5 * s{i} + 0.5 * s{j}; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)"
-                )
-                lines.append(
-                    f"{I2}{_mat('mp', i, j)} = ({_mat('b', i, j)} - {_mat('b', j, i)}) * r_s - {_mat('b', i, j)} * inv_s{j}"
-                )
+        lines.append(f"{I2}{_mat('mp', i, i)} = -{_mat('b', i, i)} * inv_s{i}")
+    for i in range(n):
+        for j in range(i + 1, n):
+            lines.append(
+                f"{I2}sh = 0.5 * s{i} + 0.5 * s{j}; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)"
+            )
+            lines.append(
+                f"{I2}k_pol = ({_mat('b', i, j)} - {_mat('b', j, i)}) * r_s"
+            )
+            lines.append(f"{I2}{_mat('mp', i, j)} = k_pol - {_mat('b', i, j)} * inv_s{j}")
+            lines.append(f"{I2}{_mat('mp', j, i)} = -k_pol - {_mat('b', j, i)} * inv_s{i}")
 
     lines.append(f"{I2}# W_pol = M_pol @ V^T, Z_pol = V @ S^{{-1}} @ V^T.")
     for i in range(n):
@@ -445,22 +482,31 @@ def emit_polar_bwd_kernel(n: int) -> str:
             lines.append(f"{I2}{_mat('z', c, r)} = {terms}")
 
     lines += [
-        f"{I2}# Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.",
-        f"{I2}for block_start in range(0, M, BLOCK_M):",
-        f"{I3}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
+        f"{I2}# Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).",
+        f"{I2}if SINGLE_PASS:",
+    ]
+    for r in range(n):
+        u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
+        dq_part = " + ".join(f"dq{c}_sp * {_mat('z', c, r)}" for c in range(n))
+        lines.append(f"{I3}da{r} = ({u_part}) + ({dq_part})")
+        lines.append(f"{I3}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines += [
+        f"{I2}else:",
+        f"{I3}for block_start in range(0, M, BLOCK_M):",
+        f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
     for k in range(n):
         lines.append(
-            f"{I3}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
         lines.append(
-            f"{I3}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
+            f"{I4}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
         )
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
         dq_part = " + ".join(f"dq{c} * {_mat('z', c, r)}" for c in range(n))
-        lines.append(f"{I3}da{r} = ({u_part}) + ({dq_part})")
-        lines.append(f"{I3}tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+        lines.append(f"{I4}da{r} = ({u_part}) + ({dq_part})")
+        lines.append(f"{I4}tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
 
     return "\n".join(lines)
 

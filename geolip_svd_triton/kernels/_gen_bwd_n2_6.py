@@ -28,6 +28,7 @@ try:
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 2; s_base = bid * 2; vh_base = bid * 4
@@ -46,8 +47,8 @@ try:
         else:
             t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -63,31 +64,37 @@ try:
             dv1_0 = tl.load(dVh_ptr + vh_base + 1).to(DTYPE)
             dv1_1 = tl.load(dVh_ptr + vh_base + 3).to(DTYPE)
             av0_1 = (v0_0 * dv0_1 + v1_0 * dv1_1) - (v0_1 * dv0_0 + v1_1 * dv1_0)
-        # Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).
+        # Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).
         cu0_0 = tl.zeros([], dtype=DTYPE); cu0_1 = tl.zeros([], dtype=DTYPE)
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE)
-        if HAS_DU:
-            for block_start in range(0, M, BLOCK_M):
-                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1)
-                cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1)
-        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            if HAS_DU:
+                du0_sp = tl.load(dU_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp)
+                cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp)
+        else:
+            if HAS_DU:
+                for block_start in range(0, M, BLOCK_M):
+                    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                    u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                    cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1)
+                    cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1)
+        # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
         me0_0 = ds0 - cu0_0 * inv_s0
-        a_ij = cu0_1 - cu1_0; b_ij = av0_1
-        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_1 = k_ij - cu0_1 * inv_s1
-        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
-        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_1 = (p_d + p_s) - cu0_1 * inv_s1
+        me1_0 = (p_d - p_s) - cu1_0 * inv_s0
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
         w0_0 = me0_0 * v0_0 + me0_1 * v0_1
         w0_1 = me0_0 * v1_0 + me0_1 * v1_1
@@ -97,29 +104,42 @@ try:
         z0_1 = inv_s0 * v1_0
         z1_0 = inv_s1 * v0_1
         z1_1 = inv_s1 * v1_1
-        # Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+        # Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
             if HAS_DU:
-                du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                da0 = (u0 * w0_0 + u1 * w1_0) + (du0 * z0_0 + du1 * z1_0)
-                tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
-                da1 = (u0 * w0_1 + u1 * w1_1) + (du0 * z0_1 + du1 * z1_1)
-                tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                da0 = (u0_sp * w0_0 + u1_sp * w1_0) + (du0_sp * z0_0 + du1_sp * z1_0)
+                tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
+                da1 = (u0_sp * w0_1 + u1_sp * w1_1) + (du0_sp * z0_1 + du1_sp * z1_1)
+                tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
             else:
-                da0 = u0 * w0_0 + u1 * w1_0
-                tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
-                da1 = u0 * w0_1 + u1 * w1_1
-                tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                da0 = u0_sp * w0_0 + u1_sp * w1_0
+                tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
+                da1 = u0_sp * w0_1 + u1_sp * w1_1
+                tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                if HAS_DU:
+                    du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                    da0 = (u0 * w0_0 + u1 * w1_0) + (du0 * z0_0 + du1 * z1_0)
+                    tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
+                    da1 = (u0 * w0_1 + u1 * w1_1) + (du0 * z0_1 + du1 * z1_1)
+                    tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                else:
+                    da0 = u0 * w0_0 + u1 * w1_0
+                    tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
+                    da1 = u0 * w0_1 + u1 * w1_1
+                    tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
 
     @triton.jit
     def _polar2_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 2; s_base = bid * 2; vh_base = bid * 4
@@ -131,35 +151,44 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 2).to(DTYPE)
         v1_0 = tl.load(Vh_ptr + vh_base + 1).to(DTYPE)
         v1_1 = tl.load(Vh_ptr + vh_base + 3).to(DTYPE)
-        # Pass 1: Accumulate P = U^T @ dQ.
+        # Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).
         p0_0 = tl.zeros([], dtype=DTYPE); p0_1 = tl.zeros([], dtype=DTYPE)
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-            p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1)
-            p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1)
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp)
+            p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1)
+                p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1)
         # B = P @ V = U^T @ dQ @ V.
         b0_0 = p0_0 * v0_0 + p0_1 * v1_0
         b0_1 = p0_0 * v0_1 + p0_1 * v1_1
         b1_0 = p1_0 * v0_0 + p1_1 * v1_0
         b1_1 = p1_0 * v0_1 + p1_1 * v1_1
-        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
+        # Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).
         mp0_0 = -b0_0 * inv_s0
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
+        sh = 0.5 * s0 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_1 - b1_0) * r_s
+        mp0_1 = k_pol - b0_1 * inv_s1
+        mp1_0 = -k_pol - b1_0 * inv_s0
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1
         w0_1 = mp0_0 * v1_0 + mp0_1 * v1_1
@@ -169,17 +198,23 @@ try:
         z0_1 = v0_0 * inv_s0 * v1_0 + v0_1 * inv_s1 * v1_1
         z1_0 = v1_0 * inv_s0 * v0_0 + v1_1 * inv_s1 * v0_1
         z1_1 = v1_0 * inv_s0 * v1_0 + v1_1 * inv_s1 * v1_1
-        # Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-            da0 = (u0 * w0_0 + u1 * w1_0) + (dq0 * z0_0 + dq1 * z1_0)
-            tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
-            da1 = (u0 * w0_1 + u1 * w1_1) + (dq0 * z0_1 + dq1 * z1_1)
-            tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+        # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
+            da0 = (u0_sp * w0_0 + u1_sp * w1_0) + (dq0_sp * z0_0 + dq1_sp * z1_0)
+            tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
+            da1 = (u0_sp * w0_1 + u1_sp * w1_1) + (dq0_sp * z0_1 + dq1_sp * z1_1)
+            tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                da0 = (u0 * w0_0 + u1 * w1_0) + (dq0 * z0_0 + dq1 * z1_0)
+                tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
+                da1 = (u0 * w0_1 + u1 * w1_1) + (dq0 * z0_1 + dq1 * z1_1)
+                tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
 
     @triton.jit
     def _svd3_bwd_kernel(
@@ -188,6 +223,7 @@ try:
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 3; s_base = bid * 3; vh_base = bid * 9
@@ -208,9 +244,9 @@ try:
         else:
             t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -241,56 +277,57 @@ try:
             av0_1 = (v0_0 * dv0_1 + v1_0 * dv1_1 + v2_0 * dv2_1) - (v0_1 * dv0_0 + v1_1 * dv1_0 + v2_1 * dv2_0)
             av0_2 = (v0_0 * dv0_2 + v1_0 * dv1_2 + v2_0 * dv2_2) - (v0_2 * dv0_0 + v1_2 * dv1_0 + v2_2 * dv2_0)
             av1_2 = (v0_1 * dv0_2 + v1_1 * dv1_2 + v2_1 * dv2_2) - (v0_2 * dv0_1 + v1_2 * dv1_1 + v2_2 * dv2_1)
-        # Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).
+        # Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).
         cu0_0 = tl.zeros([], dtype=DTYPE); cu0_1 = tl.zeros([], dtype=DTYPE); cu0_2 = tl.zeros([], dtype=DTYPE)
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE); cu1_2 = tl.zeros([], dtype=DTYPE)
         cu2_0 = tl.zeros([], dtype=DTYPE); cu2_1 = tl.zeros([], dtype=DTYPE); cu2_2 = tl.zeros([], dtype=DTYPE)
-        if HAS_DU:
-            for block_start in range(0, M, BLOCK_M):
-                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2)
-                cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2)
-                cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2)
-        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            if HAS_DU:
+                du0_sp = tl.load(dU_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp)
+                cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp)
+                cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp)
+        else:
+            if HAS_DU:
+                for block_start in range(0, M, BLOCK_M):
+                    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                    u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2)
+                    cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2)
+                    cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2)
+        # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
         me0_0 = ds0 - cu0_0 * inv_s0
-        a_ij = cu0_1 - cu1_0; b_ij = av0_1
-        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_1 = k_ij - cu0_1 * inv_s1
-        a_ij = cu0_2 - cu2_0; b_ij = av0_2
-        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_2 = k_ij - cu0_2 * inv_s2
-        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
-        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        a_ij = cu1_2 - cu2_1; b_ij = av1_2
-        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_2 = k_ij - cu1_2 * inv_s2
-        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
-        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_0 = k_ij - cu2_0 * inv_s0
-        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
-        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_1 = (p_d + p_s) - cu0_1 * inv_s1
+        me1_0 = (p_d - p_s) - cu1_0 * inv_s0
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_2 = (p_d + p_s) - cu0_2 * inv_s2
+        me2_0 = (p_d - p_s) - cu2_0 * inv_s0
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_2 = (p_d + p_s) - cu1_2 * inv_s2
+        me2_1 = (p_d - p_s) - cu2_1 * inv_s1
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
         w0_0 = me0_0 * v0_0 + me0_1 * v0_1 + me0_2 * v0_2
         w0_1 = me0_0 * v1_0 + me0_1 * v1_1 + me0_2 * v1_2
@@ -310,35 +347,52 @@ try:
         z2_0 = inv_s2 * v0_2
         z2_1 = inv_s2 * v1_2
         z2_2 = inv_s2 * v2_2
-        # Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+        # Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
             if HAS_DU:
-                du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0)
-                tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
-                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1)
-                tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
-                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2)
-                tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0)
+                tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
+                da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1)
+                tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
+                da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2)
+                tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
             else:
-                da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0
-                tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
-                da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1
-                tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
-                da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2
-                tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0
+                tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
+                da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1
+                tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
+                da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2
+                tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                if HAS_DU:
+                    du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0)
+                    tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
+                    da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1)
+                    tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
+                    da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2)
+                    tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                else:
+                    da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0
+                    tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
+                    da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1
+                    tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
+                    da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2
+                    tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
 
     @triton.jit
     def _polar3_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 3; s_base = bid * 3; vh_base = bid * 9
@@ -351,9 +405,9 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 3).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 6).to(DTYPE)
@@ -363,21 +417,33 @@ try:
         v2_0 = tl.load(Vh_ptr + vh_base + 2).to(DTYPE)
         v2_1 = tl.load(Vh_ptr + vh_base + 5).to(DTYPE)
         v2_2 = tl.load(Vh_ptr + vh_base + 8).to(DTYPE)
-        # Pass 1: Accumulate P = U^T @ dQ.
+        # Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).
         p0_0 = tl.zeros([], dtype=DTYPE); p0_1 = tl.zeros([], dtype=DTYPE); p0_2 = tl.zeros([], dtype=DTYPE)
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE); p1_2 = tl.zeros([], dtype=DTYPE)
         p2_0 = tl.zeros([], dtype=DTYPE); p2_1 = tl.zeros([], dtype=DTYPE); p2_2 = tl.zeros([], dtype=DTYPE)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-            p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2)
-            p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2)
-            p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2)
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp)
+            p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp)
+            p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2)
+                p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2)
+                p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2)
         # B = P @ V = U^T @ dQ @ V.
         b0_0 = p0_0 * v0_0 + p0_1 * v1_0 + p0_2 * v2_0
         b0_1 = p0_0 * v0_1 + p0_1 * v1_1 + p0_2 * v2_1
@@ -388,22 +454,22 @@ try:
         b2_0 = p2_0 * v0_0 + p2_1 * v1_0 + p2_2 * v2_0
         b2_1 = p2_0 * v0_1 + p2_1 * v1_1 + p2_2 * v2_1
         b2_2 = p2_0 * v0_2 + p2_1 * v1_2 + p2_2 * v2_2
-        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
+        # Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).
         mp0_0 = -b0_0 * inv_s0
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
+        sh = 0.5 * s0 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_1 - b1_0) * r_s
+        mp0_1 = k_pol - b0_1 * inv_s1
+        mp1_0 = -k_pol - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_2 - b2_0) * r_s
+        mp0_2 = k_pol - b0_2 * inv_s2
+        mp2_0 = -k_pol - b2_0 * inv_s0
+        sh = 0.5 * s1 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_2 - b2_1) * r_s
+        mp1_2 = k_pol - b1_2 * inv_s2
+        mp2_1 = -k_pol - b2_1 * inv_s1
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2
         w0_1 = mp0_0 * v1_0 + mp0_1 * v1_1 + mp0_2 * v1_2
@@ -423,21 +489,29 @@ try:
         z2_0 = v2_0 * inv_s0 * v0_0 + v2_1 * inv_s1 * v0_1 + v2_2 * inv_s2 * v0_2
         z2_1 = v2_0 * inv_s0 * v1_0 + v2_1 * inv_s1 * v1_1 + v2_2 * inv_s2 * v1_2
         z2_2 = v2_0 * inv_s0 * v2_0 + v2_1 * inv_s1 * v2_1 + v2_2 * inv_s2 * v2_2
-        # Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-            da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0)
-            tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
-            da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1)
-            tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
-            da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2)
-            tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+        # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
+            da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0)
+            tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
+            da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1)
+            tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
+            da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2)
+            tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0)
+                tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
+                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1)
+                tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
+                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2)
+                tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
 
     @triton.jit
     def _svd4_bwd_kernel(
@@ -446,6 +520,7 @@ try:
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 4; s_base = bid * 4; vh_base = bid * 16
@@ -468,10 +543,10 @@ try:
         else:
             t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -523,91 +598,83 @@ try:
             av1_2 = (v0_1 * dv0_2 + v1_1 * dv1_2 + v2_1 * dv2_2 + v3_1 * dv3_2) - (v0_2 * dv0_1 + v1_2 * dv1_1 + v2_2 * dv2_1 + v3_2 * dv3_1)
             av1_3 = (v0_1 * dv0_3 + v1_1 * dv1_3 + v2_1 * dv2_3 + v3_1 * dv3_3) - (v0_3 * dv0_1 + v1_3 * dv1_1 + v2_3 * dv2_1 + v3_3 * dv3_1)
             av2_3 = (v0_2 * dv0_3 + v1_2 * dv1_3 + v2_2 * dv2_3 + v3_2 * dv3_3) - (v0_3 * dv0_2 + v1_3 * dv1_2 + v2_3 * dv2_2 + v3_3 * dv3_2)
-        # Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).
+        # Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).
         cu0_0 = tl.zeros([], dtype=DTYPE); cu0_1 = tl.zeros([], dtype=DTYPE); cu0_2 = tl.zeros([], dtype=DTYPE); cu0_3 = tl.zeros([], dtype=DTYPE)
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE); cu1_2 = tl.zeros([], dtype=DTYPE); cu1_3 = tl.zeros([], dtype=DTYPE)
         cu2_0 = tl.zeros([], dtype=DTYPE); cu2_1 = tl.zeros([], dtype=DTYPE); cu2_2 = tl.zeros([], dtype=DTYPE); cu2_3 = tl.zeros([], dtype=DTYPE)
         cu3_0 = tl.zeros([], dtype=DTYPE); cu3_1 = tl.zeros([], dtype=DTYPE); cu3_2 = tl.zeros([], dtype=DTYPE); cu3_3 = tl.zeros([], dtype=DTYPE)
-        if HAS_DU:
-            for block_start in range(0, M, BLOCK_M):
-                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3)
-                cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3)
-                cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3)
-                cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3)
-        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            if HAS_DU:
+                du0_sp = tl.load(dU_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du3_sp = tl.load(dU_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp)
+                cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp)
+                cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp)
+                cu3_0 = tl.sum(u3_sp * du0_sp); cu3_1 = tl.sum(u3_sp * du1_sp); cu3_2 = tl.sum(u3_sp * du2_sp); cu3_3 = tl.sum(u3_sp * du3_sp)
+        else:
+            if HAS_DU:
+                for block_start in range(0, M, BLOCK_M):
+                    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                    u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                    cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3)
+                    cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3)
+                    cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3)
+                    cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3)
+        # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
         me0_0 = ds0 - cu0_0 * inv_s0
-        a_ij = cu0_1 - cu1_0; b_ij = av0_1
-        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_1 = k_ij - cu0_1 * inv_s1
-        a_ij = cu0_2 - cu2_0; b_ij = av0_2
-        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_2 = k_ij - cu0_2 * inv_s2
-        a_ij = cu0_3 - cu3_0; b_ij = av0_3
-        sd = s3 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_3 = k_ij - cu0_3 * inv_s3
-        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
-        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        a_ij = cu1_2 - cu2_1; b_ij = av1_2
-        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_2 = k_ij - cu1_2 * inv_s2
-        a_ij = cu1_3 - cu3_1; b_ij = av1_3
-        sd = s3 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_3 = k_ij - cu1_3 * inv_s3
-        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
-        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_0 = k_ij - cu2_0 * inv_s0
-        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
-        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
-        a_ij = cu2_3 - cu3_2; b_ij = av2_3
-        sd = s3 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_3 = k_ij - cu2_3 * inv_s3
-        a_ij = cu3_0 - cu0_3; b_ij = (-av0_3)
-        sd = s0 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_0 = k_ij - cu3_0 * inv_s0
-        a_ij = cu3_1 - cu1_3; b_ij = (-av1_3)
-        sd = s1 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_1 = k_ij - cu3_1 * inv_s1
-        a_ij = cu3_2 - cu2_3; b_ij = (-av2_3)
-        sd = s2 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_2 = k_ij - cu3_2 * inv_s2
         me3_3 = ds3 - cu3_3 * inv_s3
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_1 = (p_d + p_s) - cu0_1 * inv_s1
+        me1_0 = (p_d - p_s) - cu1_0 * inv_s0
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_2 = (p_d + p_s) - cu0_2 * inv_s2
+        me2_0 = (p_d - p_s) - cu2_0 * inv_s0
+        a_ij = cu0_3 - cu3_0; b_ij = av0_3
+        sd = s3 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_3 = (p_d + p_s) - cu0_3 * inv_s3
+        me3_0 = (p_d - p_s) - cu3_0 * inv_s0
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_2 = (p_d + p_s) - cu1_2 * inv_s2
+        me2_1 = (p_d - p_s) - cu2_1 * inv_s1
+        a_ij = cu1_3 - cu3_1; b_ij = av1_3
+        sd = s3 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_3 = (p_d + p_s) - cu1_3 * inv_s3
+        me3_1 = (p_d - p_s) - cu3_1 * inv_s1
+        a_ij = cu2_3 - cu3_2; b_ij = av2_3
+        sd = s3 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_3 = (p_d + p_s) - cu2_3 * inv_s3
+        me3_2 = (p_d - p_s) - cu3_2 * inv_s2
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
         w0_0 = me0_0 * v0_0 + me0_1 * v0_1 + me0_2 * v0_2 + me0_3 * v0_3
         w0_1 = me0_0 * v1_0 + me0_1 * v1_1 + me0_2 * v1_2 + me0_3 * v1_3
@@ -641,41 +708,62 @@ try:
         z3_1 = inv_s3 * v1_3
         z3_2 = inv_s3 * v2_3
         z3_3 = inv_s3 * v3_3
-        # Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+        # Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
             if HAS_DU:
-                du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0)
-                tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
-                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1)
-                tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
-                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2)
-                tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
-                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3)
-                tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0)
+                tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
+                da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1)
+                tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
+                da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2)
+                tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
+                da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3)
+                tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
             else:
-                da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0
-                tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
-                da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1
-                tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
-                da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2
-                tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
-                da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3
-                tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0
+                tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
+                da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1
+                tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
+                da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2
+                tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
+                da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3
+                tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                if HAS_DU:
+                    du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                    da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0)
+                    tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
+                    da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1)
+                    tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
+                    da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2)
+                    tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
+                    da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3)
+                    tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                else:
+                    da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0
+                    tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
+                    da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1
+                    tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
+                    da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2
+                    tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
+                    da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3
+                    tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
 
     @triton.jit
     def _polar4_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 4; s_base = bid * 4; vh_base = bid * 16
@@ -689,10 +777,10 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 4).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 8).to(DTYPE)
@@ -709,25 +797,40 @@ try:
         v3_1 = tl.load(Vh_ptr + vh_base + 7).to(DTYPE)
         v3_2 = tl.load(Vh_ptr + vh_base + 11).to(DTYPE)
         v3_3 = tl.load(Vh_ptr + vh_base + 15).to(DTYPE)
-        # Pass 1: Accumulate P = U^T @ dQ.
+        # Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).
         p0_0 = tl.zeros([], dtype=DTYPE); p0_1 = tl.zeros([], dtype=DTYPE); p0_2 = tl.zeros([], dtype=DTYPE); p0_3 = tl.zeros([], dtype=DTYPE)
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE); p1_2 = tl.zeros([], dtype=DTYPE); p1_3 = tl.zeros([], dtype=DTYPE)
         p2_0 = tl.zeros([], dtype=DTYPE); p2_1 = tl.zeros([], dtype=DTYPE); p2_2 = tl.zeros([], dtype=DTYPE); p2_3 = tl.zeros([], dtype=DTYPE)
         p3_0 = tl.zeros([], dtype=DTYPE); p3_1 = tl.zeros([], dtype=DTYPE); p3_2 = tl.zeros([], dtype=DTYPE); p3_3 = tl.zeros([], dtype=DTYPE)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-            p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3)
-            p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3)
-            p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3)
-            p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3)
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp)
+            p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp)
+            p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp)
+            p3_0 = tl.sum(u3_sp * dq0_sp); p3_1 = tl.sum(u3_sp * dq1_sp); p3_2 = tl.sum(u3_sp * dq2_sp); p3_3 = tl.sum(u3_sp * dq3_sp)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3)
+                p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3)
+                p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3)
+                p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3)
         # B = P @ V = U^T @ dQ @ V.
         b0_0 = p0_0 * v0_0 + p0_1 * v1_0 + p0_2 * v2_0 + p0_3 * v3_0
         b0_1 = p0_0 * v0_1 + p0_1 * v1_1 + p0_2 * v2_1 + p0_3 * v3_1
@@ -745,35 +848,35 @@ try:
         b3_1 = p3_0 * v0_1 + p3_1 * v1_1 + p3_2 * v2_1 + p3_3 * v3_1
         b3_2 = p3_0 * v0_2 + p3_1 * v1_2 + p3_2 * v2_2 + p3_3 * v3_2
         b3_3 = p3_0 * v0_3 + p3_1 * v1_3 + p3_2 * v2_3 + p3_3 * v3_3
-        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
+        # Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).
         mp0_0 = -b0_0 * inv_s0
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_3 = (b0_3 - b3_0) * r_s - b0_3 * inv_s3
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_3 = (b1_3 - b3_1) * r_s - b1_3 * inv_s3
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_3 = (b2_3 - b3_2) * r_s - b2_3 * inv_s3
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_0 = (b3_0 - b0_3) * r_s - b3_0 * inv_s0
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_1 = (b3_1 - b1_3) * r_s - b3_1 * inv_s1
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_2 = (b3_2 - b2_3) * r_s - b3_2 * inv_s2
         mp3_3 = -b3_3 * inv_s3
+        sh = 0.5 * s0 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_1 - b1_0) * r_s
+        mp0_1 = k_pol - b0_1 * inv_s1
+        mp1_0 = -k_pol - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_2 - b2_0) * r_s
+        mp0_2 = k_pol - b0_2 * inv_s2
+        mp2_0 = -k_pol - b2_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_3 - b3_0) * r_s
+        mp0_3 = k_pol - b0_3 * inv_s3
+        mp3_0 = -k_pol - b3_0 * inv_s0
+        sh = 0.5 * s1 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_2 - b2_1) * r_s
+        mp1_2 = k_pol - b1_2 * inv_s2
+        mp2_1 = -k_pol - b2_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_3 - b3_1) * r_s
+        mp1_3 = k_pol - b1_3 * inv_s3
+        mp3_1 = -k_pol - b3_1 * inv_s1
+        sh = 0.5 * s2 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_3 - b3_2) * r_s
+        mp2_3 = k_pol - b2_3 * inv_s3
+        mp3_2 = -k_pol - b3_2 * inv_s2
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2 + mp0_3 * v0_3
         w0_1 = mp0_0 * v1_0 + mp0_1 * v1_1 + mp0_2 * v1_2 + mp0_3 * v1_3
@@ -807,25 +910,35 @@ try:
         z3_1 = v3_0 * inv_s0 * v1_0 + v3_1 * inv_s1 * v1_1 + v3_2 * inv_s2 * v1_2 + v3_3 * inv_s3 * v1_3
         z3_2 = v3_0 * inv_s0 * v2_0 + v3_1 * inv_s1 * v2_1 + v3_2 * inv_s2 * v2_2 + v3_3 * inv_s3 * v2_3
         z3_3 = v3_0 * inv_s0 * v3_0 + v3_1 * inv_s1 * v3_1 + v3_2 * inv_s2 * v3_2 + v3_3 * inv_s3 * v3_3
-        # Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-            da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0)
-            tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
-            da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1)
-            tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
-            da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2)
-            tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
-            da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3)
-            tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+        # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
+            da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0)
+            tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
+            da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1)
+            tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
+            da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2)
+            tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
+            da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3)
+            tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0)
+                tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
+                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1)
+                tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
+                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2)
+                tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
+                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3)
+                tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
 
     @triton.jit
     def _svd5_bwd_kernel(
@@ -834,6 +947,7 @@ try:
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 5; s_base = bid * 5; vh_base = bid * 25
@@ -858,11 +972,11 @@ try:
         else:
             t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
-        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
+        inv_hs4 = 1.0 / tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 * inv_hs4) * inv_hs4, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -941,136 +1055,115 @@ try:
             av2_3 = (v0_2 * dv0_3 + v1_2 * dv1_3 + v2_2 * dv2_3 + v3_2 * dv3_3 + v4_2 * dv4_3) - (v0_3 * dv0_2 + v1_3 * dv1_2 + v2_3 * dv2_2 + v3_3 * dv3_2 + v4_3 * dv4_2)
             av2_4 = (v0_2 * dv0_4 + v1_2 * dv1_4 + v2_2 * dv2_4 + v3_2 * dv3_4 + v4_2 * dv4_4) - (v0_4 * dv0_2 + v1_4 * dv1_2 + v2_4 * dv2_2 + v3_4 * dv3_2 + v4_4 * dv4_2)
             av3_4 = (v0_3 * dv0_4 + v1_3 * dv1_4 + v2_3 * dv2_4 + v3_3 * dv3_4 + v4_3 * dv4_4) - (v0_4 * dv0_3 + v1_4 * dv1_3 + v2_4 * dv2_3 + v3_4 * dv3_3 + v4_4 * dv4_3)
-        # Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).
+        # Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).
         cu0_0 = tl.zeros([], dtype=DTYPE); cu0_1 = tl.zeros([], dtype=DTYPE); cu0_2 = tl.zeros([], dtype=DTYPE); cu0_3 = tl.zeros([], dtype=DTYPE); cu0_4 = tl.zeros([], dtype=DTYPE)
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE); cu1_2 = tl.zeros([], dtype=DTYPE); cu1_3 = tl.zeros([], dtype=DTYPE); cu1_4 = tl.zeros([], dtype=DTYPE)
         cu2_0 = tl.zeros([], dtype=DTYPE); cu2_1 = tl.zeros([], dtype=DTYPE); cu2_2 = tl.zeros([], dtype=DTYPE); cu2_3 = tl.zeros([], dtype=DTYPE); cu2_4 = tl.zeros([], dtype=DTYPE)
         cu3_0 = tl.zeros([], dtype=DTYPE); cu3_1 = tl.zeros([], dtype=DTYPE); cu3_2 = tl.zeros([], dtype=DTYPE); cu3_3 = tl.zeros([], dtype=DTYPE); cu3_4 = tl.zeros([], dtype=DTYPE)
         cu4_0 = tl.zeros([], dtype=DTYPE); cu4_1 = tl.zeros([], dtype=DTYPE); cu4_2 = tl.zeros([], dtype=DTYPE); cu4_3 = tl.zeros([], dtype=DTYPE); cu4_4 = tl.zeros([], dtype=DTYPE)
-        if HAS_DU:
-            for block_start in range(0, M, BLOCK_M):
-                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4)
-                cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4)
-                cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4)
-                cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3); cu3_4 += tl.sum(u3 * du4)
-                cu4_0 += tl.sum(u4 * du0); cu4_1 += tl.sum(u4 * du1); cu4_2 += tl.sum(u4 * du2); cu4_3 += tl.sum(u4 * du3); cu4_4 += tl.sum(u4 * du4)
-        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            if HAS_DU:
+                du0_sp = tl.load(dU_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du3_sp = tl.load(dU_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                du4_sp = tl.load(dU_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+                cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp); cu0_4 = tl.sum(u0_sp * du4_sp)
+                cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp); cu1_4 = tl.sum(u1_sp * du4_sp)
+                cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp); cu2_4 = tl.sum(u2_sp * du4_sp)
+                cu3_0 = tl.sum(u3_sp * du0_sp); cu3_1 = tl.sum(u3_sp * du1_sp); cu3_2 = tl.sum(u3_sp * du2_sp); cu3_3 = tl.sum(u3_sp * du3_sp); cu3_4 = tl.sum(u3_sp * du4_sp)
+                cu4_0 = tl.sum(u4_sp * du0_sp); cu4_1 = tl.sum(u4_sp * du1_sp); cu4_2 = tl.sum(u4_sp * du2_sp); cu4_3 = tl.sum(u4_sp * du3_sp); cu4_4 = tl.sum(u4_sp * du4_sp)
+        else:
+            if HAS_DU:
+                for block_start in range(0, M, BLOCK_M):
+                    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                    u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4)
+                    cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4)
+                    cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4)
+                    cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3); cu3_4 += tl.sum(u3 * du4)
+                    cu4_0 += tl.sum(u4 * du0); cu4_1 += tl.sum(u4 * du1); cu4_2 += tl.sum(u4 * du2); cu4_3 += tl.sum(u4 * du3); cu4_4 += tl.sum(u4 * du4)
+        # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
         me0_0 = ds0 - cu0_0 * inv_s0
-        a_ij = cu0_1 - cu1_0; b_ij = av0_1
-        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_1 = k_ij - cu0_1 * inv_s1
-        a_ij = cu0_2 - cu2_0; b_ij = av0_2
-        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_2 = k_ij - cu0_2 * inv_s2
-        a_ij = cu0_3 - cu3_0; b_ij = av0_3
-        sd = s3 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_3 = k_ij - cu0_3 * inv_s3
-        a_ij = cu0_4 - cu4_0; b_ij = av0_4
-        sd = s4 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_4 = k_ij - cu0_4 * inv_s4
-        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
-        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        a_ij = cu1_2 - cu2_1; b_ij = av1_2
-        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_2 = k_ij - cu1_2 * inv_s2
-        a_ij = cu1_3 - cu3_1; b_ij = av1_3
-        sd = s3 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_3 = k_ij - cu1_3 * inv_s3
-        a_ij = cu1_4 - cu4_1; b_ij = av1_4
-        sd = s4 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_4 = k_ij - cu1_4 * inv_s4
-        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
-        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_0 = k_ij - cu2_0 * inv_s0
-        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
-        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
-        a_ij = cu2_3 - cu3_2; b_ij = av2_3
-        sd = s3 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_3 = k_ij - cu2_3 * inv_s3
-        a_ij = cu2_4 - cu4_2; b_ij = av2_4
-        sd = s4 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_4 = k_ij - cu2_4 * inv_s4
-        a_ij = cu3_0 - cu0_3; b_ij = (-av0_3)
-        sd = s0 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_0 = k_ij - cu3_0 * inv_s0
-        a_ij = cu3_1 - cu1_3; b_ij = (-av1_3)
-        sd = s1 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_1 = k_ij - cu3_1 * inv_s1
-        a_ij = cu3_2 - cu2_3; b_ij = (-av2_3)
-        sd = s2 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_2 = k_ij - cu3_2 * inv_s2
         me3_3 = ds3 - cu3_3 * inv_s3
-        a_ij = cu3_4 - cu4_3; b_ij = av3_4
-        sd = s4 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_4 = k_ij - cu3_4 * inv_s4
-        a_ij = cu4_0 - cu0_4; b_ij = (-av0_4)
-        sd = s0 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_0 = k_ij - cu4_0 * inv_s0
-        a_ij = cu4_1 - cu1_4; b_ij = (-av1_4)
-        sd = s1 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_1 = k_ij - cu4_1 * inv_s1
-        a_ij = cu4_2 - cu2_4; b_ij = (-av2_4)
-        sd = s2 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_2 = k_ij - cu4_2 * inv_s2
-        a_ij = cu4_3 - cu3_4; b_ij = (-av3_4)
-        sd = s3 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_3 = k_ij - cu4_3 * inv_s3
         me4_4 = ds4 - cu4_4 * inv_s4
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_1 = (p_d + p_s) - cu0_1 * inv_s1
+        me1_0 = (p_d - p_s) - cu1_0 * inv_s0
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_2 = (p_d + p_s) - cu0_2 * inv_s2
+        me2_0 = (p_d - p_s) - cu2_0 * inv_s0
+        a_ij = cu0_3 - cu3_0; b_ij = av0_3
+        sd = s3 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_3 = (p_d + p_s) - cu0_3 * inv_s3
+        me3_0 = (p_d - p_s) - cu3_0 * inv_s0
+        a_ij = cu0_4 - cu4_0; b_ij = av0_4
+        sd = s4 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_4 = (p_d + p_s) - cu0_4 * inv_s4
+        me4_0 = (p_d - p_s) - cu4_0 * inv_s0
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_2 = (p_d + p_s) - cu1_2 * inv_s2
+        me2_1 = (p_d - p_s) - cu2_1 * inv_s1
+        a_ij = cu1_3 - cu3_1; b_ij = av1_3
+        sd = s3 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_3 = (p_d + p_s) - cu1_3 * inv_s3
+        me3_1 = (p_d - p_s) - cu3_1 * inv_s1
+        a_ij = cu1_4 - cu4_1; b_ij = av1_4
+        sd = s4 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_4 = (p_d + p_s) - cu1_4 * inv_s4
+        me4_1 = (p_d - p_s) - cu4_1 * inv_s1
+        a_ij = cu2_3 - cu3_2; b_ij = av2_3
+        sd = s3 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_3 = (p_d + p_s) - cu2_3 * inv_s3
+        me3_2 = (p_d - p_s) - cu3_2 * inv_s2
+        a_ij = cu2_4 - cu4_2; b_ij = av2_4
+        sd = s4 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_4 = (p_d + p_s) - cu2_4 * inv_s4
+        me4_2 = (p_d - p_s) - cu4_2 * inv_s2
+        a_ij = cu3_4 - cu4_3; b_ij = av3_4
+        sd = s4 - s3; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me3_4 = (p_d + p_s) - cu3_4 * inv_s4
+        me4_3 = (p_d - p_s) - cu4_3 * inv_s3
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
         w0_0 = me0_0 * v0_0 + me0_1 * v0_1 + me0_2 * v0_2 + me0_3 * v0_3 + me0_4 * v0_4
         w0_1 = me0_0 * v1_0 + me0_1 * v1_1 + me0_2 * v1_2 + me0_3 * v1_3 + me0_4 * v1_4
@@ -1122,47 +1215,72 @@ try:
         z4_2 = inv_s4 * v2_4
         z4_3 = inv_s4 * v3_4
         z4_4 = inv_s4 * v4_4
-        # Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+        # Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
             if HAS_DU:
-                du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0)
-                tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
-                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1)
-                tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
-                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2)
-                tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
-                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3)
-                tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
-                da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4)
-                tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0 + du4_sp * z4_0)
+                tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
+                da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1 + du4_sp * z4_1)
+                tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
+                da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2 + du4_sp * z4_2)
+                tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
+                da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3 + du4_sp * z4_3)
+                tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
+                da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4) + (du0_sp * z0_4 + du1_sp * z1_4 + du2_sp * z2_4 + du3_sp * z3_4 + du4_sp * z4_4)
+                tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
             else:
-                da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0
-                tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
-                da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1
-                tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
-                da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2
-                tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
-                da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3
-                tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
-                da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4
-                tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0
+                tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
+                da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1
+                tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
+                da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2
+                tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
+                da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3
+                tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
+                da4 = u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4
+                tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                if HAS_DU:
+                    du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0)
+                    tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
+                    da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1)
+                    tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
+                    da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2)
+                    tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
+                    da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3)
+                    tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
+                    da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4)
+                    tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                else:
+                    da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0
+                    tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
+                    da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1
+                    tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
+                    da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2
+                    tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
+                    da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3
+                    tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
+                    da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4
+                    tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
 
     @triton.jit
     def _polar5_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 5; s_base = bid * 5; vh_base = bid * 25
@@ -1177,11 +1295,11 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
-        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
+        inv_hs4 = 1.0 / tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 * inv_hs4) * inv_hs4, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 5).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 10).to(DTYPE)
@@ -1207,29 +1325,47 @@ try:
         v4_2 = tl.load(Vh_ptr + vh_base + 14).to(DTYPE)
         v4_3 = tl.load(Vh_ptr + vh_base + 19).to(DTYPE)
         v4_4 = tl.load(Vh_ptr + vh_base + 24).to(DTYPE)
-        # Pass 1: Accumulate P = U^T @ dQ.
+        # Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).
         p0_0 = tl.zeros([], dtype=DTYPE); p0_1 = tl.zeros([], dtype=DTYPE); p0_2 = tl.zeros([], dtype=DTYPE); p0_3 = tl.zeros([], dtype=DTYPE); p0_4 = tl.zeros([], dtype=DTYPE)
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE); p1_2 = tl.zeros([], dtype=DTYPE); p1_3 = tl.zeros([], dtype=DTYPE); p1_4 = tl.zeros([], dtype=DTYPE)
         p2_0 = tl.zeros([], dtype=DTYPE); p2_1 = tl.zeros([], dtype=DTYPE); p2_2 = tl.zeros([], dtype=DTYPE); p2_3 = tl.zeros([], dtype=DTYPE); p2_4 = tl.zeros([], dtype=DTYPE)
         p3_0 = tl.zeros([], dtype=DTYPE); p3_1 = tl.zeros([], dtype=DTYPE); p3_2 = tl.zeros([], dtype=DTYPE); p3_3 = tl.zeros([], dtype=DTYPE); p3_4 = tl.zeros([], dtype=DTYPE)
         p4_0 = tl.zeros([], dtype=DTYPE); p4_1 = tl.zeros([], dtype=DTYPE); p4_2 = tl.zeros([], dtype=DTYPE); p4_3 = tl.zeros([], dtype=DTYPE); p4_4 = tl.zeros([], dtype=DTYPE)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-            dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-            p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4)
-            p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4)
-            p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4)
-            p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3); p3_4 += tl.sum(u3 * dq4)
-            p4_0 += tl.sum(u4 * dq0); p4_1 += tl.sum(u4 * dq1); p4_2 += tl.sum(u4 * dq2); p4_3 += tl.sum(u4 * dq3); p4_4 += tl.sum(u4 * dq4)
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            dq4_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp); p0_4 = tl.sum(u0_sp * dq4_sp)
+            p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp); p1_4 = tl.sum(u1_sp * dq4_sp)
+            p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp); p2_4 = tl.sum(u2_sp * dq4_sp)
+            p3_0 = tl.sum(u3_sp * dq0_sp); p3_1 = tl.sum(u3_sp * dq1_sp); p3_2 = tl.sum(u3_sp * dq2_sp); p3_3 = tl.sum(u3_sp * dq3_sp); p3_4 = tl.sum(u3_sp * dq4_sp)
+            p4_0 = tl.sum(u4_sp * dq0_sp); p4_1 = tl.sum(u4_sp * dq1_sp); p4_2 = tl.sum(u4_sp * dq2_sp); p4_3 = tl.sum(u4_sp * dq3_sp); p4_4 = tl.sum(u4_sp * dq4_sp)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4)
+                p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4)
+                p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4)
+                p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3); p3_4 += tl.sum(u3 * dq4)
+                p4_0 += tl.sum(u4 * dq0); p4_1 += tl.sum(u4 * dq1); p4_2 += tl.sum(u4 * dq2); p4_3 += tl.sum(u4 * dq3); p4_4 += tl.sum(u4 * dq4)
         # B = P @ V = U^T @ dQ @ V.
         b0_0 = p0_0 * v0_0 + p0_1 * v1_0 + p0_2 * v2_0 + p0_3 * v3_0 + p0_4 * v4_0
         b0_1 = p0_0 * v0_1 + p0_1 * v1_1 + p0_2 * v2_1 + p0_3 * v3_1 + p0_4 * v4_1
@@ -1256,52 +1392,52 @@ try:
         b4_2 = p4_0 * v0_2 + p4_1 * v1_2 + p4_2 * v2_2 + p4_3 * v3_2 + p4_4 * v4_2
         b4_3 = p4_0 * v0_3 + p4_1 * v1_3 + p4_2 * v2_3 + p4_3 * v3_3 + p4_4 * v4_3
         b4_4 = p4_0 * v0_4 + p4_1 * v1_4 + p4_2 * v2_4 + p4_3 * v3_4 + p4_4 * v4_4
-        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
+        # Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).
         mp0_0 = -b0_0 * inv_s0
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_3 = (b0_3 - b3_0) * r_s - b0_3 * inv_s3
-        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_4 = (b0_4 - b4_0) * r_s - b0_4 * inv_s4
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_3 = (b1_3 - b3_1) * r_s - b1_3 * inv_s3
-        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_4 = (b1_4 - b4_1) * r_s - b1_4 * inv_s4
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_3 = (b2_3 - b3_2) * r_s - b2_3 * inv_s3
-        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_4 = (b2_4 - b4_2) * r_s - b2_4 * inv_s4
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_0 = (b3_0 - b0_3) * r_s - b3_0 * inv_s0
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_1 = (b3_1 - b1_3) * r_s - b3_1 * inv_s1
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_2 = (b3_2 - b2_3) * r_s - b3_2 * inv_s2
         mp3_3 = -b3_3 * inv_s3
-        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_4 = (b3_4 - b4_3) * r_s - b3_4 * inv_s4
-        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_0 = (b4_0 - b0_4) * r_s - b4_0 * inv_s0
-        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_1 = (b4_1 - b1_4) * r_s - b4_1 * inv_s1
-        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_2 = (b4_2 - b2_4) * r_s - b4_2 * inv_s2
-        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_3 = (b4_3 - b3_4) * r_s - b4_3 * inv_s3
         mp4_4 = -b4_4 * inv_s4
+        sh = 0.5 * s0 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_1 - b1_0) * r_s
+        mp0_1 = k_pol - b0_1 * inv_s1
+        mp1_0 = -k_pol - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_2 - b2_0) * r_s
+        mp0_2 = k_pol - b0_2 * inv_s2
+        mp2_0 = -k_pol - b2_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_3 - b3_0) * r_s
+        mp0_3 = k_pol - b0_3 * inv_s3
+        mp3_0 = -k_pol - b3_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_4 - b4_0) * r_s
+        mp0_4 = k_pol - b0_4 * inv_s4
+        mp4_0 = -k_pol - b4_0 * inv_s0
+        sh = 0.5 * s1 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_2 - b2_1) * r_s
+        mp1_2 = k_pol - b1_2 * inv_s2
+        mp2_1 = -k_pol - b2_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_3 - b3_1) * r_s
+        mp1_3 = k_pol - b1_3 * inv_s3
+        mp3_1 = -k_pol - b3_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_4 - b4_1) * r_s
+        mp1_4 = k_pol - b1_4 * inv_s4
+        mp4_1 = -k_pol - b4_1 * inv_s1
+        sh = 0.5 * s2 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_3 - b3_2) * r_s
+        mp2_3 = k_pol - b2_3 * inv_s3
+        mp3_2 = -k_pol - b3_2 * inv_s2
+        sh = 0.5 * s2 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_4 - b4_2) * r_s
+        mp2_4 = k_pol - b2_4 * inv_s4
+        mp4_2 = -k_pol - b4_2 * inv_s2
+        sh = 0.5 * s3 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b3_4 - b4_3) * r_s
+        mp3_4 = k_pol - b3_4 * inv_s4
+        mp4_3 = -k_pol - b4_3 * inv_s3
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2 + mp0_3 * v0_3 + mp0_4 * v0_4
         w0_1 = mp0_0 * v1_0 + mp0_1 * v1_1 + mp0_2 * v1_2 + mp0_3 * v1_3 + mp0_4 * v1_4
@@ -1353,29 +1489,41 @@ try:
         z4_2 = v4_0 * inv_s0 * v2_0 + v4_1 * inv_s1 * v2_1 + v4_2 * inv_s2 * v2_2 + v4_3 * inv_s3 * v2_3 + v4_4 * inv_s4 * v2_4
         z4_3 = v4_0 * inv_s0 * v3_0 + v4_1 * inv_s1 * v3_1 + v4_2 * inv_s2 * v3_2 + v4_3 * inv_s3 * v3_3 + v4_4 * inv_s4 * v3_4
         z4_4 = v4_0 * inv_s0 * v4_0 + v4_1 * inv_s1 * v4_1 + v4_2 * inv_s2 * v4_2 + v4_3 * inv_s3 * v4_3 + v4_4 * inv_s4 * v4_4
-        # Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-            dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-            da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0)
-            tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
-            da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1)
-            tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
-            da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2)
-            tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
-            da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3)
-            tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
-            da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4)
-            tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+        # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
+            da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0 + dq4_sp * z4_0)
+            tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
+            da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1 + dq4_sp * z4_1)
+            tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
+            da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2 + dq4_sp * z4_2)
+            tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
+            da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3 + dq4_sp * z4_3)
+            tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
+            da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4) + (dq0_sp * z0_4 + dq1_sp * z1_4 + dq2_sp * z2_4 + dq3_sp * z3_4 + dq4_sp * z4_4)
+            tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0)
+                tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
+                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1)
+                tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
+                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2)
+                tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
+                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3)
+                tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
+                da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4)
+                tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
 
     @triton.jit
     def _svd6_bwd_kernel(
@@ -1384,6 +1532,7 @@ try:
         M, BLOCK_M: tl.constexpr,
         HAS_DU: tl.constexpr, HAS_DS: tl.constexpr, HAS_DVH: tl.constexpr,
         DTYPE: tl.constexpr, GAP_EPS: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 6; s_base = bid * 6; vh_base = bid * 36
@@ -1410,12 +1559,12 @@ try:
         else:
             t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=DTYPE)), s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
-        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
-        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
+        inv_hs4 = 1.0 / tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 * inv_hs4) * inv_hs4, 0.0)
+        inv_hs5 = 1.0 / tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 * inv_hs5) * inv_hs5, 0.0)
         if HAS_DS:
             ds0 = tl.load(dS_ptr + s_base + 0).to(DTYPE)
             ds1 = tl.load(dS_ptr + s_base + 1).to(DTYPE)
@@ -1527,191 +1676,153 @@ try:
             av3_4 = (v0_3 * dv0_4 + v1_3 * dv1_4 + v2_3 * dv2_4 + v3_3 * dv3_4 + v4_3 * dv4_4 + v5_3 * dv5_4) - (v0_4 * dv0_3 + v1_4 * dv1_3 + v2_4 * dv2_3 + v3_4 * dv3_3 + v4_4 * dv4_3 + v5_4 * dv5_3)
             av3_5 = (v0_3 * dv0_5 + v1_3 * dv1_5 + v2_3 * dv2_5 + v3_3 * dv3_5 + v4_3 * dv4_5 + v5_3 * dv5_5) - (v0_5 * dv0_3 + v1_5 * dv1_3 + v2_5 * dv2_3 + v3_5 * dv3_3 + v4_5 * dv4_3 + v5_5 * dv5_3)
             av4_5 = (v0_4 * dv0_5 + v1_4 * dv1_5 + v2_4 * dv2_5 + v3_4 * dv3_5 + v4_4 * dv4_5 + v5_4 * dv5_5) - (v0_5 * dv0_4 + v1_5 * dv1_4 + v2_5 * dv2_4 + v3_5 * dv3_4 + v4_5 * dv4_4 + v5_5 * dv5_4)
-        # Pass 1: Accumulate C_U = U^T @ dU (when HAS_DU).
+        # Pass 1: Accumulate C_U = U^T @ dU (single-pass resident when M <= BLOCK_M!).
         cu0_0 = tl.zeros([], dtype=DTYPE); cu0_1 = tl.zeros([], dtype=DTYPE); cu0_2 = tl.zeros([], dtype=DTYPE); cu0_3 = tl.zeros([], dtype=DTYPE); cu0_4 = tl.zeros([], dtype=DTYPE); cu0_5 = tl.zeros([], dtype=DTYPE)
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE); cu1_2 = tl.zeros([], dtype=DTYPE); cu1_3 = tl.zeros([], dtype=DTYPE); cu1_4 = tl.zeros([], dtype=DTYPE); cu1_5 = tl.zeros([], dtype=DTYPE)
         cu2_0 = tl.zeros([], dtype=DTYPE); cu2_1 = tl.zeros([], dtype=DTYPE); cu2_2 = tl.zeros([], dtype=DTYPE); cu2_3 = tl.zeros([], dtype=DTYPE); cu2_4 = tl.zeros([], dtype=DTYPE); cu2_5 = tl.zeros([], dtype=DTYPE)
         cu3_0 = tl.zeros([], dtype=DTYPE); cu3_1 = tl.zeros([], dtype=DTYPE); cu3_2 = tl.zeros([], dtype=DTYPE); cu3_3 = tl.zeros([], dtype=DTYPE); cu3_4 = tl.zeros([], dtype=DTYPE); cu3_5 = tl.zeros([], dtype=DTYPE)
         cu4_0 = tl.zeros([], dtype=DTYPE); cu4_1 = tl.zeros([], dtype=DTYPE); cu4_2 = tl.zeros([], dtype=DTYPE); cu4_3 = tl.zeros([], dtype=DTYPE); cu4_4 = tl.zeros([], dtype=DTYPE); cu4_5 = tl.zeros([], dtype=DTYPE)
         cu5_0 = tl.zeros([], dtype=DTYPE); cu5_1 = tl.zeros([], dtype=DTYPE); cu5_2 = tl.zeros([], dtype=DTYPE); cu5_3 = tl.zeros([], dtype=DTYPE); cu5_4 = tl.zeros([], dtype=DTYPE); cu5_5 = tl.zeros([], dtype=DTYPE)
-        if HAS_DU:
-            for block_start in range(0, M, BLOCK_M):
-                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4); cu0_5 += tl.sum(u0 * du5)
-                cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4); cu1_5 += tl.sum(u1 * du5)
-                cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4); cu2_5 += tl.sum(u2 * du5)
-                cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3); cu3_4 += tl.sum(u3 * du4); cu3_5 += tl.sum(u3 * du5)
-                cu4_0 += tl.sum(u4 * du0); cu4_1 += tl.sum(u4 * du1); cu4_2 += tl.sum(u4 * du2); cu4_3 += tl.sum(u4 * du3); cu4_4 += tl.sum(u4 * du4); cu4_5 += tl.sum(u4 * du5)
-                cu5_0 += tl.sum(u5 * du0); cu5_1 += tl.sum(u5 * du1); cu5_2 += tl.sum(u5 * du2); cu5_3 += tl.sum(u5 * du3); cu5_4 += tl.sum(u5 * du4); cu5_5 += tl.sum(u5 * du5)
-        # Factored sum-difference VJP (never squares S; preserves exact 1/(s_j+s_i) at ties s_i == s_j).
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u5_sp = tl.load(U_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            if HAS_DU:
+                du0_sp = tl.load(dU_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du3_sp = tl.load(dU_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                du4_sp = tl.load(dU_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+                du5_sp = tl.load(dU_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+                cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp); cu0_4 = tl.sum(u0_sp * du4_sp); cu0_5 = tl.sum(u0_sp * du5_sp)
+                cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp); cu1_4 = tl.sum(u1_sp * du4_sp); cu1_5 = tl.sum(u1_sp * du5_sp)
+                cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp); cu2_4 = tl.sum(u2_sp * du4_sp); cu2_5 = tl.sum(u2_sp * du5_sp)
+                cu3_0 = tl.sum(u3_sp * du0_sp); cu3_1 = tl.sum(u3_sp * du1_sp); cu3_2 = tl.sum(u3_sp * du2_sp); cu3_3 = tl.sum(u3_sp * du3_sp); cu3_4 = tl.sum(u3_sp * du4_sp); cu3_5 = tl.sum(u3_sp * du5_sp)
+                cu4_0 = tl.sum(u4_sp * du0_sp); cu4_1 = tl.sum(u4_sp * du1_sp); cu4_2 = tl.sum(u4_sp * du2_sp); cu4_3 = tl.sum(u4_sp * du3_sp); cu4_4 = tl.sum(u4_sp * du4_sp); cu4_5 = tl.sum(u4_sp * du5_sp)
+                cu5_0 = tl.sum(u5_sp * du0_sp); cu5_1 = tl.sum(u5_sp * du1_sp); cu5_2 = tl.sum(u5_sp * du2_sp); cu5_3 = tl.sum(u5_sp * du3_sp); cu5_4 = tl.sum(u5_sp * du4_sp); cu5_5 = tl.sum(u5_sp * du5_sp)
+        else:
+            if HAS_DU:
+                for block_start in range(0, M, BLOCK_M):
+                    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                    u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4); cu0_5 += tl.sum(u0 * du5)
+                    cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4); cu1_5 += tl.sum(u1 * du5)
+                    cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4); cu2_5 += tl.sum(u2 * du5)
+                    cu3_0 += tl.sum(u3 * du0); cu3_1 += tl.sum(u3 * du1); cu3_2 += tl.sum(u3 * du2); cu3_3 += tl.sum(u3 * du3); cu3_4 += tl.sum(u3 * du4); cu3_5 += tl.sum(u3 * du5)
+                    cu4_0 += tl.sum(u4 * du0); cu4_1 += tl.sum(u4 * du1); cu4_2 += tl.sum(u4 * du2); cu4_3 += tl.sum(u4 * du3); cu4_4 += tl.sum(u4 * du4); cu4_5 += tl.sum(u4 * du5)
+                    cu5_0 += tl.sum(u5 * du0); cu5_1 += tl.sum(u5 * du1); cu5_2 += tl.sum(u5 * du2); cu5_3 += tl.sum(u5 * du3); cu5_4 += tl.sum(u5 * du4); cu5_5 += tl.sum(u5 * du5)
+        # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
         me0_0 = ds0 - cu0_0 * inv_s0
-        a_ij = cu0_1 - cu1_0; b_ij = av0_1
-        sd = s1 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_1 = k_ij - cu0_1 * inv_s1
-        a_ij = cu0_2 - cu2_0; b_ij = av0_2
-        sd = s2 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_2 = k_ij - cu0_2 * inv_s2
-        a_ij = cu0_3 - cu3_0; b_ij = av0_3
-        sd = s3 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_3 = k_ij - cu0_3 * inv_s3
-        a_ij = cu0_4 - cu4_0; b_ij = av0_4
-        sd = s4 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_4 = k_ij - cu0_4 * inv_s4
-        a_ij = cu0_5 - cu5_0; b_ij = av0_5
-        sd = s5 - s0; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me0_5 = k_ij - cu0_5 * inv_s5
-        a_ij = cu1_0 - cu0_1; b_ij = (-av0_1)
-        sd = s0 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_0 = k_ij - cu1_0 * inv_s0
         me1_1 = ds1 - cu1_1 * inv_s1
-        a_ij = cu1_2 - cu2_1; b_ij = av1_2
-        sd = s2 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_2 = k_ij - cu1_2 * inv_s2
-        a_ij = cu1_3 - cu3_1; b_ij = av1_3
-        sd = s3 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_3 = k_ij - cu1_3 * inv_s3
-        a_ij = cu1_4 - cu4_1; b_ij = av1_4
-        sd = s4 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_4 = k_ij - cu1_4 * inv_s4
-        a_ij = cu1_5 - cu5_1; b_ij = av1_5
-        sd = s5 - s1; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me1_5 = k_ij - cu1_5 * inv_s5
-        a_ij = cu2_0 - cu0_2; b_ij = (-av0_2)
-        sd = s0 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_0 = k_ij - cu2_0 * inv_s0
-        a_ij = cu2_1 - cu1_2; b_ij = (-av1_2)
-        sd = s1 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_1 = k_ij - cu2_1 * inv_s1
         me2_2 = ds2 - cu2_2 * inv_s2
-        a_ij = cu2_3 - cu3_2; b_ij = av2_3
-        sd = s3 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_3 = k_ij - cu2_3 * inv_s3
-        a_ij = cu2_4 - cu4_2; b_ij = av2_4
-        sd = s4 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_4 = k_ij - cu2_4 * inv_s4
-        a_ij = cu2_5 - cu5_2; b_ij = av2_5
-        sd = s5 - s2; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me2_5 = k_ij - cu2_5 * inv_s5
-        a_ij = cu3_0 - cu0_3; b_ij = (-av0_3)
-        sd = s0 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_0 = k_ij - cu3_0 * inv_s0
-        a_ij = cu3_1 - cu1_3; b_ij = (-av1_3)
-        sd = s1 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_1 = k_ij - cu3_1 * inv_s1
-        a_ij = cu3_2 - cu2_3; b_ij = (-av2_3)
-        sd = s2 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_2 = k_ij - cu3_2 * inv_s2
         me3_3 = ds3 - cu3_3 * inv_s3
-        a_ij = cu3_4 - cu4_3; b_ij = av3_4
-        sd = s4 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_4 = k_ij - cu3_4 * inv_s4
-        a_ij = cu3_5 - cu5_3; b_ij = av3_5
-        sd = s5 - s3; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me3_5 = k_ij - cu3_5 * inv_s5
-        a_ij = cu4_0 - cu0_4; b_ij = (-av0_4)
-        sd = s0 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_0 = k_ij - cu4_0 * inv_s0
-        a_ij = cu4_1 - cu1_4; b_ij = (-av1_4)
-        sd = s1 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_1 = k_ij - cu4_1 * inv_s1
-        a_ij = cu4_2 - cu2_4; b_ij = (-av2_4)
-        sd = s2 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_2 = k_ij - cu4_2 * inv_s2
-        a_ij = cu4_3 - cu3_4; b_ij = (-av3_4)
-        sd = s3 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_3 = k_ij - cu4_3 * inv_s3
         me4_4 = ds4 - cu4_4 * inv_s4
-        a_ij = cu4_5 - cu5_4; b_ij = av4_5
-        sd = s5 - s4; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me4_5 = k_ij - cu4_5 * inv_s5
-        a_ij = cu5_0 - cu0_5; b_ij = (-av0_5)
-        sd = s0 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me5_0 = k_ij - cu5_0 * inv_s0
-        a_ij = cu5_1 - cu1_5; b_ij = (-av1_5)
-        sd = s1 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me5_1 = k_ij - cu5_1 * inv_s1
-        a_ij = cu5_2 - cu2_5; b_ij = (-av2_5)
-        sd = s2 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me5_2 = k_ij - cu5_2 * inv_s2
-        a_ij = cu5_3 - cu3_5; b_ij = (-av3_5)
-        sd = s3 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me5_3 = k_ij - cu5_3 * inv_s3
-        a_ij = cu5_4 - cu4_5; b_ij = (-av4_5)
-        sd = s4 - s5; hd = tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd / hd) / hd, 0.0)
-        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        k_ij = 0.5 * (a_ij + b_ij) * r_d + 0.5 * (a_ij - b_ij) * r_s
-        me5_4 = k_ij - cu5_4 * inv_s4
         me5_5 = ds5 - cu5_5 * inv_s5
+        a_ij = cu0_1 - cu1_0; b_ij = av0_1
+        sd = s1 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s1 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_1 = (p_d + p_s) - cu0_1 * inv_s1
+        me1_0 = (p_d - p_s) - cu1_0 * inv_s0
+        a_ij = cu0_2 - cu2_0; b_ij = av0_2
+        sd = s2 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_2 = (p_d + p_s) - cu0_2 * inv_s2
+        me2_0 = (p_d - p_s) - cu2_0 * inv_s0
+        a_ij = cu0_3 - cu3_0; b_ij = av0_3
+        sd = s3 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_3 = (p_d + p_s) - cu0_3 * inv_s3
+        me3_0 = (p_d - p_s) - cu3_0 * inv_s0
+        a_ij = cu0_4 - cu4_0; b_ij = av0_4
+        sd = s4 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_4 = (p_d + p_s) - cu0_4 * inv_s4
+        me4_0 = (p_d - p_s) - cu4_0 * inv_s0
+        a_ij = cu0_5 - cu5_0; b_ij = av0_5
+        sd = s5 - s0; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s0; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me0_5 = (p_d + p_s) - cu0_5 * inv_s5
+        me5_0 = (p_d - p_s) - cu5_0 * inv_s0
+        a_ij = cu1_2 - cu2_1; b_ij = av1_2
+        sd = s2 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s2 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_2 = (p_d + p_s) - cu1_2 * inv_s2
+        me2_1 = (p_d - p_s) - cu2_1 * inv_s1
+        a_ij = cu1_3 - cu3_1; b_ij = av1_3
+        sd = s3 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_3 = (p_d + p_s) - cu1_3 * inv_s3
+        me3_1 = (p_d - p_s) - cu3_1 * inv_s1
+        a_ij = cu1_4 - cu4_1; b_ij = av1_4
+        sd = s4 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_4 = (p_d + p_s) - cu1_4 * inv_s4
+        me4_1 = (p_d - p_s) - cu4_1 * inv_s1
+        a_ij = cu1_5 - cu5_1; b_ij = av1_5
+        sd = s5 - s1; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me1_5 = (p_d + p_s) - cu1_5 * inv_s5
+        me5_1 = (p_d - p_s) - cu5_1 * inv_s1
+        a_ij = cu2_3 - cu3_2; b_ij = av2_3
+        sd = s3 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s3 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_3 = (p_d + p_s) - cu2_3 * inv_s3
+        me3_2 = (p_d - p_s) - cu3_2 * inv_s2
+        a_ij = cu2_4 - cu4_2; b_ij = av2_4
+        sd = s4 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_4 = (p_d + p_s) - cu2_4 * inv_s4
+        me4_2 = (p_d - p_s) - cu4_2 * inv_s2
+        a_ij = cu2_5 - cu5_2; b_ij = av2_5
+        sd = s5 - s2; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me2_5 = (p_d + p_s) - cu2_5 * inv_s5
+        me5_2 = (p_d - p_s) - cu5_2 * inv_s2
+        a_ij = cu3_4 - cu4_3; b_ij = av3_4
+        sd = s4 - s3; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s4 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me3_4 = (p_d + p_s) - cu3_4 * inv_s4
+        me4_3 = (p_d - p_s) - cu4_3 * inv_s3
+        a_ij = cu3_5 - cu5_3; b_ij = av3_5
+        sd = s5 - s3; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me3_5 = (p_d + p_s) - cu3_5 * inv_s5
+        me5_3 = (p_d - p_s) - cu5_3 * inv_s3
+        a_ij = cu4_5 - cu5_4; b_ij = av4_5
+        sd = s5 - s4; inv_hd = 1.0 / tl.maximum(tl.abs(sd), t_floor); r_d = tl.where(scale_ok, (sd * inv_hd) * inv_hd, 0.0)
+        sh = 0.5 * s5 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        p_d = 0.5 * (a_ij + b_ij) * r_d; p_s = 0.5 * (a_ij - b_ij) * r_s
+        me4_5 = (p_d + p_s) - cu4_5 * inv_s5
+        me5_4 = (p_d - p_s) - cu5_4 * inv_s4
         # Fuse right factors: W = M_eff @ V^T, Z = S^{-1} @ V^T.
         w0_0 = me0_0 * v0_0 + me0_1 * v0_1 + me0_2 * v0_2 + me0_3 * v0_3 + me0_4 * v0_4 + me0_5 * v0_5
         w0_1 = me0_0 * v1_0 + me0_1 * v1_1 + me0_2 * v1_2 + me0_3 * v1_3 + me0_4 * v1_4 + me0_5 * v1_5
@@ -1785,53 +1896,82 @@ try:
         z5_3 = inv_s5 * v3_5
         z5_4 = inv_s5 * v4_5
         z5_5 = inv_s5 * v5_5
-        # Pass 2: Stream U, dU and store dA = U @ W + dU @ Z.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+        # Pass 2: Store dA = U @ W + dU @ Z (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
             if HAS_DU:
-                du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0 + du5 * z5_0)
-                tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
-                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1 + du5 * z5_1)
-                tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
-                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2 + du5 * z5_2)
-                tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
-                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3 + du5 * z5_3)
-                tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
-                da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4 + du5 * z5_4)
-                tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
-                da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (du0 * z0_5 + du1 * z1_5 + du2 * z2_5 + du3 * z3_5 + du4 * z4_5 + du5 * z5_5)
-                tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0 + du4_sp * z4_0 + du5_sp * z5_0)
+                tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
+                da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1 + du4_sp * z4_1 + du5_sp * z5_1)
+                tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
+                da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2 + du4_sp * z4_2 + du5_sp * z5_2)
+                tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
+                da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3 + du4_sp * z4_3 + du5_sp * z5_3)
+                tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
+                da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4) + (du0_sp * z0_4 + du1_sp * z1_4 + du2_sp * z2_4 + du3_sp * z3_4 + du4_sp * z4_4 + du5_sp * z5_4)
+                tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
+                da5 = (u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5) + (du0_sp * z0_5 + du1_sp * z1_5 + du2_sp * z2_5 + du3_sp * z3_5 + du4_sp * z4_5 + du5_sp * z5_5)
+                tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
             else:
-                da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0
-                tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
-                da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1
-                tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
-                da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2
-                tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
-                da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3
-                tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
-                da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4
-                tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
-                da5 = u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5
-                tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0
+                tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
+                da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1
+                tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
+                da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2
+                tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
+                da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3
+                tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
+                da4 = u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4
+                tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
+                da5 = u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5
+                tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                if HAS_DU:
+                    du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0 + du5 * z5_0)
+                    tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
+                    da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1 + du5 * z5_1)
+                    tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
+                    da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2 + du5 * z5_2)
+                    tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
+                    da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3 + du5 * z5_3)
+                    tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
+                    da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4 + du5 * z5_4)
+                    tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
+                    da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (du0 * z0_5 + du1 * z1_5 + du2 * z2_5 + du3 * z3_5 + du4 * z4_5 + du5 * z5_5)
+                    tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                else:
+                    da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0
+                    tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
+                    da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1
+                    tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
+                    da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2
+                    tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
+                    da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3
+                    tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
+                    da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4
+                    tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
+                    da5 = u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5
+                    tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
 
     @triton.jit
     def _polar6_bwd_kernel(
         U_ptr, S_ptr, Vh_ptr, dQ_ptr, dA_ptr,
         M, BLOCK_M: tl.constexpr,
         DTYPE: tl.constexpr, RTOL: tl.constexpr, S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base = bid * M * 6; s_base = bid * 6; vh_base = bid * 36
@@ -1847,12 +1987,12 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-        hs0 = tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 / hs0) / hs0, 0.0)
-        hs1 = tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 / hs1) / hs1, 0.0)
-        hs2 = tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 / hs2) / hs2, 0.0)
-        hs3 = tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 / hs3) / hs3, 0.0)
-        hs4 = tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 / hs4) / hs4, 0.0)
-        hs5 = tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 / hs5) / hs5, 0.0)
+        inv_hs0 = 1.0 / tl.maximum(tl.abs(s0), t_floor); inv_s0 = tl.where(scale_ok, (s0 * inv_hs0) * inv_hs0, 0.0)
+        inv_hs1 = 1.0 / tl.maximum(tl.abs(s1), t_floor); inv_s1 = tl.where(scale_ok, (s1 * inv_hs1) * inv_hs1, 0.0)
+        inv_hs2 = 1.0 / tl.maximum(tl.abs(s2), t_floor); inv_s2 = tl.where(scale_ok, (s2 * inv_hs2) * inv_hs2, 0.0)
+        inv_hs3 = 1.0 / tl.maximum(tl.abs(s3), t_floor); inv_s3 = tl.where(scale_ok, (s3 * inv_hs3) * inv_hs3, 0.0)
+        inv_hs4 = 1.0 / tl.maximum(tl.abs(s4), t_floor); inv_s4 = tl.where(scale_ok, (s4 * inv_hs4) * inv_hs4, 0.0)
+        inv_hs5 = 1.0 / tl.maximum(tl.abs(s5), t_floor); inv_s5 = tl.where(scale_ok, (s5 * inv_hs5) * inv_hs5, 0.0)
         v0_0 = tl.load(Vh_ptr + vh_base + 0).to(DTYPE)
         v0_1 = tl.load(Vh_ptr + vh_base + 6).to(DTYPE)
         v0_2 = tl.load(Vh_ptr + vh_base + 12).to(DTYPE)
@@ -1889,33 +2029,54 @@ try:
         v5_3 = tl.load(Vh_ptr + vh_base + 23).to(DTYPE)
         v5_4 = tl.load(Vh_ptr + vh_base + 29).to(DTYPE)
         v5_5 = tl.load(Vh_ptr + vh_base + 35).to(DTYPE)
-        # Pass 1: Accumulate P = U^T @ dQ.
+        # Pass 1: Accumulate P = U^T @ dQ (single-pass resident when M <= BLOCK_M!).
         p0_0 = tl.zeros([], dtype=DTYPE); p0_1 = tl.zeros([], dtype=DTYPE); p0_2 = tl.zeros([], dtype=DTYPE); p0_3 = tl.zeros([], dtype=DTYPE); p0_4 = tl.zeros([], dtype=DTYPE); p0_5 = tl.zeros([], dtype=DTYPE)
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE); p1_2 = tl.zeros([], dtype=DTYPE); p1_3 = tl.zeros([], dtype=DTYPE); p1_4 = tl.zeros([], dtype=DTYPE); p1_5 = tl.zeros([], dtype=DTYPE)
         p2_0 = tl.zeros([], dtype=DTYPE); p2_1 = tl.zeros([], dtype=DTYPE); p2_2 = tl.zeros([], dtype=DTYPE); p2_3 = tl.zeros([], dtype=DTYPE); p2_4 = tl.zeros([], dtype=DTYPE); p2_5 = tl.zeros([], dtype=DTYPE)
         p3_0 = tl.zeros([], dtype=DTYPE); p3_1 = tl.zeros([], dtype=DTYPE); p3_2 = tl.zeros([], dtype=DTYPE); p3_3 = tl.zeros([], dtype=DTYPE); p3_4 = tl.zeros([], dtype=DTYPE); p3_5 = tl.zeros([], dtype=DTYPE)
         p4_0 = tl.zeros([], dtype=DTYPE); p4_1 = tl.zeros([], dtype=DTYPE); p4_2 = tl.zeros([], dtype=DTYPE); p4_3 = tl.zeros([], dtype=DTYPE); p4_4 = tl.zeros([], dtype=DTYPE); p4_5 = tl.zeros([], dtype=DTYPE)
         p5_0 = tl.zeros([], dtype=DTYPE); p5_1 = tl.zeros([], dtype=DTYPE); p5_2 = tl.zeros([], dtype=DTYPE); p5_3 = tl.zeros([], dtype=DTYPE); p5_4 = tl.zeros([], dtype=DTYPE); p5_5 = tl.zeros([], dtype=DTYPE)
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-            dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-            p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4); p0_5 += tl.sum(u0 * dq5)
-            p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4); p1_5 += tl.sum(u1 * dq5)
-            p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4); p2_5 += tl.sum(u2 * dq5)
-            p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3); p3_4 += tl.sum(u3 * dq4); p3_5 += tl.sum(u3 * dq5)
-            p4_0 += tl.sum(u4 * dq0); p4_1 += tl.sum(u4 * dq1); p4_2 += tl.sum(u4 * dq2); p4_3 += tl.sum(u4 * dq3); p4_4 += tl.sum(u4 * dq4); p4_5 += tl.sum(u4 * dq5)
-            p5_0 += tl.sum(u5 * dq0); p5_1 += tl.sum(u5 * dq1); p5_2 += tl.sum(u5 * dq2); p5_3 += tl.sum(u5 * dq3); p5_4 += tl.sum(u5 * dq4); p5_5 += tl.sum(u5 * dq5)
+        if SINGLE_PASS:
+            sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
+            u0_sp = tl.load(U_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            dq4_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u5_sp = tl.load(U_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            dq5_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp); p0_4 = tl.sum(u0_sp * dq4_sp); p0_5 = tl.sum(u0_sp * dq5_sp)
+            p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp); p1_4 = tl.sum(u1_sp * dq4_sp); p1_5 = tl.sum(u1_sp * dq5_sp)
+            p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp); p2_4 = tl.sum(u2_sp * dq4_sp); p2_5 = tl.sum(u2_sp * dq5_sp)
+            p3_0 = tl.sum(u3_sp * dq0_sp); p3_1 = tl.sum(u3_sp * dq1_sp); p3_2 = tl.sum(u3_sp * dq2_sp); p3_3 = tl.sum(u3_sp * dq3_sp); p3_4 = tl.sum(u3_sp * dq4_sp); p3_5 = tl.sum(u3_sp * dq5_sp)
+            p4_0 = tl.sum(u4_sp * dq0_sp); p4_1 = tl.sum(u4_sp * dq1_sp); p4_2 = tl.sum(u4_sp * dq2_sp); p4_3 = tl.sum(u4_sp * dq3_sp); p4_4 = tl.sum(u4_sp * dq4_sp); p4_5 = tl.sum(u4_sp * dq5_sp)
+            p5_0 = tl.sum(u5_sp * dq0_sp); p5_1 = tl.sum(u5_sp * dq1_sp); p5_2 = tl.sum(u5_sp * dq2_sp); p5_3 = tl.sum(u5_sp * dq3_sp); p5_4 = tl.sum(u5_sp * dq4_sp); p5_5 = tl.sum(u5_sp * dq5_sp)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4); p0_5 += tl.sum(u0 * dq5)
+                p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4); p1_5 += tl.sum(u1 * dq5)
+                p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4); p2_5 += tl.sum(u2 * dq5)
+                p3_0 += tl.sum(u3 * dq0); p3_1 += tl.sum(u3 * dq1); p3_2 += tl.sum(u3 * dq2); p3_3 += tl.sum(u3 * dq3); p3_4 += tl.sum(u3 * dq4); p3_5 += tl.sum(u3 * dq5)
+                p4_0 += tl.sum(u4 * dq0); p4_1 += tl.sum(u4 * dq1); p4_2 += tl.sum(u4 * dq2); p4_3 += tl.sum(u4 * dq3); p4_4 += tl.sum(u4 * dq4); p4_5 += tl.sum(u4 * dq5)
+                p5_0 += tl.sum(u5 * dq0); p5_1 += tl.sum(u5 * dq1); p5_2 += tl.sum(u5 * dq2); p5_3 += tl.sum(u5 * dq3); p5_4 += tl.sum(u5 * dq4); p5_5 += tl.sum(u5 * dq5)
         # B = P @ V = U^T @ dQ @ V.
         b0_0 = p0_0 * v0_0 + p0_1 * v1_0 + p0_2 * v2_0 + p0_3 * v3_0 + p0_4 * v4_0 + p0_5 * v5_0
         b0_1 = p0_0 * v0_1 + p0_1 * v1_1 + p0_2 * v2_1 + p0_3 * v3_1 + p0_4 * v4_1 + p0_5 * v5_1
@@ -1953,73 +2114,73 @@ try:
         b5_3 = p5_0 * v0_3 + p5_1 * v1_3 + p5_2 * v2_3 + p5_3 * v3_3 + p5_4 * v4_3 + p5_5 * v5_3
         b5_4 = p5_0 * v0_4 + p5_1 * v1_4 + p5_2 * v2_4 + p5_3 * v3_4 + p5_4 * v4_4 + p5_5 * v5_4
         b5_5 = p5_0 * v0_5 + p5_1 * v1_5 + p5_2 * v2_5 + p5_3 * v3_5 + p5_4 * v4_5 + p5_5 * v5_5
-        # M_pol[i, j] = (B[i,j] - B[j,i]) * r_sum(s_i, s_j) - B[i,j] * inv_s_j.
+        # Upper-triangle Polar coupling (4x fewer divisions; symmetric r_sum).
         mp0_0 = -b0_0 * inv_s0
-        sh = 0.5 * s0 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_1 = (b0_1 - b1_0) * r_s - b0_1 * inv_s1
-        sh = 0.5 * s0 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_2 = (b0_2 - b2_0) * r_s - b0_2 * inv_s2
-        sh = 0.5 * s0 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_3 = (b0_3 - b3_0) * r_s - b0_3 * inv_s3
-        sh = 0.5 * s0 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_4 = (b0_4 - b4_0) * r_s - b0_4 * inv_s4
-        sh = 0.5 * s0 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp0_5 = (b0_5 - b5_0) * r_s - b0_5 * inv_s5
-        sh = 0.5 * s1 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_0 = (b1_0 - b0_1) * r_s - b1_0 * inv_s0
         mp1_1 = -b1_1 * inv_s1
-        sh = 0.5 * s1 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_2 = (b1_2 - b2_1) * r_s - b1_2 * inv_s2
-        sh = 0.5 * s1 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_3 = (b1_3 - b3_1) * r_s - b1_3 * inv_s3
-        sh = 0.5 * s1 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_4 = (b1_4 - b4_1) * r_s - b1_4 * inv_s4
-        sh = 0.5 * s1 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp1_5 = (b1_5 - b5_1) * r_s - b1_5 * inv_s5
-        sh = 0.5 * s2 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_0 = (b2_0 - b0_2) * r_s - b2_0 * inv_s0
-        sh = 0.5 * s2 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_1 = (b2_1 - b1_2) * r_s - b2_1 * inv_s1
         mp2_2 = -b2_2 * inv_s2
-        sh = 0.5 * s2 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_3 = (b2_3 - b3_2) * r_s - b2_3 * inv_s3
-        sh = 0.5 * s2 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_4 = (b2_4 - b4_2) * r_s - b2_4 * inv_s4
-        sh = 0.5 * s2 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp2_5 = (b2_5 - b5_2) * r_s - b2_5 * inv_s5
-        sh = 0.5 * s3 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_0 = (b3_0 - b0_3) * r_s - b3_0 * inv_s0
-        sh = 0.5 * s3 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_1 = (b3_1 - b1_3) * r_s - b3_1 * inv_s1
-        sh = 0.5 * s3 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_2 = (b3_2 - b2_3) * r_s - b3_2 * inv_s2
         mp3_3 = -b3_3 * inv_s3
-        sh = 0.5 * s3 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_4 = (b3_4 - b4_3) * r_s - b3_4 * inv_s4
-        sh = 0.5 * s3 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp3_5 = (b3_5 - b5_3) * r_s - b3_5 * inv_s5
-        sh = 0.5 * s4 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_0 = (b4_0 - b0_4) * r_s - b4_0 * inv_s0
-        sh = 0.5 * s4 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_1 = (b4_1 - b1_4) * r_s - b4_1 * inv_s1
-        sh = 0.5 * s4 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_2 = (b4_2 - b2_4) * r_s - b4_2 * inv_s2
-        sh = 0.5 * s4 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_3 = (b4_3 - b3_4) * r_s - b4_3 * inv_s3
         mp4_4 = -b4_4 * inv_s4
-        sh = 0.5 * s4 + 0.5 * s5; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp4_5 = (b4_5 - b5_4) * r_s - b4_5 * inv_s5
-        sh = 0.5 * s5 + 0.5 * s0; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp5_0 = (b5_0 - b0_5) * r_s - b5_0 * inv_s0
-        sh = 0.5 * s5 + 0.5 * s1; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp5_1 = (b5_1 - b1_5) * r_s - b5_1 * inv_s1
-        sh = 0.5 * s5 + 0.5 * s2; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp5_2 = (b5_2 - b2_5) * r_s - b5_2 * inv_s2
-        sh = 0.5 * s5 + 0.5 * s3; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp5_3 = (b5_3 - b3_5) * r_s - b5_3 * inv_s3
-        sh = 0.5 * s5 + 0.5 * s4; hh = tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh / hh) / hh), 0.0)
-        mp5_4 = (b5_4 - b4_5) * r_s - b5_4 * inv_s4
         mp5_5 = -b5_5 * inv_s5
+        sh = 0.5 * s0 + 0.5 * s1; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_1 - b1_0) * r_s
+        mp0_1 = k_pol - b0_1 * inv_s1
+        mp1_0 = -k_pol - b1_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_2 - b2_0) * r_s
+        mp0_2 = k_pol - b0_2 * inv_s2
+        mp2_0 = -k_pol - b2_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_3 - b3_0) * r_s
+        mp0_3 = k_pol - b0_3 * inv_s3
+        mp3_0 = -k_pol - b3_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_4 - b4_0) * r_s
+        mp0_4 = k_pol - b0_4 * inv_s4
+        mp4_0 = -k_pol - b4_0 * inv_s0
+        sh = 0.5 * s0 + 0.5 * s5; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b0_5 - b5_0) * r_s
+        mp0_5 = k_pol - b0_5 * inv_s5
+        mp5_0 = -k_pol - b5_0 * inv_s0
+        sh = 0.5 * s1 + 0.5 * s2; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_2 - b2_1) * r_s
+        mp1_2 = k_pol - b1_2 * inv_s2
+        mp2_1 = -k_pol - b2_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_3 - b3_1) * r_s
+        mp1_3 = k_pol - b1_3 * inv_s3
+        mp3_1 = -k_pol - b3_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_4 - b4_1) * r_s
+        mp1_4 = k_pol - b1_4 * inv_s4
+        mp4_1 = -k_pol - b4_1 * inv_s1
+        sh = 0.5 * s1 + 0.5 * s5; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b1_5 - b5_1) * r_s
+        mp1_5 = k_pol - b1_5 * inv_s5
+        mp5_1 = -k_pol - b5_1 * inv_s1
+        sh = 0.5 * s2 + 0.5 * s3; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_3 - b3_2) * r_s
+        mp2_3 = k_pol - b2_3 * inv_s3
+        mp3_2 = -k_pol - b3_2 * inv_s2
+        sh = 0.5 * s2 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_4 - b4_2) * r_s
+        mp2_4 = k_pol - b2_4 * inv_s4
+        mp4_2 = -k_pol - b4_2 * inv_s2
+        sh = 0.5 * s2 + 0.5 * s5; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b2_5 - b5_2) * r_s
+        mp2_5 = k_pol - b2_5 * inv_s5
+        mp5_2 = -k_pol - b5_2 * inv_s2
+        sh = 0.5 * s3 + 0.5 * s4; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b3_4 - b4_3) * r_s
+        mp3_4 = k_pol - b3_4 * inv_s4
+        mp4_3 = -k_pol - b4_3 * inv_s3
+        sh = 0.5 * s3 + 0.5 * s5; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b3_5 - b5_3) * r_s
+        mp3_5 = k_pol - b3_5 * inv_s5
+        mp5_3 = -k_pol - b5_3 * inv_s3
+        sh = 0.5 * s4 + 0.5 * s5; inv_hh = 1.0 / tl.maximum(tl.abs(sh), half_t); r_s = tl.where(scale_ok, 0.5 * ((sh * inv_hh) * inv_hh), 0.0)
+        k_pol = (b4_5 - b5_4) * r_s
+        mp4_5 = k_pol - b4_5 * inv_s5
+        mp5_4 = -k_pol - b5_4 * inv_s4
         # W_pol = M_pol @ V^T, Z_pol = V @ S^{-1} @ V^T.
         w0_0 = mp0_0 * v0_0 + mp0_1 * v0_1 + mp0_2 * v0_2 + mp0_3 * v0_3 + mp0_4 * v0_4 + mp0_5 * v0_5
         w0_1 = mp0_0 * v1_0 + mp0_1 * v1_1 + mp0_2 * v1_2 + mp0_3 * v1_3 + mp0_4 * v1_4 + mp0_5 * v1_5
@@ -2093,33 +2254,47 @@ try:
         z5_3 = v5_0 * inv_s0 * v3_0 + v5_1 * inv_s1 * v3_1 + v5_2 * inv_s2 * v3_2 + v5_3 * inv_s3 * v3_3 + v5_4 * inv_s4 * v3_4 + v5_5 * inv_s5 * v3_5
         z5_4 = v5_0 * inv_s0 * v4_0 + v5_1 * inv_s1 * v4_1 + v5_2 * inv_s2 * v4_2 + v5_3 * inv_s3 * v4_3 + v5_4 * inv_s4 * v4_4 + v5_5 * inv_s5 * v4_5
         z5_5 = v5_0 * inv_s0 * v5_0 + v5_1 * inv_s1 * v5_1 + v5_2 * inv_s2 * v5_2 + v5_3 * inv_s3 * v5_3 + v5_4 * inv_s4 * v5_4 + v5_5 * inv_s5 * v5_5
-        # Pass 2: Stream U, dQ and store dA = U @ W_pol + dQ @ Z_pol.
-        for block_start in range(0, M, BLOCK_M):
-            offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-            u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-            u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-            u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-            u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-            u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-            u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-            dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-            da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0 + dq5 * z5_0)
-            tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
-            da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1 + dq5 * z5_1)
-            tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
-            da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2 + dq5 * z5_2)
-            tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
-            da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3 + dq5 * z5_3)
-            tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
-            da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4 + dq5 * z5_4)
-            tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
-            da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (dq0 * z0_5 + dq1 * z1_5 + dq2 * z2_5 + dq3 * z3_5 + dq4 * z4_5 + dq5 * z5_5)
-            tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+        # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
+        if SINGLE_PASS:
+            da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0 + dq4_sp * z4_0 + dq5_sp * z5_0)
+            tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
+            da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1 + dq4_sp * z4_1 + dq5_sp * z5_1)
+            tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
+            da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2 + dq4_sp * z4_2 + dq5_sp * z5_2)
+            tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
+            da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3 + dq4_sp * z4_3 + dq5_sp * z5_3)
+            tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
+            da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4) + (dq0_sp * z0_4 + dq1_sp * z1_4 + dq2_sp * z2_4 + dq3_sp * z3_4 + dq4_sp * z4_4 + dq5_sp * z5_4)
+            tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
+            da5 = (u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5) + (dq0_sp * z0_5 + dq1_sp * z1_5 + dq2_sp * z2_5 + dq3_sp * z3_5 + dq4_sp * z4_5 + dq5_sp * z5_5)
+            tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
+        else:
+            for block_start in range(0, M, BLOCK_M):
+                offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
+                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0 + dq5 * z5_0)
+                tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
+                da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1 + dq5 * z5_1)
+                tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
+                da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2 + dq5 * z5_2)
+                tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
+                da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3 + dq5 * z5_3)
+                tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
+                da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4 + dq5 * z5_4)
+                tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
+                da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (dq0 * z0_5 + dq1 * z1_5 + dq2 * z2_5 + dq3 * z3_5 + dq4 * z4_5 + dq5 * z5_5)
+                tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
 
     HAS_TRITON_BWD = True
 except ImportError:
