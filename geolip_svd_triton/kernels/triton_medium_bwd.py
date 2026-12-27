@@ -219,18 +219,18 @@ try:
         K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
-            # Factored Pass 2: dA = (U @ M_eff + dU * inv_s) @ Vt
-            # Eliminates W = M_eff @ Vt GEMM and Z = inv_s * Vt tile entirely!
+            # Non-chained Pass 2 (keeps dA in MMA accumulator layout; avoids per-tile dot_op stall!)
             M_eff = K - C_U * inv_s[None, :]
+            W = tl.dot(M_eff, Vt, input_precision="ieee")
+            Z = inv_s[:, None] * Vt
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                 mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                acc_t = dU_t * inv_s[None, :]
                 U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                t_t = tl.dot(U_t, M_eff, acc=acc_t, input_precision="ieee")
-                dA_t = tl.dot(t_t, Vt, input_precision="ieee")
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                dA_t = tl.dot(U_t, W, input_precision="ieee")
+                dA_t = tl.dot(dU_t, Z, acc=dA_t, input_precision="ieee")
                 tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt, input_precision="ieee")
@@ -555,18 +555,18 @@ try:
         K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
-            # Factored Pass 2: dA = (U @ M_eff + dU * inv_s) @ Vt
-            # Eliminates W = M_eff @ Vt DMMA GEMM and Z = inv_s * Vt tile entirely!
+            # Non-chained Pass 2 (keeps dA in DMMA accumulator layout; avoids per-tile dot_op stall!)
             M_eff = K - C_U * inv_s[None, :]
+            W = tl.dot(M_eff, Vt)
+            Z = inv_s[:, None] * Vt
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                 mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                acc_t = dU_t * inv_s[None, :]
                 U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                t_t = tl.dot(U_t, M_eff, acc=acc_t)
-                dA_t = tl.dot(t_t, Vt)
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dA_t = tl.dot(U_t, W)
+                dA_t = tl.dot(dU_t, Z, acc=dA_t)
                 tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt)

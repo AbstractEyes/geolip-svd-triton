@@ -807,6 +807,12 @@ def run_svae_integration_benchmark(
                     g.replay()
                     torch.cuda.synchronize()
                     cg_finite = bool(A_static.grad is not None and torch.isfinite(A_static.grad).all().item())
+                    # Ramp GPU out of post-cleanup 1095 MHz base clock into P0 boost (~1410 MHz) for apples-to-apples timing
+                    t_ramp = time.perf_counter()
+                    while time.perf_counter() - t_ramp < 0.06:
+                        for _ in range(8):
+                            g.replay()
+                        torch.cuda.synchronize()
                     t_cg = _sync_time(lambda: g.replay(), warmup=warmup, iters=max(iters, 20))
                     # Sample active SM boost clock mid-burst BEFORE cleanup_gpu() drops GPU to idle clock
                     for _ in range(16):
