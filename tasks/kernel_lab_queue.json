@@ -1980,6 +1980,63 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "112_wikitext103_large150m_1000s_v15_pe7_c050_s43_c045_and_quartic_floor",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 1000,
+        "warmup_steps": 100,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "pe7_lb2e4_notch2_c050_fp16_s43",
+            "mode": "polar_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 7,
+            "polar_lower_bound": 0.0002,
+            "schatten8_norm": true,
+            "notch_c2": 0.5,
+            "compute_dtype": "fp16",
+            "seed": 43
+          },
+          {
+            "name": "pe7_lb2e4_notch2_c045_fp16_s42",
+            "mode": "polar_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 7,
+            "polar_lower_bound": 0.0002,
+            "schatten8_norm": true,
+            "notch_c2": 0.45,
+            "compute_dtype": "fp16",
+            "seed": 42
+          },
+          {
+            "name": "pe7_lb2e4_notch_c070_n020_fp16_s42",
+            "mode": "polar_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 7,
+            "polar_lower_bound": 0.0002,
+            "schatten8_norm": true,
+            "notch_c2": 0.7,
+            "notch_c4": -0.2,
+            "compute_dtype": "fp16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
