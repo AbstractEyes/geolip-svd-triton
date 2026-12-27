@@ -408,6 +408,48 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "148_wave47_0nr_d16_d32_fastrcp_extreme_scale_gate_146of146",
+      "type": "extreme_scale_gate",
+      "params": {
+        "ns": [
+          3,
+          4,
+          8,
+          12,
+          16,
+          24,
+          32
+        ],
+        "dtypes": [
+          "fp32",
+          "fp64"
+        ],
+        "B": 16,
+        "M": 64
+      }
+    },
+    {
+      "task_id": "148b_wave47_svae_sub985us_fp64_sub1100us_d24_sub1200us_d32_0nr_12of12_cudagraph",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "148c_wave47_grandmaster_v30_11engine_0nr_record",
+      "type": "grandmaster_audit",
+      "params": {
+        "n_images": 32,
+        "bench_batch_size": 32,
+        "parity_speed_only": true
+      }
     }
   ]
 }

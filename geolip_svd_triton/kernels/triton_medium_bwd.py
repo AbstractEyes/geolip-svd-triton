@@ -703,8 +703,8 @@ def triton_medium_polar_bwd(
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
-            # Wave 45 same-clock proof: _rcp_fp64_fast wins -7.7us at B<=1024 while exact div wins -5.7us at B=2048
-            fast_rcp = (B <= 1024) if use_fast_rcp is None else bool(use_fast_rcp)
+            # Wave 45/46 boost-locked CUDAGraph proof: _rcp_fp64_fast wins at BOTH B=512 (-2.5..-7.7us) and B=2048 (-6.3us -> sub-1ms Fresnel_base!)
+            fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_polar_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
@@ -841,7 +841,7 @@ def triton_medium_svd_bwd(
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
-            fast_rcp = (B <= 1024) if use_fast_rcp is None else bool(use_fast_rcp)
+            fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_svd_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,

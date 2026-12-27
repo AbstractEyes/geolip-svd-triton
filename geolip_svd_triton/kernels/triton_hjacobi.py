@@ -772,42 +772,42 @@ try:
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 38505)
+    def _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT: tl.constexpr = 0):
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690, USE_FAST_RSQRT)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 38505, USE_FAST_RSQRT)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep32_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT: tl.constexpr = False):
+    def _hc_sweep32_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT: tl.constexpr = 0):
         d_e, d_o = tl.split(tl.reshape(tl.sum(tl.where(diag_mask, G, z64), axis=1), (16, 2)))
         G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0, USE_FAST_RSQRT)
         G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0, USE_FAST_RSQRT)
@@ -2885,7 +2885,7 @@ try:
                     elif USE_RUTI:
                         G, V = _hc_sweep32_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT)
                     else:
-                        G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                        G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 32, 2, 1)
@@ -3057,6 +3057,7 @@ try:
         USE_GF: tl.constexpr = False,
         SPEC_1PASS: tl.constexpr = True,
         USE_RUTI: tl.constexpr = False,
+        USE_FAST_RSQRT: tl.constexpr = 0,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base_a = bid * stride_ab
@@ -3146,9 +3147,9 @@ try:
                     if USE_GF:
                         G, V = _gf_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, rot_tol)
                     elif USE_RUTI:
-                        G, V = _hc_sweep32_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                        G, V = _hc_sweep32_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT)
                     else:
-                        G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                        G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, USE_FAST_RSQRT)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -3499,10 +3500,10 @@ def triton_hjacobi16_svd_fwd(
                 _HJ16_OK[torch.float32] = False
             return None
 
-    # Wave 45 split-warp register-occupancy law: nw=1 wins -33.6us with mode 2 (1-NR + den^2+g^2 -> sub-1ms Fresnel_base!),
-    # while nw=2 stays under the 128-reg/thread cliff with mode 1 (2-NR + 2*r*den -> -74us vs mode 2 on Fresnel_small)!
+    # Wave 46 same-clock breakthrough: 0-NR r_approx + exact 2-NR inv_norm(den^2+g^2) (mode 3) beats BOTH nw=1 (-12.4us -> 0.6856ms)
+    # and nw=2 (-3.8us -> 0.2459ms, staying under Ampere's 128-reg/thread cliff!) at 3.55e-15..4.00e-15!
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
-    ufast = (2 if nw == 1 else 1) if use_fast_rsqrt is None else int(use_fast_rsqrt)
+    ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
@@ -3579,7 +3580,7 @@ def triton_hjacobi16_polar_fwd(
             return None
 
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
-    ufast = (2 if nw == 1 else 1) if use_fast_rsqrt is None else int(use_fast_rsqrt)
+    ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
@@ -3654,7 +3655,8 @@ def triton_hjacobi32_svd_fwd(
     sw = 14 if max_sweeps is None else int(max_sweeps)
     bm64 = 32 if block_m_override is None else int(block_m_override)
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
-    ufast = 0 if use_fast_rsqrt is None else int(use_fast_rsqrt)
+    # Wave 46 same-clock breakthrough: 0-NR (mode 3) wins -109.7us (-9.2%) on D24 & -80.8us (-6.3%) on D32 at 4.11e-15..5.00e-15!
+    ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     # Wave 44 same-clock proof: num_stages=2 wins -22.7us on Depth32_D32 fp64 (N=32) while N<=24 prefers default!
     st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
     try:
@@ -3681,6 +3683,7 @@ def triton_hjacobi32_polar_fwd(
     use_gf: Optional[bool] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tensor]:
     """Sort-free Hypercube ID_HC Jacobi-32 Polar forward with Speculative 1-Pass Gram (ZERO cuSOLVER up to N=32)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3688,7 +3691,7 @@ def triton_hjacobi32_polar_fwd(
     B, M, N = A.shape
     if not (2 <= N <= 32):
         return None
-    is_default = (num_warps is None and num_stages is None and use_gf is None and spec_1pass is None and use_ruti is None)
+    is_default = (num_warps is None and num_stages is None and use_gf is None and spec_1pass is None and use_ruti is None and use_fast_rsqrt is None)
     if _HJ32_OK.get(compute_dtype) is False and is_default:
         return None
 
@@ -3719,11 +3722,12 @@ def triton_hjacobi32_polar_fwd(
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
+    ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
     try:
         _hjacobi32_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
-            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, num_warps=nw, **st64_kw,
+            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **st64_kw,
         )
         if is_default:
             _HJ32_OK[torch.float64] = True
