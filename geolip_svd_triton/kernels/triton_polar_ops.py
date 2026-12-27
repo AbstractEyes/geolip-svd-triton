@@ -50,6 +50,7 @@ if HAS_TRITON_POLAR_OPS:
         stride_out_b,
         stride_out_r,
         stride_out_c,
+        USE_SCALE: tl.constexpr,
         BLOCK_R: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
@@ -62,11 +63,13 @@ if HAS_TRITON_POLAR_OPS:
 
         r64 = offs_r[:, None].to(tl.int64)
         c64 = offs_c[None, :].to(tl.int64)
-        s = tl.load(Scale_ptr + b).to(tl.float32)
         in_idx = b * stride_in_b + r64 * stride_in_r + c64 * stride_in_c
         out_idx = b * stride_out_b + r64 * stride_out_r + c64 * stride_out_c
         x_val = tl.load(X_in + in_idx, mask=mask, other=0.0).to(tl.float32)
-        tl.store(X_out + out_idx, (x_val * s).to(X_out.dtype.element_ty), mask=mask)
+        if USE_SCALE:
+            s = tl.load(Scale_ptr + b).to(tl.float32)
+            x_val = x_val * s
+        tl.store(X_out + out_idx, x_val.to(X_out.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _s8_step1_poly_kernel(
@@ -121,18 +124,19 @@ if HAS_TRITON_POLAR_OPS:
 
 def triton_scale_cast_wide(
     X_raw: Tensor,
-    pre_scale: Tensor,
+    pre_scale,
     out_dtype: torch.dtype,
     *,
     transposed: bool = False,
 ) -> Tensor:
-    """Single-pass fused scale + optional transpose + cast to contiguous `(B, M_out, N_out)` in `out_dtype`."""
+    """Single-pass fused optional-scale + optional-transpose + cast to contiguous `(B, M_out, N_out)`."""
     assert HAS_TRITON_POLAR_OPS and X_raw.is_cuda
     assert X_raw.ndim == 3
     X_view = X_raw.transpose(1, 2) if transposed else X_raw
     B, M_out, N_out = X_view.shape
     out = torch.empty((B, M_out, N_out), device=X_raw.device, dtype=out_dtype)
-    scale_c = pre_scale.reshape(-1).contiguous()
+    use_scale = pre_scale is not None
+    scale_c = pre_scale.reshape(-1).contiguous() if use_scale else X_view
     BLOCK_R = 32
     BLOCK_C = 32
     grid = (B, triton.cdiv(M_out, BLOCK_R), triton.cdiv(N_out, BLOCK_C))
@@ -148,6 +152,7 @@ def triton_scale_cast_wide(
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        USE_SCALE=use_scale,
         BLOCK_R=BLOCK_R,
         BLOCK_C=BLOCK_C,
         num_warps=4,

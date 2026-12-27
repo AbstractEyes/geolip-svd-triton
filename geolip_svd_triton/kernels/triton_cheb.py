@@ -390,6 +390,7 @@ def triton_cheb8_eval(
     safety: float = 1.01,
     out_dtype: torch.dtype = torch.float32,
     cheb_dtype: torch.dtype = torch.float32,
+    prescaled_fp16: bool = False,
 ) -> Tensor:
     """Fused Triton degree-8 Chebyshev polynomial P_8(H_n) over batched N x N matrices (B, N, N).
 
@@ -406,7 +407,7 @@ def triton_cheb8_eval(
 
     B, N, _ = H_raw.shape
     H_c = H_raw.contiguous()
-    use_scale = cheb_dtype == torch.float16
+    use_scale = (cheb_dtype == torch.float16) and (not prescaled_fp16)
     if use_scale:
         f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
@@ -494,6 +495,7 @@ def triton_cheb12_eval(
     safety: float = 1.01,
     out_dtype: torch.dtype = torch.float32,
     cheb_dtype: torch.dtype = torch.float32,
+    prescaled_fp16: bool = False,
 ) -> Tensor:
     """Fused Triton degree-12 Chebyshev polynomial P_12(H_n) over batched N x N matrices (B, N, N).
 
@@ -507,7 +509,7 @@ def triton_cheb12_eval(
 
     B, N, _ = H_raw.shape
     H_c = H_raw.contiguous()
-    use_scale = cheb_dtype == torch.float16
+    use_scale = (cheb_dtype == torch.float16) and (not prescaled_fp16)
     if use_scale:
         f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
@@ -616,6 +618,7 @@ def triton_cheb2_eval(
     safety: float = 1.01,
     out_dtype: torch.dtype = torch.float32,
     cheb_dtype: torch.dtype = torch.float32,
+    prescaled_fp16: bool = False,
 ) -> Tensor:
     """Zero-extra-GEMM fused Triton degree-2 Chebyshev polynomial P_2(H_n) over batched N x N matrices.
 
@@ -630,7 +633,7 @@ def triton_cheb2_eval(
 
     B, N, _ = H_raw.shape
     H_c = H_raw.contiguous()
-    use_scale = cheb_dtype == torch.float16
+    use_scale = (cheb_dtype == torch.float16) and (not prescaled_fp16)
     if use_scale:
         f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
@@ -688,6 +691,7 @@ def triton_cheb4_eval(
     safety: float = 1.01,
     out_dtype: torch.dtype = torch.float32,
     cheb_dtype: torch.dtype = torch.float32,
+    prescaled_fp16: bool = False,
 ) -> Tensor:
     """Fused Triton degree-4 Chebyshev polynomial P_4(H_n) over batched N x N matrices (`0` final baddbmm)."""
     assert HAS_TRITON_CHEB and H_raw.is_cuda, "triton_cheb4_eval requires CUDA + Triton"
@@ -697,7 +701,7 @@ def triton_cheb4_eval(
 
     B, N, _ = H_raw.shape
     H_c = H_raw.contiguous()
-    use_scale = cheb_dtype == torch.float16
+    use_scale = (cheb_dtype == torch.float16) and (not prescaled_fp16)
     if use_scale:
         f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
         inv_f = ((float(N) ** 0.25) / f_norm).contiguous()

@@ -1072,6 +1072,12 @@ def run_fast_whitening_benchmark(
             q_ops = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=True, diag_bmm=True).float()
             q_no = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=False, diag_bmm=False).float()
             assert _cos(q_ops, q_no) > 0.9999, f"Fused Triton Polar ops + diag_bmm cosine drift: {_cos(q_ops, q_no):.6f}"
+            s_rms = spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, poly_deg=8, compute_dtype=torch.float16, cheb_dtype=torch.float16,
+                absorb_final_step="auto", target_rms=0.2,
+            ).float()
+            s_rms_val = float(s_rms.reshape(X.shape[0], -1).pow(2).mean(dim=-1).sqrt().mean().item())
+            assert abs(s_rms_val - 0.2) < 5e-3, f"Fused target_rms=0.2 exit drift: {s_rms_val:.5f}"
         t_hyb = _sync_time(
             lambda: compute_spectral_direction_batched(
                 X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb

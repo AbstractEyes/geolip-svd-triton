@@ -265,28 +265,63 @@ def _forward_tall_raw(
             "'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
-    # Empirically optimal A100-40GB dispatch ladder (Wave 16 verified on 2048x256x16 & 58/58 scale gate):
-    #   fp32 CUDA: 2..8 -> triton_small, 9..16 -> bjacobi16 (0.448ms, 2.61x vs triton_gram_fwd, 0 cuSOLVER!), >=17 -> triton_gram_fwd + eigh
-    #   fp64 CUDA: 2..6 -> triton_small, 7..8 -> hestenes, 9..16 -> bjacobi16 (1.101ms, 1.16-1.37x vs triton_gram_fwd, S=0.0!), >=17 -> triton_gram_fwd + eigh
+    # Empirically optimal A100-40GB dispatch ladder (Wave 19 certified 98/98 zero-fallback + Task 67 shootout):
+    #   fp32 CUDA:
+    #     2..3   -> triton_small (exact closed-form / 3-pair)
+    #     4..8   -> hjacobi8 (0.117ms fwd, 1.03-1.05x F+B vs triton_small, ZERO cuSOLVER!)
+    #     9..16  -> hjacobi16 (B<=1024, nw=2, 0.188ms) / bjacobi16 (B>1024, nw=1, 0.353-0.433ms)
+    #     17..32 -> hjacobi32 (nw=2, 1.15x at N=24 and 1.58x at N=32 vs cuSOLVER eigh, ZERO cuSOLVER!)
+    #     >=33   -> triton_gram_fwd + eigh
+    #   fp64 CUDA:
+    #     2..3   -> triton_small
+    #     4..8   -> hjacobi8 (1.61x faster at N=8 vs hestenes, 2.55e-15 err, ZERO cuSOLVER!)
+    #     9..16  -> hjacobi16 (nw=2, 0.370ms B=512 / 0.905ms B=2048, ZERO cuSOLVER!)
+    #     >=17   -> triton_gram_fwd + eigh
     if A.is_cuda:
         if compute_dtype == torch.float32:
+            if 2 <= N <= 3 and HAS_TRITON_SMALL:
+                return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if 4 <= N <= 8 and HAS_TRITON_HJACOBI:
+                res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if 2 <= N <= 8 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
-            if 9 <= N <= 16 and HAS_TRITON_JACOBI16:
-                res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+            if 9 <= N <= 16:
+                if B <= 1024 and HAS_TRITON_HJACOBI:
+                    res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                    if res is not None:
+                        return res
+                if HAS_TRITON_JACOBI16:
+                    res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                    if res is not None:
+                        return res
+            if 17 <= N <= 32 and HAS_TRITON_HJACOBI:
+                res = triton_hjacobi32_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                 if res is not None:
                     return res
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
         else:
+            if 2 <= N <= 3 and HAS_TRITON_SMALL:
+                return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if 4 <= N <= 8 and HAS_TRITON_HJACOBI:
+                res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if 2 <= N <= 6 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
-            if 9 <= N <= 16 and HAS_TRITON_JACOBI16:
-                res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
-                if res is not None:
-                    return res
+            if 9 <= N <= 16:
+                if HAS_TRITON_HJACOBI:
+                    res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                    if res is not None:
+                        return res
+                if HAS_TRITON_JACOBI16:
+                    res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                    if res is not None:
+                        return res
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     return torch_svd_safe(A, compute_dtype=compute_dtype)

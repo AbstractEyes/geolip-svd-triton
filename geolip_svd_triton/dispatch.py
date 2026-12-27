@@ -6,6 +6,7 @@ primitives for active GeoLIP training and inference systems.
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -140,17 +141,23 @@ def batched_polar(
     A_work = A.transpose(-2, -1).contiguous() if transposed else A
     n_work = A_work.shape[2]
 
-    if method == "hjacobi8" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 8:
+    if (method == "hjacobi8" or (method == "auto" and 4 <= n_work <= 8)) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 8:
         Q_w = triton_hjacobi8_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:
             return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
-    if method == "hjacobi16" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 16:
+    if (
+        method == "hjacobi16"
+        or (method == "auto" and 9 <= n_work <= 16 and (dt == torch.float64 or B <= 1024))
+    ) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 16:
         Q_w = triton_hjacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:
             return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
-    if method == "hjacobi32" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 32:
+    if (
+        method == "hjacobi32"
+        or (method == "auto" and 17 <= n_work <= 32 and dt == torch.float32)
+    ) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 32:
         Q_w = triton_hjacobi32_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:
             return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
@@ -274,6 +281,39 @@ def _scale_to_wide_buf(
     return X, nonzero
 
 
+def _finalize_wide_out(
+    X_wide: Tensor,
+    orig_shape,
+    orig_dtype: torch.dtype,
+    *,
+    transposed: bool,
+    target_rms: Optional[float] = None,
+    use_triton_ops: bool = True,
+) -> Tensor:
+    """Single-pass coalesced exit: optional RMS scaling + optional transpose + cast to `orig_dtype`."""
+    from .kernels import HAS_TRITON_POLAR_OPS, triton_scale_cast_wide
+
+    B_sz, m_w, n_w = X_wide.shape
+    post_scale = None
+    if target_rms is not None:
+        inv_sqrt_mn = 1.0 / math.sqrt(m_w * n_w)
+        cur_rms = (
+            torch.linalg.vector_norm(X_wide.reshape(B_sz, -1), dim=-1, dtype=torch.float32) * inv_sqrt_mn
+        ).clamp_min(1e-12)
+        post_scale = float(target_rms) / cur_rms
+
+    if use_triton_ops and HAS_TRITON_POLAR_OPS and X_wide.is_cuda and (transposed or post_scale is not None):
+        out = triton_scale_cast_wide(X_wide, post_scale, orig_dtype, transposed=transposed)
+        return out.reshape(orig_shape)
+
+    out = X_wide
+    if post_scale is not None:
+        out = out.float() * post_scale.view(B_sz, 1, 1)
+    if transposed:
+        out = out.transpose(1, 2)
+    return out.reshape(orig_shape).to(orig_dtype)
+
+
 def newton_schulz_polar(
     G: Tensor,
     steps: int = 5,
@@ -282,12 +322,14 @@ def newton_schulz_polar(
     schatten8_norm: bool = False,
     use_triton_ops: bool = True,
     diag_bmm: bool = True,
+    target_rms: Optional[float] = None,
 ) -> Tensor:
     """Canonical Muon quintic Newton-Schulz orthogonalization baseline (Jordan et al., 2024).
 
     Supports 2D (M, N) or batched (*, M, N). Returns approximate polar factor matching input dtype.
     Uses zero-allocation `vector_norm(..., dtype=float32)`, fused 1-pass Triton pre-scale & Step-1
-    Schatten-8 kernels, `triton_add_diag_inplace + bmm` zero-extra-read updates, and ping-pong `out=` buffers.
+    Schatten-8 kernels, `triton_add_diag_inplace + bmm` zero-extra-read updates, ping-pong `out=` buffers,
+    and coalesced 1-pass exit transpose/RMS/cast.
     """
     from .kernels import HAS_TRITON_POLAR_OPS, triton_add_diag_inplace, triton_s8_step1_poly
 
@@ -340,9 +382,9 @@ def newton_schulz_polar(
         else:
             torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
         X, X_buf = X_buf, X
-    if transposed:
-        X = X.transpose(1, 2)
-    return X.reshape(orig_shape).to(orig_dtype)
+    return _finalize_wide_out(
+        X, orig_shape, orig_dtype, transposed=transposed, target_rms=target_rms, use_triton_ops=use_ops
+    )
 
 
 def _solve_minimax_quintic(lower: float, upper: float = 1.0) -> Tuple[float, float, float, float]:
@@ -471,12 +513,13 @@ def polar_express_polar(
     schatten8_norm: bool = True,
     use_triton_ops: bool = True,
     diag_bmm: bool = True,
+    target_rms: Optional[float] = None,
 ) -> Tensor:
     """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
 
     Uses fused 1-pass Triton pre-scale + transpose + cast (`triton_scale_cast_wide`), fused
     Step-1 Schatten-8 polynomial builder (`triton_s8_step1_poly`), `triton_add_diag_inplace + bmm`
-    zero-extra-read updates, and ping-pong `out=` buffers for minimal HBM churn.
+    zero-extra-read updates, ping-pong `out=` buffers, and coalesced 1-pass exit transpose/RMS/cast.
     Supports scale-invariant 312 TFLOPS `torch.float16` (`m^0.25 / ||X||_F` fp32 pre-scaling:
     10x tighter mantissa accuracy than bf16 across 1e-15..1e+15 with zero overflow/underflow).
     """
@@ -512,9 +555,9 @@ def polar_express_polar(
         diag_bmm=diag_bmm,
         preserve_input=False,
     )
-    if transposed:
-        X = X.transpose(1, 2)
-    return X.reshape(orig_shape).to(orig_dtype)
+    return _finalize_wide_out(
+        X, orig_shape, orig_dtype, transposed=transposed, target_rms=target_rms, use_triton_ops=use_ops
+    )
 
 
 @lru_cache(maxsize=128)
@@ -571,6 +614,7 @@ def spectral_express_polar(
     exact_h: bool = False,
     use_triton_ops: bool = True,
     diag_bmm: bool = True,
+    target_rms: Optional[float] = None,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
@@ -579,12 +623,11 @@ def spectral_express_polar(
        or `fp32/TF32`) with fused Triton pre-scale, Step-1 Schatten-8, and `diag_bmm` kernels.
     2. Evaluates the small (m x m) Hermitian factor H = 0.5*(Q X^T + X Q^T) and Lawson-minimax
        Chebyshev polynomial p(H_n) ~= S^gamma (`poly_deg in {2, 4, 8, 12}`) in fp32/fp64 or
-       scale-invariant `cheb_dtype=torch.float16`.
+       scale-invariant `cheb_dtype=torch.float16` (skipping redundant H-norm when H is pre-scaled fp16).
     3. When `absorb_final_step=True` (or `"auto"` on rectangular matrices `max(M,N) > 1.2*min(M,N)` with
        `steps >= 2`), algebraically absorbs `W = p(H)` into the final Polar Express step
-       (`M = a_l*W + W@B_l; D = M@X`), eliminating one rectangular GEMM!
-    4. `gamma_blend` in [0, 1] blends `(1 - blend)*I + blend*p(H_n)` directly in polynomial coefficients
-       at zero extra compute (skipping the polynomial completely when `gamma_blend <= 1e-4`).
+       (`M = W @ (a_l*I + B_l); D = M @ X`), eliminating one rectangular GEMM and double-reading `W`!
+    4. Fuses optional RMS scaling + coalesced 32x32 exit transpose + cast into 1 Triton pass.
     """
     from .kernels import (
         HAS_TRITON_CHEB,
@@ -615,6 +658,7 @@ def spectral_express_polar(
         if absorb_final_step == "auto"
         else bool(absorb_final_step)
     )
+    h_is_prescaled_fp16 = bool(dt == torch.float16 and triton_cheb_dt == torch.float16 and schatten8_norm)
 
     def _eval_cheb_poly(H_raw: Tensor, coeffs: Tuple[float, ...], B_sz: int, n_dim: int) -> Tensor:
         deg_i = int(poly_deg)
@@ -627,6 +671,7 @@ def spectral_express_polar(
                 safety=float(safety),
                 out_dtype=dt,
                 cheb_dtype=triton_cheb_dt,
+                prescaled_fp16=h_is_prescaled_fp16,
             )
         H = H_raw.to(poly_dt)
         H = 0.5 * (H + H.transpose(1, 2))
@@ -707,9 +752,9 @@ def spectral_express_polar(
             diag_bmm=diag_bmm,
             preserve_input=False,
         )
-        if wide_trans:
-            out = out.transpose(1, 2)
-        return out.reshape(orig_shape).to(orig_dtype)
+        return _finalize_wide_out(
+            out, orig_shape, orig_dtype, transposed=wide_trans, target_rms=target_rms, use_triton_ops=use_ops
+        )
 
     raw_coeffs = spectral_express_coeffs(
         spectral_gamma=float(spectral_gamma),
@@ -773,11 +818,16 @@ def spectral_express_polar(
         else:
             W_dt = _eval_cheb_poly(A_buf, coeffs, B_sz, m_small)
 
-        # Absorb W into final PE step: M_final = a_l * W + W @ B_l; D = M_final @ X
-        torch.baddbmm(W_dt, W_dt, B_buf, beta=a_l, alpha=1.0, out=A_buf)
+        # Absorb W into final PE step: M_final = W @ (a_l*I + B_l); D = M_final @ X
+        if diag_bmm and use_ops:
+            triton_add_diag_inplace(B_buf, a_l)
+            torch.bmm(W_dt, B_buf, out=A_buf)
+        else:
+            torch.baddbmm(W_dt, W_dt, B_buf, beta=a_l, alpha=1.0, out=A_buf)
         torch.bmm(A_buf, X, out=X_buf)
-        out = X_buf.transpose(1, 2) if wide_trans else X_buf
-        return out.reshape(orig_shape).to(orig_dtype)
+        return _finalize_wide_out(
+            X_buf, orig_shape, orig_dtype, transposed=wide_trans, target_rms=target_rms, use_triton_ops=use_ops
+        )
 
     # Standard wide-layout path (ZERO double normalization, ZERO extra transpose!)
     Q_w = _polar_express_wide_core(
@@ -794,9 +844,9 @@ def spectral_express_polar(
     H_raw = torch.bmm(Q_w, X0_n.transpose(1, 2))
     P_dt = _eval_cheb_poly(H_raw, coeffs, B_sz, m_small)
     out = torch.bmm(P_dt, Q_w)
-    if wide_trans:
-        out = out.transpose(1, 2)
-    return out.reshape(orig_shape).to(orig_dtype)
+    return _finalize_wide_out(
+        out, orig_shape, orig_dtype, transposed=wide_trans, target_rms=target_rms, use_triton_ops=use_ops
+    )
 
 
 @lru_cache(maxsize=128)

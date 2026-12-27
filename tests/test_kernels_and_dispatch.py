@@ -353,3 +353,30 @@ def test_spectral_express_deg2_and_deg4_parity():
                     cos = torch.nn.functional.cosine_similarity(out.flatten(1), ref.flatten(1), dim=-1).mean().item()
                     assert cos > 0.995, f"deg={deg} absorb={abs_mode} dt={dt} shape={shape} cos={cos:.5f}"
 
+
+def test_fused_target_rms_exit_parity():
+    """Verify fused target_rms=0.2 exit produces exact RMS=0.2 and matches un-fused rms_normalize."""
+    from geolip_svd_triton.dispatch import newton_schulz_polar, polar_express_polar, spectral_express_polar
+    from geolip_svd_triton.optim.svd_optim import compute_spectral_direction_batched
+
+    torch.manual_seed(2001)
+    for shape in ((2, 64, 32), (2, 48, 48)):
+        X = torch.randn(shape, dtype=torch.float32)
+        for fn in (
+            lambda x, r: newton_schulz_polar(x, steps=5, compute_dtype=torch.float32, target_rms=r),
+            lambda x, r: polar_express_polar(x, steps=5, compute_dtype=torch.float32, target_rms=r),
+            lambda x, r: spectral_express_polar(x, spectral_gamma=-0.10, steps=5, poly_deg=4, compute_dtype=torch.float32, absorb_final_step="auto", target_rms=r),
+        ):
+            raw = fn(X, None)
+            fused = fn(X, 0.2)
+            cur_rms = raw.reshape(shape[0], -1).pow(2).mean(dim=-1).sqrt().clamp_min(1e-12)
+            ref = raw * (0.2 / cur_rms).view(-1, 1, 1)
+            assert (fused - ref).abs().max().item() < 1e-5
+            out_rms = fused.reshape(shape[0], -1).pow(2).mean(dim=-1).sqrt()
+            assert (out_rms - 0.2).abs().max().item() < 1e-5
+
+        b_out = compute_spectral_direction_batched(X, mode="spectral_express", ns_steps=5, poly_deg=4, spectral_gamma=-0.10, rms_normalize=True)
+        b_rms = b_out.reshape(shape[0], -1).pow(2).mean(dim=-1).sqrt()
+        assert (b_rms - 0.2).abs().max().item() < 1e-5
+
+

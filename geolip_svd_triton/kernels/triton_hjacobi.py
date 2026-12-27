@@ -1619,7 +1619,7 @@ def triton_hjacobi16_svd_fwd(
     S = torch.empty((B, N), device=A.device, dtype=A.dtype)
     Vh = torch.empty((B, N, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
-    nw = 1 if num_warps is None else int(num_warps)
+    nw = (2 if (compute_dtype == torch.float64 or B <= 1024) else 1) if num_warps is None else int(num_warps)
 
     if compute_dtype == torch.float32:
         sw = 10 if max_sweeps is None else int(max_sweeps)
@@ -1671,7 +1671,7 @@ def triton_hjacobi16_polar_fwd(
     _, s_min, _ = dtype_tolerances(compute_dtype)
     Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
-    nw = 1 if num_warps is None else int(num_warps)
+    nw = (2 if (compute_dtype == torch.float64 or B <= 1024) else 1) if num_warps is None else int(num_warps)
 
     if compute_dtype == torch.float32:
         sw = 10 if max_sweeps is None else int(max_sweeps)

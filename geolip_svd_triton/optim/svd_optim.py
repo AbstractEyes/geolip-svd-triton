@@ -392,12 +392,19 @@ def compute_spectral_direction_batched(
     pe_dt = _resolve_pe_dtype(compute_dtype, X_batch.is_cuda, dt)
     new_v: Optional[Tensor] = None
 
+    rms_fused = False
+    t_rms = 0.2 if rms_normalize else None
+
     if mode == "muon_ns5":
         use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
-        delta = newton_schulz_polar(X_batch, steps=ns_steps, compute_dtype=pe_dt, schatten8_norm=use_s8)
+        delta = newton_schulz_polar(X_batch, steps=ns_steps, compute_dtype=pe_dt, schatten8_norm=use_s8, target_rms=t_rms)
+        rms_fused = rms_normalize
     elif mode == "polar_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
-        delta = polar_express_polar(X_batch, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8)
+        delta = polar_express_polar(
+            X_batch, steps=ns_steps, lower_bound=polar_lower_bound, compute_dtype=pe_dt, schatten8_norm=use_s8, target_rms=t_rms
+        )
+        rms_fused = rms_normalize
     elif mode == "spectral_express":
         use_s8 = True if schatten8_norm is None else bool(schatten8_norm)
         c_dt = _resolve_cheb_dtype(cheb_dtype, compute_dtype, X_batch.is_cuda)
@@ -413,7 +420,9 @@ def compute_spectral_direction_batched(
             schatten8_norm=use_s8,
             cheb_dtype=c_dt,
             absorb_final_step="auto",
+            target_rms=t_rms,
         )
+        rms_fused = rms_normalize
     elif mode == "spectral_rational":
         delta = spectral_rational_polar(
             X_batch,
@@ -489,7 +498,7 @@ def compute_spectral_direction_batched(
     else:
         raise ValueError(f"Mode {mode!r} does not use batched fast path")
 
-    if rms_normalize:
+    if rms_normalize and not rms_fused:
         inv_sqrt_mn = 1.0 / math.sqrt(M * N)
         cur_rms = (torch.linalg.vector_norm(delta.reshape(B, -1), dim=-1, dtype=torch.float32) * inv_sqrt_mn).clamp_min(1e-12)
         delta.mul_((0.2 / cur_rms).to(delta.dtype).view(B, 1, 1))

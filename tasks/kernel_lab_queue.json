@@ -922,6 +922,55 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "70_wave20_auto_n4_to_n32_extreme_scale_gate_98of98",
+      "type": "extreme_scale_gate",
+      "params": {
+        "ns": [
+          3,
+          4,
+          8,
+          16,
+          32
+        ],
+        "dtypes": [
+          "fp32",
+          "fp64"
+        ],
+        "B": 16,
+        "M": 64
+      }
+    },
+    {
+      "task_id": "71_wave20_svae_auto_full_spectrum_record",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "72_wave20_grandmaster_v30_auto_hjacobi_parity",
+      "type": "grandmaster_audit",
+      "params": {
+        "n_images": 32,
+        "bench_batch_size": 32,
+        "parity_speed_only": true
+      }
+    },
+    {
+      "task_id": "73_wave20_fast_whitening_v11_fused_exit_prescaled",
+      "type": "bench_fast_whitening",
+      "params": {
+        "spectral_gamma": -0.1,
+        "warmup": 4,
+        "iters": 15
+      }
     }
   ]
 }
