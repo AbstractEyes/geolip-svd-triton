@@ -162,7 +162,7 @@ def batched_polar(
 
     if (
         method == "hjacobi32"
-        or (method == "auto" and 17 <= n_work <= 32 and (dt == torch.float32 or torch.cuda.is_current_stream_capturing()))
+        or (method == "auto" and 17 <= n_work <= 32)
     ) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 32:
         Q_w = triton_hjacobi32_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:

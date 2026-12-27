@@ -807,15 +807,19 @@ def run_svae_integration_benchmark(
                     g.replay()
                     torch.cuda.synchronize()
                     cg_finite = bool(A_static.grad is not None and torch.isfinite(A_static.grad).all().item())
-                    # Snap A100 out of 1095 MHz base clock into 1410 MHz P0 boost (safe bounded fp16 GEMM burst)
-                    _wa = torch.randn((4096, 4096), device=device, dtype=torch.float16) * 0.01
-                    _wb = torch.randn((4096, 4096), device=device, dtype=torch.float16) * 0.01
-                    _wc = torch.empty((4096, 4096), device=device, dtype=torch.float16)
-                    t_boost = time.perf_counter()
-                    while time.perf_counter() - t_boost < 0.15:
-                        for _ in range(8):
-                            torch.mm(_wa, _wb, out=_wc)
-                        torch.cuda.synchronize()
+                    # Goldilocks ~200W bounded fp32 GEMM boost snap: lifts 1095 -> 1410 MHz without tripping 400W TDP throttle
+                    _wa = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
+                    _wb = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
+                    _wc = torch.empty((2048, 2048), device=device, dtype=torch.float32)
+                    for _attempt in range(2):
+                        t_boost = time.perf_counter()
+                        while time.perf_counter() - t_boost < 0.06:
+                            for _ in range(4):
+                                torch.mm(_wa, _wb, out=_wc)
+                            torch.cuda.synchronize()
+                        _tel = query_gpu_telemetry()
+                        if _tel and _tel.get("sm_mhz", 0) >= 1395:
+                            break
                     del _wa, _wb, _wc
                     t_ramp = time.perf_counter()
                     while time.perf_counter() - t_ramp < 0.04:

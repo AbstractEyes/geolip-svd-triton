@@ -339,7 +339,7 @@ def _forward_tall_raw(
                     res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
                         return res
-            if 17 <= N <= 32 and HAS_TRITON_HJACOBI and torch.cuda.is_current_stream_capturing():
+            if 17 <= N <= 32 and HAS_TRITON_HJACOBI:
                 res = triton_hjacobi32_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                 if res is not None:
                     return res

@@ -105,15 +105,21 @@ try:
         """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + optional M1_MASK + 1 b-swap."""
         a_r = c[None, :] * a - s[None, :] * b
         b_r = s[None, :] * a + c[None, :] * b
-        if M1_MASK == 0:
-            a_p = a_r
-            b_p = b_r
+        if TILE_N == 4 and M1_MASK == 2 and STRIDE == 1:
+            a0, a1 = tl.split(a_r)
+            b0, b1 = tl.split(b_r)
+            out = tl.reshape(tl.join(tl.join(a0, b1), tl.join(a1, b0)), (4, 4))
         else:
-            flip = (((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0)[None, :]
-            a_p = tl.where(flip, b_r, a_r)
-            b_p = tl.where(flip, a_r, b_r)
-        b_p = _hc_b_swap_cols(b_p, TILE_N, H, STRIDE)
-        return tl.reshape(tl.join(a_p, b_p), (TILE_N, TILE_N))
+            if M1_MASK == 0:
+                a_p = a_r
+                b_p = b_r
+            else:
+                flip = (((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0)[None, :]
+                a_p = tl.where(flip, b_r, a_r)
+                b_p = tl.where(flip, a_r, b_r)
+            b_p = _hc_b_swap_cols(b_p, TILE_N, H, STRIDE)
+            out = tl.reshape(tl.join(a_p, b_p), (TILE_N, TILE_N))
+        return out
 
     @triton.jit
     def _hc_apply_cols(
@@ -311,147 +317,113 @@ try:
 
     @triton.jit
     def _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
+        for _r in range(2):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
+        for _r in range(2):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 9)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 9)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep16_fp32(G, V, pair_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 15)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 15)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 51)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 51)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 170)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 170)
+        for _r in range(2):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 15)
+        for _r in range(2):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 51)
+        for _r in range(2):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 170)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 150)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep16_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 15)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 15)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 51)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 51)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 170)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 170)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 15)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 51)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 170)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 150)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep32_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol):
         d_e, d_o = tl.split(tl.reshape(tl.sum(tl.where(diag_mask, G, 0.0), axis=1), (16, 2)))
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 43690)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 43690)
+        for _r in range(2):
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 255)
+        for _r in range(2):
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 3855)
+        for _r in range(2):
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 13107)
+        for _r in range(2):
+            G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 43690)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 38505)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
+        for _r in range(2):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 38505)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep4_fp32(G, V, pair_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
+        for _r in range(3):
+            G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep4_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
+        for _r in range(3):
+            G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
         return half64 * (G + tl.trans(G)), V
 
     # =========================================================================
