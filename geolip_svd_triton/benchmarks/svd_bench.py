@@ -804,6 +804,7 @@ def run_svae_integration_benchmark(
                 t_probe1 = 0.0
                 t_probe2 = 0.0
                 t_probe3 = 0.0
+                p1_rec_err = 0.0
                 if D == 4:
                     try:
                         if h_fn(A0, compute_dtype=torch_dt, block_m_override=64) is not None:
@@ -834,25 +835,47 @@ def run_svae_integration_benchmark(
                     except Exception:
                         t_probe2 = -1.0
                 elif D == 16:
-                    try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False) is not None:
-                            t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False),
-                                warmup=warmup,
-                                iters=iters,
-                            )
-                    except Exception:
-                        t_probe1 = -1.0
-                    try:
-                        alt_bm = 64 if dt_name == "fp64" else 32
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=alt_bm) is not None:
-                            t_probe2 = _sync_time(
-                                lambda bm_v=alt_bm: h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=bm_v),
-                                warmup=warmup,
-                                iters=iters,
-                            )
-                    except Exception:
-                        t_probe2 = -1.0
+                    if dt_name == "fp64":
+                        try:
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True)
+                            if res_p1 is not None:
+                                Up1, Sp1, Vhp1 = res_p1
+                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
+                                t_probe1 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe1 = -1.0
+                        try:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=True) is not None:
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=True),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe2 = -1.0
+                    else:
+                        try:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False) is not None:
+                                t_probe1 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe1 = -1.0
+                        try:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=64) is not None:
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=64),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe2 = -1.0
                     try:
                         if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
                             t_probe3 = _sync_time(
@@ -864,18 +887,22 @@ def run_svae_integration_benchmark(
                         t_probe3 = -1.0
                 elif D >= 24:
                     try:
-                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False) is not None:
-                            t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False),
-                                warmup=warmup,
-                                iters=iters,
-                            )
+                        if dt_name == "fp64":
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True)
+                            if res_p1 is not None:
+                                Up1, Sp1, Vhp1 = res_p1
+                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
+                                t_probe1 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=4, use_ruti=False) is not None:
+                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False) is not None:
                             t_probe2 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4, use_ruti=False),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False),
                                 warmup=warmup,
                                 iters=iters,
                             )
@@ -895,6 +922,7 @@ def run_svae_integration_benchmark(
                     "fwd_bj_p1_ms": t_probe1,
                     "fwd_bj_p2_ms": t_probe2,
                     "fwd_bj_p3_ms": t_probe3,
+                    "p1_rec_err": p1_rec_err,
                     "rec_err": h_rec_err,
                     "s_err": h_s_err,
                 })
@@ -1197,7 +1225,7 @@ def run_extreme_scale_and_degenerate_gate(
             A_deg = (2.0 * torch.bmm(U_base, V_base.transpose(1, 2))).to(torch_dt)
             A_d1 = A_deg.detach().clone().requires_grad_(True)
             with ieee_fp32_matmul(dt_name == "fp32"):
-                U_d, _, Vh_d = batched_svd(A_d1, method="auto", compute_dtype=dt_name, bwd_method="auto")
+                U_d, S_d, Vh_d = batched_svd(A_d1, method="auto", compute_dtype=dt_name, bwd_method="auto")
                 (torch.bmm(U_d, Vh_d) * W_q).sum().backward()
             A_d2 = A_deg.detach().clone().requires_grad_(True)
             with ieee_fp32_matmul(dt_name == "fp32"):
@@ -1219,6 +1247,23 @@ def run_extreme_scale_and_degenerate_gate(
                 "svd_grad_rel": deg_diff,
                 "pol_grad_rel": 0.0,
             }
+            if not ok_deg:
+                with torch.no_grad():
+                    eye_n = torch.eye(N, device=device, dtype=torch_dt).unsqueeze(0)
+                    rec_d = float((torch.bmm(U_d * S_d.unsqueeze(1), Vh_d) - A_deg).abs().max().item())
+                    q_d_err = float((torch.bmm(U_d, Vh_d) - Q_d).abs().max().item())
+                    utu_d = float((torch.bmm(U_d.transpose(1, 2), U_d) - eye_n).abs().max().item())
+                    vtv_d = float((torch.bmm(Vh_d, Vh_d.transpose(1, 2)) - eye_n).abs().max().item())
+                    entry_deg["detail"] = {
+                        "rec_d": rec_d,
+                        "q_diff": q_d_err,
+                        "utu": utu_d,
+                        "vtv": vtv_d,
+                        "s_min": float(S_d.min().item()),
+                        "s_max": float(S_d.max().item()),
+                        "g1_max": float(A_d1.grad.abs().max().item()),
+                        "g2_max": float(A_d2.grad.abs().max().item()),
+                    }
             rows.append(entry_deg)
             if not ok_deg:
                 failures.append(entry_deg)
