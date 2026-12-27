@@ -120,24 +120,24 @@ try:
 
         # 1. Stream A -> scale = max(|A|) and G = (A/scale)^T (A/scale) in registers
         scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            t_max = tl.max(tl.max(tl.abs(a_t), axis=0), axis=0)
-            new_scale = tl.maximum(scale, t_max)
-            has_val = new_scale > 0.0
-            safe_ns = tl.where(has_val, new_scale, 1.0)
-            ratio = tl.where(new_scale > scale, scale / safe_ns, 1.0)
-            G = G * (ratio * ratio)
-            scale = new_scale
-            a_n = tl.where(has_val, a_t / safe_ns, 0.0)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
             G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
 
         # 2. Circle-Tournament parallel Jacobi eigensolver in registers (0 HBM traffic!)
         diag_mask = row == col
@@ -369,24 +369,24 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            t_max = tl.max(tl.max(tl.abs(a_t), axis=0), axis=0)
-            new_scale = tl.maximum(scale, t_max)
-            has_val = new_scale > 0.0
-            safe_ns = tl.where(has_val, new_scale, 1.0)
-            ratio = tl.where(new_scale > scale, scale / safe_ns, 1.0)
-            G = G * (ratio * ratio)
-            scale = new_scale
-            a_n = tl.where(has_val, a_t / safe_ns, 0.0)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
             G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -689,24 +689,24 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            t_max = tl.max(tl.max(tl.abs(a_t), axis=0), axis=0)
-            new_scale = tl.maximum(scale, t_max)
-            has_val = new_scale > 0.0
-            safe_ns = tl.where(has_val, new_scale, 1.0)
-            ratio = tl.where(new_scale > scale, scale / safe_ns, 1.0)
-            G = G * (ratio * ratio)
-            scale = new_scale
-            a_n = tl.where(has_val, a_t / safe_ns, 0.0)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
             G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
 
         # Zero-tl.dot Butterfly-Jacobi-16 eigensolver (exact 120/120 15-round Circle Tournament!)
         diag_mask = row == col
@@ -740,7 +740,7 @@ try:
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
@@ -871,7 +871,7 @@ try:
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 
@@ -941,24 +941,24 @@ try:
         n64 = idx[None, :].to(tl.int64)
 
         scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
         G = tl.zeros([16, 16], dtype=tl.float32)
         for m0 in range(0, M, BLOCK_M):
             m_offs = m0 + tl.arange(0, BLOCK_M)
             mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            t_max = tl.max(tl.max(tl.abs(a_t), axis=0), axis=0)
-            new_scale = tl.maximum(scale, t_max)
-            has_val = new_scale > 0.0
-            safe_ns = tl.where(has_val, new_scale, 1.0)
-            ratio = tl.where(new_scale > scale, scale / safe_ns, 1.0)
-            G = G * (ratio * ratio)
-            scale = new_scale
-            a_n = tl.where(has_val, a_t / safe_ns, 0.0)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
             G = tl.dot(tl.trans(a_n), a_n, acc=G, input_precision="ieee")
-
-        nonzero = scale > 0.0
-        safe_scale = tl.where(nonzero, scale, 1.0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -991,7 +991,7 @@ try:
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
@@ -1096,7 +1096,7 @@ try:
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 

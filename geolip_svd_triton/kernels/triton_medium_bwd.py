@@ -63,9 +63,18 @@ try:
         n_mask = n_offs < N
         nn_mask = n_mask[:, None] & n_mask[None, :]
 
+        # Pass 1 FIRST (before loading S/Vt/V to minimize peak register live ranges!)
+        P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            P = tl.dot(tl.trans(U_t), dQ_t, acc=P, input_precision="ieee")
+
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float32)
         zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
         Vt = tl.load(
             Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
@@ -79,16 +88,6 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-
-        # Pass 1: P = U^T @ dQ  (BLOCK_N x BLOCK_N), exact zero outside [0:N, 0:N]
-        P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-            P = tl.dot(tl.trans(U_t), dQ_t, acc=P, input_precision="ieee")
 
         # Register-resident scale-invariant singularity-free Polar coupling (0 HBM traffic)
         B_mat = tl.dot(P, V, input_precision="ieee")
@@ -145,45 +144,7 @@ try:
         diag_mask = (n_offs[:, None] == n_offs[None, :]) & n_mask[:, None]
         off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
 
-        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float32)
-        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-
-        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
-        Vt = tl.load(
-            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
-            mask=nn_mask,
-            other=0.0,
-        ).to(tl.float32)
-
-        s_max = tl.max(S, axis=0)
-        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
-        scale_ok = s_max > s_min_c
-        if GAP_EPS < 0.0:
-            t_floor = tl.maximum(RTOL * s_max, s_min_c)
-        elif GAP_EPS == 0.0:
-            t_floor = s_min_c
-        else:
-            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float32)), s_min_c)
-        half_t = 0.5 * t_floor
-
-        hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
-
-        # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
-        s_diff = S[None, :] - S[:, None]
-        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
-
-        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
-        h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
-
-        if HAS_DS:
-            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
-            K = tl.where(diag_mask, dS[:, None], zero_2d)
-        else:
-            K = zero_2d
-
+        # Pass 1 FIRST (before loading Vt/S/dS or building r_diff/r_sum/K to slash peak registers!)
         if HAS_DU:
             C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
             for m0 in range(0, M, BLOCK_M):
@@ -195,7 +156,16 @@ try:
                 C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
             A_skew = C_U - tl.trans(C_U)
         else:
-            A_skew = zero_2d
+            A_skew = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
+
+        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float32)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
+
+        Vt = tl.load(
+            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+            mask=nn_mask,
+            other=0.0,
+        ).to(tl.float32)
 
         if HAS_DVH:
             dVt = tl.load(
@@ -208,9 +178,38 @@ try:
         else:
             B_skew = zero_2d
 
-        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
+        else:
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float32)), s_min_c)
+        half_t = 0.5 * t_floor
+
+        if HAS_DS:
+            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+            K = tl.where(diag_mask, dS[:, None], zero_2d)
+        else:
+            K = zero_2d
+
+        # Factored sum-difference reciprocals (consumed immediately into K so r_diff & r_sum die fast!)
+        s_diff = S[None, :] - S[:, None]
+        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+        K = K + 0.5 * (A_skew + B_skew) * r_diff
+
+        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        K = K + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
+            hs = tl.maximum(tl.abs(S), t_floor)
+            inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
             M_eff = K - C_U * inv_s[None, :]
             W = tl.dot(M_eff, Vt, input_precision="ieee")
             Z = inv_s[:, None] * Vt
@@ -389,9 +388,18 @@ try:
         n_mask = n_offs < N
         nn_mask = n_mask[:, None] & n_mask[None, :]
 
+        # Pass 1 FIRST (before loading S/Vt/V to minimize fp64 register live ranges!)
+        P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            P = tl.dot(tl.trans(U_t), dQ_t, acc=P)
+
         zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
         zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-
         S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
         Vt = tl.load(
             Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
@@ -405,15 +413,6 @@ try:
         scale_ok = s_max > s_min_c
         t_floor = tl.maximum(RTOL * s_max, s_min_c)
         half_t = 0.5 * t_floor
-
-        P = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-        for m0 in range(0, M, BLOCK_M):
-            m_offs = m0 + tl.arange(0, BLOCK_M)
-            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-            mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-            U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            dQ_t = tl.load(dQ_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-            P = tl.dot(tl.trans(U_t), dQ_t, acc=P)
 
         B_mat = tl.dot(P, V)
         half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
@@ -468,44 +467,7 @@ try:
         diag_mask = (n_offs[:, None] == n_offs[None, :]) & n_mask[:, None]
         off_mask = nn_mask & (n_offs[:, None] != n_offs[None, :])
 
-        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
-        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-
-        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
-        Vt = tl.load(
-            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
-            mask=nn_mask,
-            other=0.0,
-        ).to(tl.float64)
-
-        s_max = tl.max(S, axis=0)
-        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
-        scale_ok = s_max > s_min_c
-        if GAP_EPS < 0.0:
-            t_floor = tl.maximum(RTOL * s_max, s_min_c)
-        elif GAP_EPS == 0.0:
-            t_floor = s_min_c
-        else:
-            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float64)), s_min_c)
-        half_t = 0.5 * t_floor
-
-        hs = tl.maximum(tl.abs(S), t_floor)
-        inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
-
-        s_diff = S[None, :] - S[:, None]
-        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
-
-        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
-        h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
-
-        if HAS_DS:
-            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
-            K = tl.where(diag_mask, dS[:, None], zero_2d)
-        else:
-            K = zero_2d
-
+        # Pass 1 FIRST (before loading Vt/S/dS or building r_diff/r_sum/K: saves 4x N*N fp64 live tiles!)
         if HAS_DU:
             C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
             for m0 in range(0, M, BLOCK_M):
@@ -517,7 +479,16 @@ try:
                 C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
             A_skew = C_U - tl.trans(C_U)
         else:
-            A_skew = zero_2d
+            A_skew = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+
+        zero_1d = tl.zeros([BLOCK_N], dtype=tl.float64)
+        zero_2d = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+
+        Vt = tl.load(
+            Vh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+            mask=nn_mask,
+            other=0.0,
+        ).to(tl.float64)
 
         if HAS_DVH:
             dVt = tl.load(
@@ -530,9 +501,38 @@ try:
         else:
             B_skew = zero_2d
 
-        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+        S = tl.load(S_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+        s_max = tl.max(S, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        scale_ok = s_max > s_min_c
+        if GAP_EPS < 0.0:
+            t_floor = tl.maximum(RTOL * s_max, s_min_c)
+        elif GAP_EPS == 0.0:
+            t_floor = s_min_c
+        else:
+            t_floor = tl.maximum(tl.maximum(RTOL * s_max, tl.full([], GAP_EPS, dtype=tl.float64)), s_min_c)
+        half_t = 0.5 * t_floor
+
+        if HAS_DS:
+            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+            K = tl.where(diag_mask, dS[:, None], zero_2d)
+        else:
+            K = zero_2d
+
+        # Consume r_diff and r_sum immediately into K so neither stays live alongside the other!
+        s_diff = S[None, :] - S[:, None]
+        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+        r_diff = tl.where(off_mask & scale_ok, (s_diff / h_diff) / h_diff, zero_2d)
+        K = K + 0.5 * (A_skew + B_skew) * r_diff
+
+        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+        h_sum = tl.maximum(tl.abs(half_sum), half_t)
+        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum / h_sum) / h_sum), zero_2d)
+        K = K + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
+            hs = tl.maximum(tl.abs(S), t_floor)
+            inv_s = tl.where(n_mask & scale_ok, (S / hs) / hs, zero_1d)
             M_eff = K - C_U * inv_s[None, :]
             W = tl.dot(M_eff, Vt)
             Z = inv_s[:, None] * Vt

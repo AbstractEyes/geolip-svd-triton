@@ -314,7 +314,7 @@ def _forward_tall_raw(
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
             if 9 <= N <= 16:
-                if HAS_TRITON_HJACOBI:
+                if B <= 1024 and HAS_TRITON_HJACOBI:
                     res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
                         return res

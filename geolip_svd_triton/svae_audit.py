@@ -1024,6 +1024,41 @@ def _bench_triton_recon_parity_and_speed(
             torch.cuda.synchronize()
         fb_ms = (time.perf_counter() - t0) * 1000.0 / iters
 
+        # CUDA-Graph captured end-to-end PatchSVAE F+B timing on pure-Triton engines (zero cuSOLVER!)
+        cg_fb_ms = -1.0
+        cg_speedup = 0.0
+        if device.type == "cuda" and eng.startswith("triton_"):
+            try:
+                x_static = x_bench.detach().clone()
+                s_cap = torch.cuda.Stream()
+                s_cap.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s_cap):
+                    for _ in range(3):
+                        gm_model.zero_grad(set_to_none=False)
+                        gm_model(x_static)["recon"].pow(2).mean().backward()
+                torch.cuda.current_stream().wait_stream(s_cap)
+                torch.cuda.synchronize()
+
+                g_gm = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_gm):
+                    gm_model.zero_grad(set_to_none=False)
+                    gm_model(x_static)["recon"].pow(2).mean().backward()
+                torch.cuda.synchronize()
+                for _ in range(warmup):
+                    g_gm.replay()
+                torch.cuda.synchronize()
+                t0_cg = time.perf_counter()
+                cg_iters = max(iters, 15)
+                for _ in range(cg_iters):
+                    g_gm.replay()
+                torch.cuda.synchronize()
+                cg_fb_ms = (time.perf_counter() - t0_cg) * 1000.0 / cg_iters
+                cg_speedup = timings_fb["torch_svd_fp64"] / max(cg_fb_ms, 1e-6)
+                del g_gm, x_static
+            except Exception:
+                cg_fb_ms = -1.0
+                cg_speedup = 0.0
+
         timings_fwd[eng] = fwd_ms
         timings_fb[eng] = fb_ms
         rows.append(
@@ -1032,6 +1067,8 @@ def _bench_triton_recon_parity_and_speed(
                 "fwd_ms": round(fwd_ms, 2),
                 "fb_ms": round(fb_ms, 2),
                 "fb_speedup": round(timings_fb["torch_svd_fp64"] / max(fb_ms, 1e-6), 2),
+                "cg_fb_ms": round(cg_fb_ms, 2) if cg_fb_ms > 0 else None,
+                "cg_speedup": round(cg_speedup, 2) if cg_fb_ms > 0 else None,
                 "psnr_s05": m05["psnr_db"],
                 "dPSNR_s05": round(d_psnr05, 5),
                 "ssim_s05": m05["ssim"],
