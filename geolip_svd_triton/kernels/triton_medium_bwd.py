@@ -40,6 +40,20 @@ try:
     import triton.language as tl
 
     @triton.jit
+    def _rcp_fp64_fast(x):
+        """Exponent-normalized SIMD fp64 reciprocal 1/x (x > 0): fp32 SFU rcp + 2 NR steps (<3.3e-16 across [1e-250, 1e+250])."""
+        bits = x.to(tl.int64, bitcast=True)
+        exp_mask = tl.full([], 0x7FF0000000000000, dtype=tl.int64)
+        bias = tl.full([], 0x3FF0000000000000, dtype=tl.int64)
+        exp = bits & exp_mask
+        x_norm = (bits - exp + bias).to(tl.float64, bitcast=True)
+        y = (tl.full([], 1.0, dtype=tl.float32) / x_norm.to(tl.float32)).to(tl.float64)
+        two = tl.full([], 2.0, dtype=tl.float64)
+        y = y * (two - x_norm * y)
+        y = y * (two - x_norm * y)
+        return (y.to(tl.int64, bitcast=True) - exp + bias).to(tl.float64, bitcast=True)
+
+    @triton.jit
     def _tiled_polar_bwd_fp32_kernel(
         U_ptr,
         S_ptr,
@@ -206,28 +220,23 @@ try:
             K = zero_2d
 
         if HAS_DU or HAS_DVH:
-            # Sequential K accumulation: r_diff dies BEFORE r_sum is computed (-1 live 2D tile, zero precision loss!)
+            # Parallel ILP in fp32 (both 2D tiles fit in registers without spilling; hides division latency!)
             s_diff = S[None, :] - S[:, None]
             h_diff = tl.maximum(tl.abs(s_diff), t_floor)
             inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
-            if HAS_DU and HAS_DVH:
-                K = K + 0.5 * (A_skew + B_skew) * r_diff
-            elif HAS_DU:
-                K = K + 0.5 * A_skew * r_diff
-            else:
-                K = K + 0.5 * B_skew * r_diff
 
             half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
             h_sum = tl.maximum(tl.abs(half_sum), half_t)
             inv_hsum = 1.0 / h_sum
             r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
+
             if HAS_DU and HAS_DVH:
-                K = K + 0.5 * (A_skew - B_skew) * r_sum
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
             elif HAS_DU:
-                K = K + 0.5 * A_skew * r_sum
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
             else:
-                K = K - 0.5 * B_skew * r_sum
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in MMA accumulator layout; avoids per-tile dot_op stall!)
@@ -409,6 +418,7 @@ try:
         BLOCK_N: tl.constexpr,
         RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
+        USE_FAST_RCP: tl.constexpr = True,
     ):
         """Single-kernel IEEE-FP64 DMMA scale-invariant Polar backward for tall (B, M, N), N in 2..32."""
         bid = tl.program_id(0).to(tl.int64)
@@ -449,11 +459,17 @@ try:
         B_mat = tl.dot(P, V)
         half_sum = 0.5 * S[:, None] + 0.5 * S[None, :]
         h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        inv_hsum = 1.0 / h_sum
+        if USE_FAST_RCP:
+            inv_hsum = _rcp_fp64_fast(h_sum)
+        else:
+            inv_hsum = 1.0 / h_sum
         r_sum = tl.where(nn_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
         K_pol = (B_mat - tl.trans(B_mat)) * r_sum
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_hs = 1.0 / hs
+        if USE_FAST_RCP:
+            inv_hs = _rcp_fp64_fast(hs)
+        else:
+            inv_hs = 1.0 / hs
         inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
         M_pol = K_pol - B_mat * inv_s[None, :]
         W_pol = tl.dot(M_pol, Vt)
@@ -488,6 +504,7 @@ try:
         GAP_EPS: tl.constexpr,
         RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
+        USE_FAST_RCP: tl.constexpr = True,
     ):
         """Single-kernel IEEE-FP64 DMMA factored sum-difference thin-SVD backward for tall (B, M, N), N in 2..32."""
         bid = tl.program_id(0).to(tl.int64)
@@ -551,7 +568,10 @@ try:
         half_t = 0.5 * t_floor
 
         hs = tl.maximum(tl.abs(S), t_floor)
-        inv_hs = 1.0 / hs
+        if USE_FAST_RCP:
+            inv_hs = _rcp_fp64_fast(hs)
+        else:
+            inv_hs = 1.0 / hs
         inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
         if HAS_DS:
@@ -563,7 +583,10 @@ try:
             # Sequential K accumulation: r_diff dies BEFORE r_sum is computed (-1 live 2D fp64 tile!)
             s_diff = S[None, :] - S[:, None]
             h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-            inv_hd = 1.0 / h_diff
+            if USE_FAST_RCP:
+                inv_hd = _rcp_fp64_fast(h_diff)
+            else:
+                inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
             if HAS_DU and HAS_DVH:
                 K = K + 0.5 * (A_skew + B_skew) * r_diff
@@ -574,7 +597,10 @@ try:
 
             half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
             h_sum = tl.maximum(tl.abs(half_sum), half_t)
-            inv_hsum = 1.0 / h_sum
+            if USE_FAST_RCP:
+                inv_hsum = _rcp_fp64_fast(h_sum)
+            else:
+                inv_hsum = 1.0 / h_sum
             r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
             if HAS_DU and HAS_DVH:
                 K = K + 0.5 * (A_skew - B_skew) * r_sum
@@ -626,6 +652,7 @@ def triton_medium_polar_bwd(
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
     num_stages: Optional[int] = None,
+    use_fast_rcp: Optional[bool] = None,
 ) -> Tensor:
     """Fused Triton Polar backward for tall (B, M, N), N in 2..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
     global _FP64_TILED_DOT_OK
@@ -676,6 +703,7 @@ def triton_medium_polar_bwd(
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
+            fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_polar_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
@@ -688,6 +716,7 @@ def triton_medium_polar_bwd(
                 BLOCK_N=block_n,
                 RTOL=default_rtol,
                 S_MIN=s_abs_min,
+                USE_FAST_RCP=fast_rcp,
                 num_warps=n_warps,
                 **stage_kw,
             )
@@ -746,6 +775,7 @@ def triton_medium_svd_bwd(
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
     num_stages: Optional[int] = None,
+    use_fast_rcp: Optional[bool] = None,
 ) -> Tensor:
     """Fused Triton thin-SVD backward for tall (B, M, N), N in 2..64 (factored sum-difference VJP)."""
     global _FP64_TILED_DOT_OK
@@ -810,6 +840,7 @@ def triton_medium_svd_bwd(
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = 32 if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
+            fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_svd_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
@@ -828,6 +859,7 @@ def triton_medium_svd_bwd(
                 GAP_EPS=eff_gap,
                 RTOL=default_rtol,
                 S_MIN=s_abs_min,
+                USE_FAST_RCP=fast_rcp,
                 num_warps=n_warps,
                 **stage_kw,
             )
