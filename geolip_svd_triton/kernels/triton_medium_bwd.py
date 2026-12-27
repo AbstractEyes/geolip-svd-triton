@@ -701,7 +701,7 @@ def triton_medium_polar_bwd(
             dQ_c = dQ.contiguous()
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
-            eff_block_m = 32 if block_m_override is None else int(block_m_override)
+            eff_block_m = (64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
             # Wave 45/46 boost-locked CUDAGraph proof: _rcp_fp64_fast wins at BOTH B=512 (-2.5..-7.7us) and B=2048 (-6.3us -> sub-1ms Fresnel_base!)
             fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
@@ -839,7 +839,7 @@ def triton_medium_svd_bwd(
             dVh_c = dVh.contiguous() if has_dvh else Vh_c
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
-            eff_block_m = 32 if block_m_override is None else int(block_m_override)
+            eff_block_m = (64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override)
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
             fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_svd_bwd_fp64_kernel[(B,)](

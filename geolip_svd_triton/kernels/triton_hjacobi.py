@@ -3341,7 +3341,8 @@ def triton_hjacobi8_svd_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
-        st32 = 2 if num_stages is None else int(num_stages)
+        # Wave 47 same-clock proof: num_stages=3 wins -9.9us (-8.9%, 0.1011 vs 0.1110ms) on Depth8_D8 fp32!
+        st32 = 3 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
@@ -3359,8 +3360,8 @@ def triton_hjacobi8_svd_fwd(
     sw = 11 if max_sweeps is None else int(max_sweeps)
     bm = 16
     try:
-        # Wave 45 same-clock proof: 1-NR r_approx + exact 2-NR inv_norm(den^2+g^2) (mode 2) hits 165.7us fwd / 196.2us F+B Depth8_D8 fp64!
-        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
+        # Wave 47 same-clock proof: 0-NR (mode 3) wins -2.1us (0.1425 vs 0.1446ms) on Depth8_D8 fp64 at 3.44e-15!
+        ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi8_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **extra_kw,
@@ -3406,7 +3407,7 @@ def triton_hjacobi8_polar_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
-        st32 = 2 if num_stages is None else int(num_stages)
+        st32 = 3 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
@@ -3424,7 +3425,7 @@ def triton_hjacobi8_polar_fwd(
     sw = 11 if max_sweeps is None else int(max_sweeps)
     bm = 16
     try:
-        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
+        ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi8_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **extra_kw,
@@ -3500,14 +3501,13 @@ def triton_hjacobi16_svd_fwd(
                 _HJ16_OK[torch.float32] = False
             return None
 
-    # Wave 46 same-clock breakthrough: 0-NR r_approx + exact 2-NR inv_norm(den^2+g^2) (mode 3) beats BOTH nw=1 (-12.4us -> 0.6856ms)
-    # and nw=2 (-3.8us -> 0.2459ms, staying under Ampere's 128-reg/thread cliff!) at 3.55e-15..4.00e-15!
+    # Wave 46/47 proof: 0-NR (mode 3) wins across D=16 nw=1 & nw=2; fp32-IO B>1024 wins -5.8us with num_stages=2 (0.6427ms)!
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
-    extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
+    extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if (A.dtype != torch.float64 and B > 1024) else {})
     try:
         _hjacobi16_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
@@ -3584,7 +3584,7 @@ def triton_hjacobi16_polar_fwd(
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
-    extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
+    extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if (A.dtype != torch.float64 and B > 1024) else {})
     try:
         _hjacobi16_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
@@ -3635,7 +3635,8 @@ def triton_hjacobi32_svd_fwd(
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
         bm32 = 32 if block_m_override is None else int(block_m_override)
-        st32 = 2 if num_stages is None else int(num_stages)
+        # Wave 47 same-clock proof: num_stages=1 wins -15.0us (-2.6%, 0.5623 vs 0.5773ms) on Depth32_D32 fp32 while N<=24 prefers s=2!
+        st32 = (1 if N > 24 else 2) if num_stages is None else int(num_stages)
         ufast32 = False if use_fast_rsqrt is None else bool(use_fast_rsqrt)
         try:
             _hjacobi32_svd_fp32_kernel[(B,)](
@@ -3653,9 +3654,10 @@ def triton_hjacobi32_svd_fwd(
 
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
-    bm64 = 32 if block_m_override is None else int(block_m_override)
+    # Wave 47 same-clock proof: bm=64 wins -11.5us (1.2340 vs 1.2455ms) on Depth32_D32 fp64 while N<=24 prefers bm=32!
+    bm64 = (64 if N > 24 else 32) if block_m_override is None else int(block_m_override)
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
-    # Wave 46 same-clock breakthrough: 0-NR (mode 3) wins -109.7us (-9.2%) on D24 & -80.8us (-6.3%) on D32 at 4.11e-15..5.00e-15!
+    # Wave 46/47 proof: 0-NR (mode 3) wins -108.0us on D24 (1.0922ms!) & -41.8us on D32 (1.2328ms!) at 4.11e-15..5.00e-15!
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     # Wave 44 same-clock proof: num_stages=2 wins -22.7us on Depth32_D32 fp64 (N=32) while N<=24 prefers default!
     st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
@@ -3704,7 +3706,7 @@ def triton_hjacobi32_polar_fwd(
     if compute_dtype == torch.float32:
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
-        st32 = 2 if num_stages is None else int(num_stages)
+        st32 = (1 if N > 24 else 2) if num_stages is None else int(num_stages)
         try:
             _hjacobi32_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
@@ -3721,13 +3723,14 @@ def triton_hjacobi32_polar_fwd(
 
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
+    bm64 = 64 if N > 24 else 32
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
     try:
         _hjacobi32_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
-            BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **st64_kw,
+            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **st64_kw,
         )
         if is_default:
             _HJ32_OK[torch.float64] = True
