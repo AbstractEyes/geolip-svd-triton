@@ -50,6 +50,80 @@ def _mat(prefix: str, r: int, c: int) -> str:
     return f"{prefix}{r}_{c}"
 
 
+def _emit_load_cols(
+    indent: str,
+    ptr: str,
+    base: str,
+    row_var: str,
+    mask_var: str,
+    n: int,
+    prefix: str,
+    suffix: str = "",
+    scale_expr: str = "",
+) -> List[str]:
+    """Emit coalesced 2D LDG.128 load + zero-permute binary tl.split for N in {2,4,8}, else strided 1D loads."""
+    sc = f" * {scale_expr}" if scale_expr else ""
+    if n == 2:
+        return [
+            f"{indent}_c2 = tl.arange(0, 2); _m2 = ({row_var}[:, None] < M) & (_c2[None, :] < 2)",
+            f"{indent}_t2 = tl.load({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE){sc}",
+            f"{indent}{prefix}0{suffix}, {prefix}1{suffix} = tl.split(_t2)",
+        ]
+    if n == 4:
+        return [
+            f"{indent}_c4 = tl.arange(0, 4); _m4 = ({row_var}[:, None] < M) & (_c4[None, :] < 4)",
+            f"{indent}_t4 = tl.load({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE){sc}",
+            f"{indent}_e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))",
+            f"{indent}{prefix}0{suffix}, {prefix}2{suffix} = tl.split(_e4); {prefix}1{suffix}, {prefix}3{suffix} = tl.split(_o4)",
+        ]
+    if n == 8:
+        return [
+            f"{indent}_c8 = tl.arange(0, 8); _m8 = ({row_var}[:, None] < M) & (_c8[None, :] < 8)",
+            f"{indent}_t8 = tl.load({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _c8[None, :], mask=_m8, other=0.0).to(DTYPE){sc}",
+            f"{indent}_e8, _o8 = tl.split(tl.reshape(_t8, (BLOCK_M, 4, 2)))",
+            f"{indent}_ee8, _eo8 = tl.split(tl.reshape(_e8, (BLOCK_M, 2, 2))); _oe8, _oo8 = tl.split(tl.reshape(_o8, (BLOCK_M, 2, 2)))",
+            f"{indent}{prefix}0{suffix}, {prefix}4{suffix} = tl.split(_ee8); {prefix}2{suffix}, {prefix}6{suffix} = tl.split(_eo8)",
+            f"{indent}{prefix}1{suffix}, {prefix}5{suffix} = tl.split(_oe8); {prefix}3{suffix}, {prefix}7{suffix} = tl.split(_oo8)",
+        ]
+    return [
+        f"{indent}{prefix}{k}{suffix} = tl.load({ptr} + {base} + {row_var}.to(tl.int64) * {n} + {k}, mask={mask_var}, other=0.0).to(DTYPE){sc}"
+        for k in range(n)
+    ]
+
+
+def _emit_store_cols(
+    indent: str,
+    ptr: str,
+    base: str,
+    row_var: str,
+    mask_var: str,
+    n: int,
+    prefix: str,
+) -> List[str]:
+    """Emit zero-permute binary tl.join + coalesced 2D STG.128 store for N in {2,4,8}, else strided 1D stores."""
+    if n == 2:
+        return [
+            f"{indent}_sc2 = tl.arange(0, 2); _sm2 = ({row_var}[:, None] < M) & (_sc2[None, :] < 2)",
+            f"{indent}tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join({prefix}0, {prefix}1).to({ptr}.dtype.element_ty), mask=_sm2)",
+        ]
+    if n == 4:
+        return [
+            f"{indent}_sc4 = tl.arange(0, 4); _sm4 = ({row_var}[:, None] < M) & (_sc4[None, :] < 4)",
+            f"{indent}_st4 = tl.reshape(tl.join(tl.join({prefix}0, {prefix}2), tl.join({prefix}1, {prefix}3)), (BLOCK_M, 4))",
+            f"{indent}tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to({ptr}.dtype.element_ty), mask=_sm4)",
+        ]
+    if n == 8:
+        return [
+            f"{indent}_sc8 = tl.arange(0, 8); _sm8 = ({row_var}[:, None] < M) & (_sc8[None, :] < 8)",
+            f"{indent}_st8 = tl.reshape(tl.join(tl.reshape(tl.join(tl.join({prefix}0, {prefix}4), tl.join({prefix}2, {prefix}6)), (BLOCK_M, 4)), tl.reshape(tl.join(tl.join({prefix}1, {prefix}5), tl.join({prefix}3, {prefix}7)), (BLOCK_M, 4))), (BLOCK_M, 8))",
+            f"{indent}tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _sc8[None, :], _st8.to({ptr}.dtype.element_ty), mask=_sm8)",
+        ]
+    return [
+        f"{indent}tl.store({ptr} + {base} + {row_var}.to(tl.int64) * {n} + {r}, {prefix}{r}.to({ptr}.dtype.element_ty), mask={mask_var})"
+        for r in range(n)
+    ]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Forward Thin-SVD Kernels (N = 2..8)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -291,11 +365,9 @@ def emit_svd_bwd_kernel(n: int) -> str:
         lines.append(I2 + "; ".join(f"{_mat('cu', i, j)} = tl.zeros([], dtype=DTYPE)" for j in range(n)))
     lines.append(f"{I2}if SINGLE_PASS:")
     lines.append(f"{I3}sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M")
-    for k in range(n):
-        lines.append(f"{I3}u{k}_sp = tl.load(U_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    lines += _emit_load_cols(I3, "U_ptr", "base", "sp_offs", "sp_mask", n, "u", "_sp")
     lines.append(f"{I3}if HAS_DU:")
-    for k in range(n):
-        lines.append(f"{I4}du{k}_sp = tl.load(dU_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    lines += _emit_load_cols(I4, "dU_ptr", "base", "sp_offs", "sp_mask", n, "du", "_sp")
     for i in range(n):
         lines.append(
             I4 + "; ".join(f"{_mat('cu', i, j)} = tl.sum(u{i}_sp * du{j}_sp)" for j in range(n))
@@ -306,13 +378,8 @@ def emit_svd_bwd_kernel(n: int) -> str:
         f"{I4}for block_start in range(0, M, BLOCK_M):",
         f"{I4}    offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
-    for k in range(n):
-        lines.append(
-            f"{I4}    u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
-        lines.append(
-            f"{I4}    du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
+    lines += _emit_load_cols(I4 + "    ", "U_ptr", "base", "row_idx", "mask", n, "u")
+    lines += _emit_load_cols(I4 + "    ", "dU_ptr", "base", "row_idx", "mask", n, "du")
     for i in range(n):
         lines.append(
             f"{I4}    " + "; ".join(f"{_mat('cu', i, j)} += tl.sum(u{i} * du{j})" for j in range(n))
@@ -358,36 +425,30 @@ def emit_svd_bwd_kernel(n: int) -> str:
         u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
         du_part = " + ".join(f"du{j}_sp * {_mat('z', j, r)}" for j in range(n))
         lines.append(f"{I4}da{r} = ({u_part}) + ({du_part})")
-        lines.append(f"{I4}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines += _emit_store_cols(I4, "dA_ptr", "base", "sp_offs", "sp_mask", n, "da")
     lines.append(f"{I3}else:")
     for r in range(n):
         u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
         lines.append(f"{I4}da{r} = {u_part}")
-        lines.append(f"{I4}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines += _emit_store_cols(I4, "dA_ptr", "base", "sp_offs", "sp_mask", n, "da")
     lines += [
         f"{I2}else:",
         f"{I3}for block_start in range(0, M, BLOCK_M):",
         f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
-    for k in range(n):
-        lines.append(
-            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
+    lines += _emit_load_cols(I4, "U_ptr", "base", "row_idx", "mask", n, "u")
     lines.append(f"{I4}if HAS_DU:")
-    for k in range(n):
-        lines.append(
-            f"{I4}    du{k} = tl.load(dU_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
+    lines += _emit_load_cols(I4 + "    ", "dU_ptr", "base", "row_idx", "mask", n, "du")
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
         du_part = " + ".join(f"du{j} * {_mat('z', j, r)}" for j in range(n))
         lines.append(f"{I4}    da{r} = ({u_part}) + ({du_part})")
-        lines.append(f"{I4}    tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+    lines += _emit_store_cols(I4 + "    ", "dA_ptr", "base", "row_idx", "mask", n, "da")
     lines.append(f"{I4}else:")
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
         lines.append(f"{I4}    da{r} = {u_part}")
-        lines.append(f"{I4}    tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+    lines += _emit_store_cols(I4 + "    ", "dA_ptr", "base", "row_idx", "mask", n, "da")
 
     return "\n".join(lines)
 
@@ -431,9 +492,8 @@ def emit_polar_bwd_kernel(n: int) -> str:
         lines.append(I2 + "; ".join(f"{_mat('p', i, j)} = tl.zeros([], dtype=DTYPE)" for j in range(n)))
     lines.append(f"{I2}if SINGLE_PASS:")
     lines.append(f"{I3}sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M")
-    for k in range(n):
-        lines.append(f"{I3}u{k}_sp = tl.load(U_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
-        lines.append(f"{I3}dq{k}_sp = tl.load(dQ_ptr + base + sp_offs * {n} + {k}, mask=sp_mask, other=0.0).to(DTYPE)")
+    lines += _emit_load_cols(I3, "U_ptr", "base", "sp_offs", "sp_mask", n, "u", "_sp")
+    lines += _emit_load_cols(I3, "dQ_ptr", "base", "sp_offs", "sp_mask", n, "dq", "_sp")
     for i in range(n):
         lines.append(I3 + "; ".join(f"{_mat('p', i, j)} = tl.sum(u{i}_sp * dq{j}_sp)" for j in range(n)))
     lines += [
@@ -441,13 +501,8 @@ def emit_polar_bwd_kernel(n: int) -> str:
         f"{I3}for block_start in range(0, M, BLOCK_M):",
         f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
-    for k in range(n):
-        lines.append(
-            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
-        lines.append(
-            f"{I4}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
+    lines += _emit_load_cols(I4, "U_ptr", "base", "row_idx", "mask", n, "u")
+    lines += _emit_load_cols(I4, "dQ_ptr", "base", "row_idx", "mask", n, "dq")
     for i in range(n):
         lines.append(I4 + "; ".join(f"{_mat('p', i, j)} += tl.sum(u{i} * dq{j})" for j in range(n)))
 
@@ -489,24 +544,19 @@ def emit_polar_bwd_kernel(n: int) -> str:
         u_part = " + ".join(f"u{i}_sp * {_mat('w', i, r)}" for i in range(n))
         dq_part = " + ".join(f"dq{c}_sp * {_mat('z', c, r)}" for c in range(n))
         lines.append(f"{I3}da{r} = ({u_part}) + ({dq_part})")
-        lines.append(f"{I3}tl.store(dA_ptr + base + sp_offs * {n} + {r}, da{r}, mask=sp_mask)")
+    lines += _emit_store_cols(I3, "dA_ptr", "base", "sp_offs", "sp_mask", n, "da")
     lines += [
         f"{I2}else:",
         f"{I3}for block_start in range(0, M, BLOCK_M):",
         f"{I4}offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M",
     ]
-    for k in range(n):
-        lines.append(
-            f"{I4}u{k} = tl.load(U_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
-        lines.append(
-            f"{I4}dq{k} = tl.load(dQ_ptr + base + row_idx * {n} + {k}, mask=mask, other=0.0).to(DTYPE)"
-        )
+    lines += _emit_load_cols(I4, "U_ptr", "base", "row_idx", "mask", n, "u")
+    lines += _emit_load_cols(I4, "dQ_ptr", "base", "row_idx", "mask", n, "dq")
     for r in range(n):
         u_part = " + ".join(f"u{i} * {_mat('w', i, r)}" for i in range(n))
         dq_part = " + ".join(f"dq{c} * {_mat('z', c, r)}" for c in range(n))
         lines.append(f"{I4}da{r} = ({u_part}) + ({dq_part})")
-        lines.append(f"{I4}tl.store(dA_ptr + base + row_idx * {n} + {r}, da{r}, mask=mask)")
+    lines += _emit_store_cols(I4, "dA_ptr", "base", "row_idx", "mask", n, "da")
 
     return "\n".join(lines)
 

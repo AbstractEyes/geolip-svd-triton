@@ -366,3 +366,57 @@ def test_wide_layout_batched_parity():
     assert all(torch.isfinite(p).all() for p in model.parameters())
 
 
+def test_polar_express_top_notch_parity():
+    """Fused zero-ripple top-notch (I - c2*G_hat - c4*G_hat^2) @ Q_polar matches exact SVD filter on tall & wide."""
+    from geolip_svd_triton.dispatch import polar_express_polar
+    from geolip_svd_triton.optim.svd_optim import compute_spectral_direction_batched
+
+    torch.manual_seed(123)
+    for shape in [(2, 32, 16), (2, 16, 32), (2, 24, 24)]:
+        X = torch.randn(shape, dtype=torch.float32) * 1e-3
+        # Exact SVD reference under Schatten-8 * 1.01 scaling
+        U, S, Vh = torch.linalg.svd(X.double(), full_matrices=False)
+        s8 = S.pow(8).sum(dim=-1, keepdim=True).pow(1.0 / 8.0) * 1.01
+        s_hat = S / s8
+        for c2, c4 in [(0.0, 0.30), (0.35, 0.0), (0.0, -0.25), (0.20, 0.15)]:
+            filt = 1.0 - c2 * s_hat.pow(2) - c4 * s_hat.pow(4)
+            ref = (U * filt.unsqueeze(1)) @ Vh
+            out = polar_express_polar(
+                X,
+                steps=6,
+                lower_bound=1e-3,
+                compute_dtype=torch.float32,
+                schatten8_norm=True,
+                notch_c2=c2,
+                notch_c4=c4,
+            ).double()
+            cos = (out * ref).sum(dim=(-2, -1)) / (
+                out.flatten(1).norm(dim=1) * ref.flatten(1).norm(dim=1)
+            )
+            assert cos.min().item() > 0.9999, f"Notch parity mismatch shape={shape} c2={c2} c4={c4}: cos={cos.min().item():.6f}"
+
+    # Verify wide/tall transpose parity + ArmSpec/SVDTextOptimizer plumbing
+    X_tall = torch.randn(2, 24, 12, dtype=torch.float32)
+    X_wide = X_tall.transpose(1, 2).contiguous()
+    out_t = compute_spectral_direction_batched(
+        X_tall, mode="polar_express", ns_steps=6, polar_lower_bound=1e-3, notch_c4=0.30, compute_dtype="fp32", rms_normalize=True
+    )
+    out_w = compute_spectral_direction_batched(
+        X_wide, mode="polar_express", ns_steps=6, polar_lower_bound=1e-3, notch_c4=0.30, compute_dtype="fp32", rms_normalize=True
+    )
+    assert (out_w - out_t.transpose(1, 2)).abs().max().item() < 1e-4
+
+    model = build_text_lm("tiny_cpu", seed=45, max_seq_len=32)
+    opt = SVDTextOptimizer.from_model(
+        model, mode="polar_express", lr=3e-3, ns_steps=6, polar_lower_bound=1e-3, notch_c4=0.30, schatten8_norm=True
+    )
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    opt.zero_grad(set_to_none=True)
+    _, loss = model(x, targets=y)
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+
+
+

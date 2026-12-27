@@ -807,9 +807,13 @@ def run_svae_integration_benchmark(
                     g.replay()
                     torch.cuda.synchronize()
                     cg_finite = bool(A_static.grad is not None and torch.isfinite(A_static.grad).all().item())
-                    # Ramp GPU out of post-cleanup 1095 MHz base clock into P0 boost (~1410 MHz) for apples-to-apples timing
+                    # Snap A100 out of 1095 MHz base clock into 1410 MHz P0 boost before timing sub-ms graphs
+                    _w = torch.randn((2048, 2048), device=device, dtype=torch.float32)
+                    for _ in range(12):
+                        _w = torch.mm(_w, _w)
+                    del _w
                     t_ramp = time.perf_counter()
-                    while time.perf_counter() - t_ramp < 0.06:
+                    while time.perf_counter() - t_ramp < 0.04:
                         for _ in range(8):
                             g.replay()
                         torch.cuda.synchronize()

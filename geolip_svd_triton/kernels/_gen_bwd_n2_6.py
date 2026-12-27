@@ -69,21 +69,25 @@ try:
         cu1_0 = tl.zeros([], dtype=DTYPE); cu1_1 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            _c2 = tl.arange(0, 2); _m2 = (sp_offs[:, None] < M) & (_c2[None, :] < 2)
+            _t2 = tl.load(U_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+            u0_sp, u1_sp = tl.split(_t2)
             if HAS_DU:
-                du0_sp = tl.load(dU_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-                du1_sp = tl.load(dU_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                _c2 = tl.arange(0, 2); _m2 = (sp_offs[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(dU_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                du0_sp, du1_sp = tl.split(_t2)
                 cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp)
                 cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp)
         else:
             if HAS_DU:
                 for block_start in range(0, M, BLOCK_M):
                     offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                    u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                    u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                    _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                    _t2 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                    u0, u1 = tl.split(_t2)
+                    _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                    _t2 = tl.load(dU_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                    du0, du1 = tl.split(_t2)
                     cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1)
                     cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1)
         # Upper-triangle factored sum-difference VJP (4x fewer divisions; exact 1/(s_j+s_i) at ties).
@@ -108,31 +112,33 @@ try:
         if SINGLE_PASS:
             if HAS_DU:
                 da0 = (u0_sp * w0_0 + u1_sp * w1_0) + (du0_sp * z0_0 + du1_sp * z1_0)
-                tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
                 da1 = (u0_sp * w0_1 + u1_sp * w1_1) + (du0_sp * z0_1 + du1_sp * z1_1)
-                tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
+                _sc2 = tl.arange(0, 2); _sm2 = (sp_offs[:, None] < M) & (_sc2[None, :] < 2)
+                tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
             else:
                 da0 = u0_sp * w0_0 + u1_sp * w1_0
-                tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
                 da1 = u0_sp * w0_1 + u1_sp * w1_1
-                tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
+                _sc2 = tl.arange(0, 2); _sm2 = (sp_offs[:, None] < M) & (_sc2[None, :] < 2)
+                tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                u0, u1 = tl.split(_t2)
                 if HAS_DU:
-                    du0 = tl.load(dU_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                    _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                    _t2 = tl.load(dU_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                    du0, du1 = tl.split(_t2)
                     da0 = (u0 * w0_0 + u1 * w1_0) + (du0 * z0_0 + du1 * z1_0)
-                    tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
                     da1 = (u0 * w0_1 + u1 * w1_1) + (du0 * z0_1 + du1 * z1_1)
-                    tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                    _sc2 = tl.arange(0, 2); _sm2 = (row_idx[:, None] < M) & (_sc2[None, :] < 2)
+                    tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
                 else:
                     da0 = u0 * w0_0 + u1 * w1_0
-                    tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
                     da1 = u0 * w0_1 + u1 * w1_1
-                    tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                    _sc2 = tl.arange(0, 2); _sm2 = (row_idx[:, None] < M) & (_sc2[None, :] < 2)
+                    tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
 
     @triton.jit
     def _polar2_bwd_kernel(
@@ -162,19 +168,23 @@ try:
         p1_0 = tl.zeros([], dtype=DTYPE); p1_1 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 2 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 2 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            _c2 = tl.arange(0, 2); _m2 = (sp_offs[:, None] < M) & (_c2[None, :] < 2)
+            _t2 = tl.load(U_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+            u0_sp, u1_sp = tl.split(_t2)
+            _c2 = tl.arange(0, 2); _m2 = (sp_offs[:, None] < M) & (_c2[None, :] < 2)
+            _t2 = tl.load(dQ_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+            dq0_sp, dq1_sp = tl.split(_t2)
             p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp)
             p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                u0, u1 = tl.split(_t2)
+                _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(dQ_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                dq0, dq1 = tl.split(_t2)
                 p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1)
                 p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1)
         # B = P @ V = U^T @ dQ @ V.
@@ -201,20 +211,22 @@ try:
         # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
         if SINGLE_PASS:
             da0 = (u0_sp * w0_0 + u1_sp * w1_0) + (dq0_sp * z0_0 + dq1_sp * z1_0)
-            tl.store(dA_ptr + base + sp_offs * 2 + 0, da0, mask=sp_mask)
             da1 = (u0_sp * w0_1 + u1_sp * w1_1) + (dq0_sp * z0_1 + dq1_sp * z1_1)
-            tl.store(dA_ptr + base + sp_offs * 2 + 1, da1, mask=sp_mask)
+            _sc2 = tl.arange(0, 2); _sm2 = (sp_offs[:, None] < M) & (_sc2[None, :] < 2)
+            tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 2 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 2 + 1, mask=mask, other=0.0).to(DTYPE)
+                _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                u0, u1 = tl.split(_t2)
+                _c2 = tl.arange(0, 2); _m2 = (row_idx[:, None] < M) & (_c2[None, :] < 2)
+                _t2 = tl.load(dQ_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _c2[None, :], mask=_m2, other=0.0).to(DTYPE)
+                dq0, dq1 = tl.split(_t2)
                 da0 = (u0 * w0_0 + u1 * w1_0) + (dq0 * z0_0 + dq1 * z1_0)
-                tl.store(dA_ptr + base + row_idx * 2 + 0, da0, mask=mask)
                 da1 = (u0 * w0_1 + u1 * w1_1) + (dq0 * z0_1 + dq1 * z1_1)
-                tl.store(dA_ptr + base + row_idx * 2 + 1, da1, mask=mask)
+                _sc2 = tl.arange(0, 2); _sm2 = (row_idx[:, None] < M) & (_sc2[None, :] < 2)
+                tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 2 + _sc2[None, :], tl.join(da0, da1).to(dA_ptr.dtype.element_ty), mask=_sm2)
 
     @triton.jit
     def _svd3_bwd_kernel(
@@ -283,13 +295,13 @@ try:
         cu2_0 = tl.zeros([], dtype=DTYPE); cu2_1 = tl.zeros([], dtype=DTYPE); cu2_2 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
             if HAS_DU:
-                du0_sp = tl.load(dU_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-                du1_sp = tl.load(dU_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-                du2_sp = tl.load(dU_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du0_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
                 cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp)
                 cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp)
                 cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp)
@@ -297,12 +309,12 @@ try:
             if HAS_DU:
                 for block_start in range(0, M, BLOCK_M):
                     offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                    u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                    u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                    u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
                     cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2)
                     cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2)
                     cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2)
@@ -351,41 +363,41 @@ try:
         if SINGLE_PASS:
             if HAS_DU:
                 da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0)
-                tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
                 da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1)
-                tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
                 da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2)
-                tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
             else:
                 da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0
-                tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
                 da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1
-                tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
                 da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2
-                tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
                 if HAS_DU:
-                    du0 = tl.load(dU_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
                     da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0)
-                    tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
                     da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1)
-                    tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
                     da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2)
-                    tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
                 else:
                     da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0
-                    tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
                     da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1
-                    tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
                     da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2
-                    tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _polar3_bwd_kernel(
@@ -423,24 +435,24 @@ try:
         p2_0 = tl.zeros([], dtype=DTYPE); p2_1 = tl.zeros([], dtype=DTYPE); p2_2 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 3 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 3 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 3 + 2, mask=sp_mask, other=0.0).to(DTYPE)
             p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp)
             p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp)
             p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
                 p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2)
                 p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2)
                 p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2)
@@ -492,26 +504,26 @@ try:
         # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
         if SINGLE_PASS:
             da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0)
-            tl.store(dA_ptr + base + sp_offs * 3 + 0, da0, mask=sp_mask)
             da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1)
-            tl.store(dA_ptr + base + sp_offs * 3 + 1, da1, mask=sp_mask)
             da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2)
-            tl.store(dA_ptr + base + sp_offs * 3 + 2, da2, mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 3 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 3 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 3 + 2, mask=mask, other=0.0).to(DTYPE)
                 da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0)
-                tl.store(dA_ptr + base + row_idx * 3 + 0, da0, mask=mask)
                 da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1)
-                tl.store(dA_ptr + base + row_idx * 3 + 1, da1, mask=mask)
                 da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2)
-                tl.store(dA_ptr + base + row_idx * 3 + 2, da2, mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 3 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _svd4_bwd_kernel(
@@ -605,15 +617,15 @@ try:
         cu3_0 = tl.zeros([], dtype=DTYPE); cu3_1 = tl.zeros([], dtype=DTYPE); cu3_2 = tl.zeros([], dtype=DTYPE); cu3_3 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            _c4 = tl.arange(0, 4); _m4 = (sp_offs[:, None] < M) & (_c4[None, :] < 4)
+            _t4 = tl.load(U_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+            _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+            u0_sp, u2_sp = tl.split(_e4); u1_sp, u3_sp = tl.split(_o4)
             if HAS_DU:
-                du0_sp = tl.load(dU_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-                du1_sp = tl.load(dU_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-                du2_sp = tl.load(dU_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-                du3_sp = tl.load(dU_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                _c4 = tl.arange(0, 4); _m4 = (sp_offs[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(dU_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                du0_sp, du2_sp = tl.split(_e4); du1_sp, du3_sp = tl.split(_o4)
                 cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp)
                 cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp)
                 cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp)
@@ -622,14 +634,14 @@ try:
             if HAS_DU:
                 for block_start in range(0, M, BLOCK_M):
                     offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                    u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                    u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                    u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                    u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                    _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                    _t4 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                    _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                    u0, u2 = tl.split(_e4); u1, u3 = tl.split(_o4)
+                    _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                    _t4 = tl.load(dU_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                    _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                    du0, du2 = tl.split(_e4); du1, du3 = tl.split(_o4)
                     cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3)
                     cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3)
                     cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3)
@@ -712,51 +724,47 @@ try:
         if SINGLE_PASS:
             if HAS_DU:
                 da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0)
-                tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
                 da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1)
-                tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
                 da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2)
-                tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
                 da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3)
-                tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
+                _sc4 = tl.arange(0, 4); _sm4 = (sp_offs[:, None] < M) & (_sc4[None, :] < 4)
+                _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+                tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
             else:
                 da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0
-                tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
                 da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1
-                tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
                 da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2
-                tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
                 da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3
-                tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
+                _sc4 = tl.arange(0, 4); _sm4 = (sp_offs[:, None] < M) & (_sc4[None, :] < 4)
+                _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+                tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                u0, u2 = tl.split(_e4); u1, u3 = tl.split(_o4)
                 if HAS_DU:
-                    du0 = tl.load(dU_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                    _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                    _t4 = tl.load(dU_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                    _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                    du0, du2 = tl.split(_e4); du1, du3 = tl.split(_o4)
                     da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0)
-                    tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
                     da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1)
-                    tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
                     da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2)
-                    tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
                     da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3)
-                    tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                    _sc4 = tl.arange(0, 4); _sm4 = (row_idx[:, None] < M) & (_sc4[None, :] < 4)
+                    _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+                    tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
                 else:
                     da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0
-                    tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
                     da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1
-                    tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
                     da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2
-                    tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
                     da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3
-                    tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                    _sc4 = tl.arange(0, 4); _sm4 = (row_idx[:, None] < M) & (_sc4[None, :] < 4)
+                    _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+                    tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
 
     @triton.jit
     def _polar4_bwd_kernel(
@@ -804,14 +812,14 @@ try:
         p3_0 = tl.zeros([], dtype=DTYPE); p3_1 = tl.zeros([], dtype=DTYPE); p3_2 = tl.zeros([], dtype=DTYPE); p3_3 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 4 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            _c4 = tl.arange(0, 4); _m4 = (sp_offs[:, None] < M) & (_c4[None, :] < 4)
+            _t4 = tl.load(U_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+            _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+            u0_sp, u2_sp = tl.split(_e4); u1_sp, u3_sp = tl.split(_o4)
+            _c4 = tl.arange(0, 4); _m4 = (sp_offs[:, None] < M) & (_c4[None, :] < 4)
+            _t4 = tl.load(dQ_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+            _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+            dq0_sp, dq2_sp = tl.split(_e4); dq1_sp, dq3_sp = tl.split(_o4)
             p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp)
             p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp)
             p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp)
@@ -819,14 +827,14 @@ try:
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                u0, u2 = tl.split(_e4); u1, u3 = tl.split(_o4)
+                _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(dQ_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                dq0, dq2 = tl.split(_e4); dq1, dq3 = tl.split(_o4)
                 p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3)
                 p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3)
                 p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3)
@@ -913,32 +921,30 @@ try:
         # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
         if SINGLE_PASS:
             da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0)
-            tl.store(dA_ptr + base + sp_offs * 4 + 0, da0, mask=sp_mask)
             da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1)
-            tl.store(dA_ptr + base + sp_offs * 4 + 1, da1, mask=sp_mask)
             da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2)
-            tl.store(dA_ptr + base + sp_offs * 4 + 2, da2, mask=sp_mask)
             da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3)
-            tl.store(dA_ptr + base + sp_offs * 4 + 3, da3, mask=sp_mask)
+            _sc4 = tl.arange(0, 4); _sm4 = (sp_offs[:, None] < M) & (_sc4[None, :] < 4)
+            _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+            tl.store(dA_ptr + base + sp_offs[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 4 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 4 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 4 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 4 + 3, mask=mask, other=0.0).to(DTYPE)
+                _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(U_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                u0, u2 = tl.split(_e4); u1, u3 = tl.split(_o4)
+                _c4 = tl.arange(0, 4); _m4 = (row_idx[:, None] < M) & (_c4[None, :] < 4)
+                _t4 = tl.load(dQ_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _c4[None, :], mask=_m4, other=0.0).to(DTYPE)
+                _e4, _o4 = tl.split(tl.reshape(_t4, (BLOCK_M, 2, 2)))
+                dq0, dq2 = tl.split(_e4); dq1, dq3 = tl.split(_o4)
                 da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0)
-                tl.store(dA_ptr + base + row_idx * 4 + 0, da0, mask=mask)
                 da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1)
-                tl.store(dA_ptr + base + row_idx * 4 + 1, da1, mask=mask)
                 da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2)
-                tl.store(dA_ptr + base + row_idx * 4 + 2, da2, mask=mask)
                 da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3)
-                tl.store(dA_ptr + base + row_idx * 4 + 3, da3, mask=mask)
+                _sc4 = tl.arange(0, 4); _sm4 = (row_idx[:, None] < M) & (_sc4[None, :] < 4)
+                _st4 = tl.reshape(tl.join(tl.join(da0, da2), tl.join(da1, da3)), (BLOCK_M, 4))
+                tl.store(dA_ptr + base + row_idx[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to(dA_ptr.dtype.element_ty), mask=_sm4)
 
     @triton.jit
     def _svd5_bwd_kernel(
@@ -1063,17 +1069,17 @@ try:
         cu4_0 = tl.zeros([], dtype=DTYPE); cu4_1 = tl.zeros([], dtype=DTYPE); cu4_2 = tl.zeros([], dtype=DTYPE); cu4_3 = tl.zeros([], dtype=DTYPE); cu4_4 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            u4_sp = tl.load(U_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
             if HAS_DU:
-                du0_sp = tl.load(dU_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-                du1_sp = tl.load(dU_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-                du2_sp = tl.load(dU_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-                du3_sp = tl.load(dU_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-                du4_sp = tl.load(dU_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+                du0_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du3_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                du4_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
                 cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp); cu0_4 = tl.sum(u0_sp * du4_sp)
                 cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp); cu1_4 = tl.sum(u1_sp * du4_sp)
                 cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp); cu2_4 = tl.sum(u2_sp * du4_sp)
@@ -1083,16 +1089,16 @@ try:
             if HAS_DU:
                 for block_start in range(0, M, BLOCK_M):
                     offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                    u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                    u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                    u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                    u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                    u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                    du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
                     cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4)
                     cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4)
                     cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4)
@@ -1219,61 +1225,61 @@ try:
         if SINGLE_PASS:
             if HAS_DU:
                 da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0 + du4_sp * z4_0)
-                tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
                 da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1 + du4_sp * z4_1)
-                tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
                 da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2 + du4_sp * z4_2)
-                tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
                 da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3 + du4_sp * z4_3)
-                tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
                 da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4) + (du0_sp * z0_4 + du1_sp * z1_4 + du2_sp * z2_4 + du3_sp * z3_4 + du4_sp * z4_4)
-                tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
             else:
                 da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0
-                tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
                 da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1
-                tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
                 da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2
-                tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
                 da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3
-                tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
                 da4 = u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4
-                tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
                 if HAS_DU:
-                    du0 = tl.load(dU_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                    du4 = tl.load(dU_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
                     da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0)
-                    tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
                     da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1)
-                    tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
                     da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2)
-                    tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
                     da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3)
-                    tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
                     da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4)
-                    tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
                 else:
                     da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0
-                    tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
                     da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1
-                    tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
                     da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2
-                    tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
                     da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3
-                    tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
                     da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4
-                    tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _polar5_bwd_kernel(
@@ -1333,16 +1339,16 @@ try:
         p4_0 = tl.zeros([], dtype=DTYPE); p4_1 = tl.zeros([], dtype=DTYPE); p4_2 = tl.zeros([], dtype=DTYPE); p4_3 = tl.zeros([], dtype=DTYPE); p4_4 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            u4_sp = tl.load(U_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
-            dq4_sp = tl.load(dQ_ptr + base + sp_offs * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 5 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 5 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 5 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq3_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 5 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            dq4_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 5 + 4, mask=sp_mask, other=0.0).to(DTYPE)
             p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp); p0_4 = tl.sum(u0_sp * dq4_sp)
             p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp); p1_4 = tl.sum(u1_sp * dq4_sp)
             p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp); p2_4 = tl.sum(u2_sp * dq4_sp)
@@ -1351,16 +1357,16 @@ try:
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
                 p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4)
                 p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4)
                 p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4)
@@ -1492,38 +1498,38 @@ try:
         # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
         if SINGLE_PASS:
             da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0 + dq4_sp * z4_0)
-            tl.store(dA_ptr + base + sp_offs * 5 + 0, da0, mask=sp_mask)
             da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1 + dq4_sp * z4_1)
-            tl.store(dA_ptr + base + sp_offs * 5 + 1, da1, mask=sp_mask)
             da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2 + dq4_sp * z4_2)
-            tl.store(dA_ptr + base + sp_offs * 5 + 2, da2, mask=sp_mask)
             da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3 + dq4_sp * z4_3)
-            tl.store(dA_ptr + base + sp_offs * 5 + 3, da3, mask=sp_mask)
             da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4) + (dq0_sp * z0_4 + dq1_sp * z1_4 + dq2_sp * z2_4 + dq3_sp * z3_4 + dq4_sp * z4_4)
-            tl.store(dA_ptr + base + sp_offs * 5 + 4, da4, mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 5 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 5 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 5 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 5 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
-                dq4 = tl.load(dQ_ptr + base + row_idx * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 5 + 4, mask=mask, other=0.0).to(DTYPE)
                 da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0)
-                tl.store(dA_ptr + base + row_idx * 5 + 0, da0, mask=mask)
                 da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1)
-                tl.store(dA_ptr + base + row_idx * 5 + 1, da1, mask=mask)
                 da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2)
-                tl.store(dA_ptr + base + row_idx * 5 + 2, da2, mask=mask)
                 da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3)
-                tl.store(dA_ptr + base + row_idx * 5 + 3, da3, mask=mask)
                 da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4)
-                tl.store(dA_ptr + base + row_idx * 5 + 4, da4, mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 5 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _svd6_bwd_kernel(
@@ -1685,19 +1691,19 @@ try:
         cu5_0 = tl.zeros([], dtype=DTYPE); cu5_1 = tl.zeros([], dtype=DTYPE); cu5_2 = tl.zeros([], dtype=DTYPE); cu5_3 = tl.zeros([], dtype=DTYPE); cu5_4 = tl.zeros([], dtype=DTYPE); cu5_5 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            u4_sp = tl.load(U_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
-            u5_sp = tl.load(U_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u5_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
             if HAS_DU:
-                du0_sp = tl.load(dU_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-                du1_sp = tl.load(dU_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-                du2_sp = tl.load(dU_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-                du3_sp = tl.load(dU_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-                du4_sp = tl.load(dU_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
-                du5_sp = tl.load(dU_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+                du0_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+                du1_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+                du2_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+                du3_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+                du4_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+                du5_sp = tl.load(dU_ptr + base + sp_offs.to(tl.int64) * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
                 cu0_0 = tl.sum(u0_sp * du0_sp); cu0_1 = tl.sum(u0_sp * du1_sp); cu0_2 = tl.sum(u0_sp * du2_sp); cu0_3 = tl.sum(u0_sp * du3_sp); cu0_4 = tl.sum(u0_sp * du4_sp); cu0_5 = tl.sum(u0_sp * du5_sp)
                 cu1_0 = tl.sum(u1_sp * du0_sp); cu1_1 = tl.sum(u1_sp * du1_sp); cu1_2 = tl.sum(u1_sp * du2_sp); cu1_3 = tl.sum(u1_sp * du3_sp); cu1_4 = tl.sum(u1_sp * du4_sp); cu1_5 = tl.sum(u1_sp * du5_sp)
                 cu2_0 = tl.sum(u2_sp * du0_sp); cu2_1 = tl.sum(u2_sp * du1_sp); cu2_2 = tl.sum(u2_sp * du2_sp); cu2_3 = tl.sum(u2_sp * du3_sp); cu2_4 = tl.sum(u2_sp * du4_sp); cu2_5 = tl.sum(u2_sp * du5_sp)
@@ -1708,18 +1714,18 @@ try:
             if HAS_DU:
                 for block_start in range(0, M, BLOCK_M):
                     offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                    u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                    u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                    u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                    u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                    u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                    du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                    u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                    du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    u5 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du5 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
                     cu0_0 += tl.sum(u0 * du0); cu0_1 += tl.sum(u0 * du1); cu0_2 += tl.sum(u0 * du2); cu0_3 += tl.sum(u0 * du3); cu0_4 += tl.sum(u0 * du4); cu0_5 += tl.sum(u0 * du5)
                     cu1_0 += tl.sum(u1 * du0); cu1_1 += tl.sum(u1 * du1); cu1_2 += tl.sum(u1 * du2); cu1_3 += tl.sum(u1 * du3); cu1_4 += tl.sum(u1 * du4); cu1_5 += tl.sum(u1 * du5)
                     cu2_0 += tl.sum(u2 * du0); cu2_1 += tl.sum(u2 * du1); cu2_2 += tl.sum(u2 * du2); cu2_3 += tl.sum(u2 * du3); cu2_4 += tl.sum(u2 * du4); cu2_5 += tl.sum(u2 * du5)
@@ -1900,71 +1906,71 @@ try:
         if SINGLE_PASS:
             if HAS_DU:
                 da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0) + (du0_sp * z0_0 + du1_sp * z1_0 + du2_sp * z2_0 + du3_sp * z3_0 + du4_sp * z4_0 + du5_sp * z5_0)
-                tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
                 da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1) + (du0_sp * z0_1 + du1_sp * z1_1 + du2_sp * z2_1 + du3_sp * z3_1 + du4_sp * z4_1 + du5_sp * z5_1)
-                tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
                 da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2) + (du0_sp * z0_2 + du1_sp * z1_2 + du2_sp * z2_2 + du3_sp * z3_2 + du4_sp * z4_2 + du5_sp * z5_2)
-                tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
                 da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3) + (du0_sp * z0_3 + du1_sp * z1_3 + du2_sp * z2_3 + du3_sp * z3_3 + du4_sp * z4_3 + du5_sp * z5_3)
-                tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
                 da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4) + (du0_sp * z0_4 + du1_sp * z1_4 + du2_sp * z2_4 + du3_sp * z3_4 + du4_sp * z4_4 + du5_sp * z5_4)
-                tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
                 da5 = (u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5) + (du0_sp * z0_5 + du1_sp * z1_5 + du2_sp * z2_5 + du3_sp * z3_5 + du4_sp * z4_5 + du5_sp * z5_5)
-                tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=sp_mask)
             else:
                 da0 = u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0
-                tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
                 da1 = u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1
-                tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
                 da2 = u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2
-                tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
                 da3 = u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3
-                tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
                 da4 = u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4
-                tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
                 da5 = u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5
-                tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+                tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
                 if HAS_DU:
-                    du0 = tl.load(dU_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                    du1 = tl.load(dU_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                    du2 = tl.load(dU_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                    du3 = tl.load(dU_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                    du4 = tl.load(dU_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                    du5 = tl.load(dU_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                    du0 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                    du1 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                    du2 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                    du3 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                    du4 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                    du5 = tl.load(dU_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
                     da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (du0 * z0_0 + du1 * z1_0 + du2 * z2_0 + du3 * z3_0 + du4 * z4_0 + du5 * z5_0)
-                    tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
                     da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (du0 * z0_1 + du1 * z1_1 + du2 * z2_1 + du3 * z3_1 + du4 * z4_1 + du5 * z5_1)
-                    tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
                     da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (du0 * z0_2 + du1 * z1_2 + du2 * z2_2 + du3 * z3_2 + du4 * z4_2 + du5 * z5_2)
-                    tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
                     da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (du0 * z0_3 + du1 * z1_3 + du2 * z2_3 + du3 * z3_3 + du4 * z4_3 + du5 * z5_3)
-                    tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
                     da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (du0 * z0_4 + du1 * z1_4 + du2 * z2_4 + du3 * z3_4 + du4 * z4_4 + du5 * z5_4)
-                    tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
                     da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (du0 * z0_5 + du1 * z1_5 + du2 * z2_5 + du3 * z3_5 + du4 * z4_5 + du5 * z5_5)
-                    tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=mask)
                 else:
                     da0 = u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0
-                    tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
                     da1 = u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1
-                    tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
                     da2 = u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2
-                    tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
                     da3 = u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3
-                    tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
                     da4 = u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4
-                    tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
                     da5 = u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5
-                    tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
+                    tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _polar6_bwd_kernel(
@@ -2038,18 +2044,18 @@ try:
         p5_0 = tl.zeros([], dtype=DTYPE); p5_1 = tl.zeros([], dtype=DTYPE); p5_2 = tl.zeros([], dtype=DTYPE); p5_3 = tl.zeros([], dtype=DTYPE); p5_4 = tl.zeros([], dtype=DTYPE); p5_5 = tl.zeros([], dtype=DTYPE)
         if SINGLE_PASS:
             sp_offs = tl.arange(0, BLOCK_M); sp_mask = sp_offs < M
-            u0_sp = tl.load(U_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            dq0_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
-            u1_sp = tl.load(U_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            dq1_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
-            u2_sp = tl.load(U_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            dq2_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
-            u3_sp = tl.load(U_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            dq3_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
-            u4_sp = tl.load(U_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
-            dq4_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
-            u5_sp = tl.load(U_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
-            dq5_sp = tl.load(dQ_ptr + base + sp_offs * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            u0_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            u1_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            u2_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            u3_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            u4_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            u5_sp = tl.load(U_ptr + base + sp_offs.to(tl.int64) * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
+            dq0_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 0, mask=sp_mask, other=0.0).to(DTYPE)
+            dq1_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 1, mask=sp_mask, other=0.0).to(DTYPE)
+            dq2_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 2, mask=sp_mask, other=0.0).to(DTYPE)
+            dq3_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 3, mask=sp_mask, other=0.0).to(DTYPE)
+            dq4_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 4, mask=sp_mask, other=0.0).to(DTYPE)
+            dq5_sp = tl.load(dQ_ptr + base + sp_offs.to(tl.int64) * 6 + 5, mask=sp_mask, other=0.0).to(DTYPE)
             p0_0 = tl.sum(u0_sp * dq0_sp); p0_1 = tl.sum(u0_sp * dq1_sp); p0_2 = tl.sum(u0_sp * dq2_sp); p0_3 = tl.sum(u0_sp * dq3_sp); p0_4 = tl.sum(u0_sp * dq4_sp); p0_5 = tl.sum(u0_sp * dq5_sp)
             p1_0 = tl.sum(u1_sp * dq0_sp); p1_1 = tl.sum(u1_sp * dq1_sp); p1_2 = tl.sum(u1_sp * dq2_sp); p1_3 = tl.sum(u1_sp * dq3_sp); p1_4 = tl.sum(u1_sp * dq4_sp); p1_5 = tl.sum(u1_sp * dq5_sp)
             p2_0 = tl.sum(u2_sp * dq0_sp); p2_1 = tl.sum(u2_sp * dq1_sp); p2_2 = tl.sum(u2_sp * dq2_sp); p2_3 = tl.sum(u2_sp * dq3_sp); p2_4 = tl.sum(u2_sp * dq4_sp); p2_5 = tl.sum(u2_sp * dq5_sp)
@@ -2059,18 +2065,18 @@ try:
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq5 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
                 p0_0 += tl.sum(u0 * dq0); p0_1 += tl.sum(u0 * dq1); p0_2 += tl.sum(u0 * dq2); p0_3 += tl.sum(u0 * dq3); p0_4 += tl.sum(u0 * dq4); p0_5 += tl.sum(u0 * dq5)
                 p1_0 += tl.sum(u1 * dq0); p1_1 += tl.sum(u1 * dq1); p1_2 += tl.sum(u1 * dq2); p1_3 += tl.sum(u1 * dq3); p1_4 += tl.sum(u1 * dq4); p1_5 += tl.sum(u1 * dq5)
                 p2_0 += tl.sum(u2 * dq0); p2_1 += tl.sum(u2 * dq1); p2_2 += tl.sum(u2 * dq2); p2_3 += tl.sum(u2 * dq3); p2_4 += tl.sum(u2 * dq4); p2_5 += tl.sum(u2 * dq5)
@@ -2257,44 +2263,44 @@ try:
         # Pass 2: Store dA = U @ W_pol + dQ @ Z_pol (ZERO HBM reads when SINGLE_PASS=True!).
         if SINGLE_PASS:
             da0 = (u0_sp * w0_0 + u1_sp * w1_0 + u2_sp * w2_0 + u3_sp * w3_0 + u4_sp * w4_0 + u5_sp * w5_0) + (dq0_sp * z0_0 + dq1_sp * z1_0 + dq2_sp * z2_0 + dq3_sp * z3_0 + dq4_sp * z4_0 + dq5_sp * z5_0)
-            tl.store(dA_ptr + base + sp_offs * 6 + 0, da0, mask=sp_mask)
             da1 = (u0_sp * w0_1 + u1_sp * w1_1 + u2_sp * w2_1 + u3_sp * w3_1 + u4_sp * w4_1 + u5_sp * w5_1) + (dq0_sp * z0_1 + dq1_sp * z1_1 + dq2_sp * z2_1 + dq3_sp * z3_1 + dq4_sp * z4_1 + dq5_sp * z5_1)
-            tl.store(dA_ptr + base + sp_offs * 6 + 1, da1, mask=sp_mask)
             da2 = (u0_sp * w0_2 + u1_sp * w1_2 + u2_sp * w2_2 + u3_sp * w3_2 + u4_sp * w4_2 + u5_sp * w5_2) + (dq0_sp * z0_2 + dq1_sp * z1_2 + dq2_sp * z2_2 + dq3_sp * z3_2 + dq4_sp * z4_2 + dq5_sp * z5_2)
-            tl.store(dA_ptr + base + sp_offs * 6 + 2, da2, mask=sp_mask)
             da3 = (u0_sp * w0_3 + u1_sp * w1_3 + u2_sp * w2_3 + u3_sp * w3_3 + u4_sp * w4_3 + u5_sp * w5_3) + (dq0_sp * z0_3 + dq1_sp * z1_3 + dq2_sp * z2_3 + dq3_sp * z3_3 + dq4_sp * z4_3 + dq5_sp * z5_3)
-            tl.store(dA_ptr + base + sp_offs * 6 + 3, da3, mask=sp_mask)
             da4 = (u0_sp * w0_4 + u1_sp * w1_4 + u2_sp * w2_4 + u3_sp * w3_4 + u4_sp * w4_4 + u5_sp * w5_4) + (dq0_sp * z0_4 + dq1_sp * z1_4 + dq2_sp * z2_4 + dq3_sp * z3_4 + dq4_sp * z4_4 + dq5_sp * z5_4)
-            tl.store(dA_ptr + base + sp_offs * 6 + 4, da4, mask=sp_mask)
             da5 = (u0_sp * w0_5 + u1_sp * w1_5 + u2_sp * w2_5 + u3_sp * w3_5 + u4_sp * w4_5 + u5_sp * w5_5) + (dq0_sp * z0_5 + dq1_sp * z1_5 + dq2_sp * z2_5 + dq3_sp * z3_5 + dq4_sp * z4_5 + dq5_sp * z5_5)
-            tl.store(dA_ptr + base + sp_offs * 6 + 5, da5, mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            tl.store(dA_ptr + base + sp_offs.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for block_start in range(0, M, BLOCK_M):
                 offs = tl.arange(0, BLOCK_M); row_idx = block_start + offs; mask = row_idx < M
-                u0 = tl.load(U_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                dq0 = tl.load(dQ_ptr + base + row_idx * 6 + 0, mask=mask, other=0.0).to(DTYPE)
-                u1 = tl.load(U_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                dq1 = tl.load(dQ_ptr + base + row_idx * 6 + 1, mask=mask, other=0.0).to(DTYPE)
-                u2 = tl.load(U_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                dq2 = tl.load(dQ_ptr + base + row_idx * 6 + 2, mask=mask, other=0.0).to(DTYPE)
-                u3 = tl.load(U_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                dq3 = tl.load(dQ_ptr + base + row_idx * 6 + 3, mask=mask, other=0.0).to(DTYPE)
-                u4 = tl.load(U_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                dq4 = tl.load(dQ_ptr + base + row_idx * 6 + 4, mask=mask, other=0.0).to(DTYPE)
-                u5 = tl.load(U_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
-                dq5 = tl.load(dQ_ptr + base + row_idx * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                u0 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                u1 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                u2 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                u3 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                u4 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                u5 = tl.load(U_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
+                dq0 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 0, mask=mask, other=0.0).to(DTYPE)
+                dq1 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 1, mask=mask, other=0.0).to(DTYPE)
+                dq2 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 2, mask=mask, other=0.0).to(DTYPE)
+                dq3 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 3, mask=mask, other=0.0).to(DTYPE)
+                dq4 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 4, mask=mask, other=0.0).to(DTYPE)
+                dq5 = tl.load(dQ_ptr + base + row_idx.to(tl.int64) * 6 + 5, mask=mask, other=0.0).to(DTYPE)
                 da0 = (u0 * w0_0 + u1 * w1_0 + u2 * w2_0 + u3 * w3_0 + u4 * w4_0 + u5 * w5_0) + (dq0 * z0_0 + dq1 * z1_0 + dq2 * z2_0 + dq3 * z3_0 + dq4 * z4_0 + dq5 * z5_0)
-                tl.store(dA_ptr + base + row_idx * 6 + 0, da0, mask=mask)
                 da1 = (u0 * w0_1 + u1 * w1_1 + u2 * w2_1 + u3 * w3_1 + u4 * w4_1 + u5 * w5_1) + (dq0 * z0_1 + dq1 * z1_1 + dq2 * z2_1 + dq3 * z3_1 + dq4 * z4_1 + dq5 * z5_1)
-                tl.store(dA_ptr + base + row_idx * 6 + 1, da1, mask=mask)
                 da2 = (u0 * w0_2 + u1 * w1_2 + u2 * w2_2 + u3 * w3_2 + u4 * w4_2 + u5 * w5_2) + (dq0 * z0_2 + dq1 * z1_2 + dq2 * z2_2 + dq3 * z3_2 + dq4 * z4_2 + dq5 * z5_2)
-                tl.store(dA_ptr + base + row_idx * 6 + 2, da2, mask=mask)
                 da3 = (u0 * w0_3 + u1 * w1_3 + u2 * w2_3 + u3 * w3_3 + u4 * w4_3 + u5 * w5_3) + (dq0 * z0_3 + dq1 * z1_3 + dq2 * z2_3 + dq3 * z3_3 + dq4 * z4_3 + dq5 * z5_3)
-                tl.store(dA_ptr + base + row_idx * 6 + 3, da3, mask=mask)
                 da4 = (u0 * w0_4 + u1 * w1_4 + u2 * w2_4 + u3 * w3_4 + u4 * w4_4 + u5 * w5_4) + (dq0 * z0_4 + dq1 * z1_4 + dq2 * z2_4 + dq3 * z3_4 + dq4 * z4_4 + dq5 * z5_4)
-                tl.store(dA_ptr + base + row_idx * 6 + 4, da4, mask=mask)
                 da5 = (u0 * w0_5 + u1 * w1_5 + u2 * w2_5 + u3 * w3_5 + u4 * w4_5 + u5 * w5_5) + (dq0 * z0_5 + dq1 * z1_5 + dq2 * z2_5 + dq3 * z3_5 + dq4 * z4_5 + dq5 * z5_5)
-                tl.store(dA_ptr + base + row_idx * 6 + 5, da5, mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 0, da0.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 1, da1.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 2, da2.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 3, da3.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 4, da4.to(dA_ptr.dtype.element_ty), mask=mask)
+                tl.store(dA_ptr + base + row_idx.to(tl.int64) * 6 + 5, da5.to(dA_ptr.dtype.element_ty), mask=mask)
 
     HAS_TRITON_BWD = True
 except ImportError:

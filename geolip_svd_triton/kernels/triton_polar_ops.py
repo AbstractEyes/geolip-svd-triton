@@ -95,6 +95,7 @@ if HAS_TRITON_POLAR_OPS:
         A_ptr,
         B_ptr,
         Inv_s8_ptr,
+        Notch_ptr,
         M,
         stride_b,
         stride_r,
@@ -102,6 +103,9 @@ if HAS_TRITON_POLAR_OPS:
         a0,
         b0,
         c0,
+        notch_c2,
+        notch_c4,
+        SAVE_NOTCH: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         b = tl.program_id(0).to(tl.int64)
@@ -122,6 +126,10 @@ if HAS_TRITON_POLAR_OPS:
         diag = tl.where(offs_r[:, None] == offs_c[None, :], 1.0, 0.0)
         m_val = (a0 * s1) * diag + (b0 * s3) * a_val + (c0 * s5) * b_val
         tl.store(B_ptr + idx, m_val.to(B_ptr.dtype.element_ty), mask=mask)
+        if SAVE_NOTCH:
+            s4 = s2 * s2
+            n_val = diag - (notch_c2 * s2) * a_val - (notch_c4 * s4) * b_val
+            tl.store(Notch_ptr + idx, n_val.to(Notch_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _add_diag_inplace_kernel(
@@ -203,10 +211,21 @@ def triton_s8_step1_poly(
     a0: float,
     b0: float,
     c0: float,
+    *,
+    notch_out: Tensor | None = None,
+    notch_c2: float = 0.0,
+    notch_c4: float = 0.0,
 ) -> Tensor:
-    """In-place fused Step-1 Schatten-8 builder: `B_buf <- (a0*s)*I + (b0*s^3)*A_buf + (c0*s^5)*B_buf`."""
+    """In-place fused Step-1 Schatten-8 builder: `B_buf <- (a0*s)*I + (b0*s^3)*A_buf + (c0*s^5)*B_buf`.
+
+    When `notch_out` is provided, simultaneously writes `I - (c2*s^2)*A_buf - (c4*s^4)*B_buf` in fp32
+    registers during the exact same pass (zero extra reads, zero extra kernel launch).
+    """
     assert HAS_TRITON_POLAR_OPS and A_buf.is_cuda and B_buf.is_cuda
     assert A_buf.ndim == 3 and A_buf.shape == B_buf.shape and A_buf.shape[1] == A_buf.shape[2]
+    save_notch = notch_out is not None
+    if save_notch:
+        assert notch_out.shape == A_buf.shape and notch_out.is_cuda
     B, M, _ = A_buf.shape
     s_c = inv_s8.reshape(-1).contiguous()
     BLOCK = 32
@@ -215,6 +234,7 @@ def triton_s8_step1_poly(
         A_buf,
         B_buf,
         s_c,
+        notch_out if save_notch else B_buf,
         M,
         A_buf.stride(0),
         A_buf.stride(1),
@@ -222,6 +242,9 @@ def triton_s8_step1_poly(
         float(a0),
         float(b0),
         float(c0),
+        float(notch_c2),
+        float(notch_c4),
+        SAVE_NOTCH=save_notch,
         BLOCK=BLOCK,
         num_warps=4,
     )

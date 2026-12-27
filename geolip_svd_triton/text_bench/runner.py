@@ -52,6 +52,8 @@ class ArmSpec:
     ns_steps: int = 5
     polar_lower_bound: float = 2e-3
     schatten8_norm: Optional[bool] = None
+    notch_c2: float = 0.0
+    notch_c4: float = 0.0
     block_n: int = 8
     spectral_gamma: float = 0.25
     spectral_tau: float = 0.1
@@ -81,6 +83,8 @@ class ArmSpec:
             ns_steps=self.ns_steps,
             polar_lower_bound=self.polar_lower_bound,
             schatten8_norm=self.schatten8_norm,
+            notch_c2=self.notch_c2,
+            notch_c4=self.notch_c4,
             block_n=self.block_n,
             spectral_gamma=self.spectral_gamma,
             spectral_tau=self.spectral_tau,

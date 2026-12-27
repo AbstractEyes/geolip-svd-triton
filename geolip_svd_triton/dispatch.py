@@ -458,6 +458,8 @@ def _polar_express_wide_core(
     use_ops: bool,
     diag_bmm: bool,
     preserve_input: bool = False,
+    notch_c2: float = 0.0,
+    notch_c4: float = 0.0,
 ) -> Tensor:
     """Core Polar Express loop on already pre-scaled contiguous wide `(B, m_small, n_large)` tensor."""
     from .kernels import triton_add_diag_inplace, triton_s8_step1_poly
@@ -466,6 +468,8 @@ def _polar_express_wide_core(
     A_buf = torch.empty((B_sz, m_small, m_small), device=X_in.device, dtype=dt)
     B_buf = torch.empty((B_sz, m_small, m_small), device=X_in.device, dtype=dt)
     X_buf = torch.empty_like(X_in)
+    use_notch = bool(notch_c2 != 0.0 or notch_c4 != 0.0)
+    Notch_buf: Optional[Tensor] = None
 
     if schatten8_norm:
         torch.bmm(X_in, X_in.transpose(1, 2), out=A_buf)
@@ -476,11 +480,32 @@ def _polar_express_wide_core(
             inv_s8_f = torch.where(nonzero, inv_s8_f, torch.zeros_like(inv_s8_f))
         a0, b0, c0 = coeffs[0]
         if use_ops:
-            triton_s8_step1_poly(A_buf, B_buf, inv_s8_f, a0, b0, c0)
+            if use_notch:
+                Notch_buf = torch.empty_like(A_buf)
+            triton_s8_step1_poly(
+                A_buf,
+                B_buf,
+                inv_s8_f,
+                a0,
+                b0,
+                c0,
+                notch_out=Notch_buf,
+                notch_c2=notch_c2,
+                notch_c4=notch_c4,
+            )
             torch.bmm(B_buf, X_in, out=X_buf)
             X = X_buf
             X_buf = torch.empty_like(X_in) if preserve_input else X_in
         else:
+            if use_notch:
+                eye = torch.eye(m_small, device=X_in.device, dtype=torch.float32).unsqueeze(0)
+                n_f = eye.expand(B_sz, m_small, m_small).clone()
+                inv_s8_2_f = (inv_s8_f * inv_s8_f).view(B_sz, 1, 1)
+                if notch_c2 != 0.0:
+                    n_f.add_(A_buf.float() * (-float(notch_c2) * inv_s8_2_f))
+                if notch_c4 != 0.0:
+                    n_f.add_(B_buf.float() * (-float(notch_c4) * (inv_s8_2_f * inv_s8_2_f)))
+                Notch_buf = n_f.to(dt)
             inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
             inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
             if preserve_input:
@@ -494,6 +519,16 @@ def _polar_express_wide_core(
             X, X_buf = X_buf, X
         rem_coeffs = coeffs[1:]
     else:
+        if use_notch:
+            torch.bmm(X_in, X_in.transpose(1, 2), out=A_buf)
+            eye = torch.eye(m_small, device=X_in.device, dtype=torch.float32).unsqueeze(0)
+            n_f = eye.expand(B_sz, m_small, m_small).clone()
+            if notch_c2 != 0.0:
+                n_f.add_(A_buf.float(), alpha=-float(notch_c2))
+            if notch_c4 != 0.0:
+                torch.bmm(A_buf, A_buf, out=B_buf)
+                n_f.add_(B_buf.float(), alpha=-float(notch_c4))
+            Notch_buf = n_f.to(dt)
         X = X_in.clone() if preserve_input else X_in
         rem_coeffs = coeffs
 
@@ -505,6 +540,9 @@ def _polar_express_wide_core(
             torch.bmm(B_buf, X, out=X_buf)
         else:
             torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
+    if Notch_buf is not None:
+        torch.bmm(Notch_buf, X, out=X_buf)
         X, X_buf = X_buf, X
     return X
 
@@ -520,6 +558,8 @@ def polar_express_polar(
     use_triton_ops: bool = True,
     diag_bmm: bool = True,
     target_rms: Optional[float] = None,
+    notch_c2: float = 0.0,
+    notch_c4: float = 0.0,
 ) -> Tensor:
     """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
 
@@ -528,6 +568,8 @@ def polar_express_polar(
     zero-extra-read updates, ping-pong `out=` buffers, and coalesced 1-pass exit transpose/RMS/cast.
     Supports scale-invariant 312 TFLOPS `torch.float16` (`m^0.25 / ||X||_F` fp32 pre-scaling:
     10x tighter mantissa accuracy than bf16 across 1e-15..1e+15 with zero overflow/underflow).
+    Optional `notch_c2`, `notch_c4` apply a fused zero-ripple top-mode damping filter
+    `(I - notch_c2 * G_hat - notch_c4 * G_hat^2) @ Q_polar` built inside Step-1 at zero extra launch.
     """
     from .kernels import HAS_TRITON_POLAR_OPS
 
@@ -560,6 +602,8 @@ def polar_express_polar(
         use_ops=use_ops,
         diag_bmm=diag_bmm,
         preserve_input=False,
+        notch_c2=float(notch_c2),
+        notch_c4=float(notch_c4),
     )
     return _finalize_wide_out(
         X, orig_shape, orig_dtype, transposed=transposed, target_rms=target_rms, use_triton_ops=use_ops
