@@ -100,16 +100,16 @@ try:
         TILE_N: tl.constexpr,
         H: tl.constexpr,
         STRIDE: tl.constexpr,
-        M1_BIT: tl.constexpr,
+        M1_MASK: tl.constexpr,
     ):
-        """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + optional M1 + 1 b-swap."""
+        """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + optional M1_MASK + 1 b-swap."""
         a_r = c[None, :] * a - s[None, :] * b
         b_r = s[None, :] * a + c[None, :] * b
-        if M1_BIT == 0:
+        if M1_MASK == 0:
             a_p = a_r
             b_p = b_r
         else:
-            flip = ((tl.arange(0, H) & M1_BIT) != 0)[None, :]
+            flip = (((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0)[None, :]
             a_p = tl.where(flip, b_r, a_r)
             b_p = tl.where(flip, a_r, b_r)
         b_p = _hc_b_swap_cols(b_p, TILE_N, H, STRIDE)
@@ -123,11 +123,11 @@ try:
         TILE_N: tl.constexpr,
         H: tl.constexpr,
         STRIDE: tl.constexpr,
-        M1_BIT: tl.constexpr,
+        M1_MASK: tl.constexpr,
     ):
-        """Apply H disjoint 2x2 Givens rotations (low-register (c,s)) + optional transition M1 + 1 b-swap."""
+        """Apply H disjoint 2x2 Givens rotations (low-register (c,s)) + optional M1_MASK + 1 b-swap."""
         a, b = tl.split(tl.reshape(X, (TILE_N, H, 2)))
-        return _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
+        return _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_MASK)
 
     @triton.jit
     def _hc_round_fp32(
@@ -139,9 +139,9 @@ try:
         TILE_N: tl.constexpr,
         H: tl.constexpr,
         STRIDE: tl.constexpr,
-        M1_BIT: tl.constexpr,
+        M1_MASK: tl.constexpr,
     ):
-        """One Hypercube Gray-Code parallel Jacobi round (fp32, half-width pair_mask split-reuse + 0-div rsqrt Givens)."""
+        """One Identity-Ending Hypercube 1-Swap Jacobi round (fp32, half-width pair_mask split-reuse + 0-div rsqrt Givens)."""
         a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
         ag_vec = tl.sum(tl.where(pair_mask, a, 0.0), axis=1)
         bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
@@ -158,9 +158,9 @@ try:
         c = tl.where(active, den * inv_norm, 1.0)
         s = sgn_h * g_pq * inv_norm
         # Balanced tl.trans pairs preserve zero-copy ttg.blocked loop-carried layout (avoids SMEM ConvertLayout stalls).
-        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
-        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_MASK)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_MASK))
+        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_MASK)
         return G, V
 
     @triton.jit
@@ -175,9 +175,9 @@ try:
         TILE_N: tl.constexpr,
         H: tl.constexpr,
         STRIDE: tl.constexpr,
-        M1_BIT: tl.constexpr,
+        M1_MASK: tl.constexpr,
     ):
-        """Multi-warp fp32 Hypercube Jacobi round: single half-width (TILE_N, H) reduction + Rutishauser 1D diag + 0-div rsqrt."""
+        """Multi-warp fp32 Identity-Ending Hypercube Jacobi round: single half-width reduction + Rutishauser 1D diag + 0-div rsqrt."""
         a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
         bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
         g_pq, _d_o_ign = tl.split(tl.reshape(bg_vec, (H, 2)))
@@ -190,17 +190,17 @@ try:
         inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
         c = tl.where(active, den * inv_norm, 1.0)
         s = sgn_h * g_pq * inv_norm
-        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
-        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_MASK)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_MASK))
+        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_MASK)
         delta = 2.0 * s * (c * g_pq - s * h)
         de_r = d_e - delta
         do_r = d_o + delta
-        if M1_BIT == 0:
+        if M1_MASK == 0:
             de_p = de_r
             do_p = do_r
         else:
-            flip1d = (tl.arange(0, H) & M1_BIT) != 0
+            flip1d = ((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0
             de_p = tl.where(flip1d, do_r, de_r)
             do_p = tl.where(flip1d, de_r, do_r)
         do_p = _hc_b_swap_1d(do_p, H, STRIDE)
@@ -221,9 +221,9 @@ try:
         TILE_N: tl.constexpr,
         H: tl.constexpr,
         STRIDE: tl.constexpr,
-        M1_BIT: tl.constexpr,
+        M1_MASK: tl.constexpr,
     ):
-        """One Hypercube Gray-Code parallel Jacobi round (fp64, half-width pair_mask split-reuse + 1-div exact Givens)."""
+        """One Identity-Ending Hypercube 1-Swap Jacobi round (fp64, half-width pair_mask split-reuse + 1-div exact Givens)."""
         min_g64 = tl.full([], 1e-100, dtype=tl.float64)
         min_n2_64 = tl.full([], 1e-200, dtype=tl.float64)
         a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
@@ -241,9 +241,9 @@ try:
         inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, min_n2_64)), z64)
         c = tl.where(active, den * inv_norm, o64)
         s = sgn_h * g_pq * inv_norm
-        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
-        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_MASK)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_MASK))
+        V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_MASK)
         return G, V
 
     # =========================================================================
@@ -301,44 +301,34 @@ try:
         return ev_out, V_out
 
     # =========================================================================
-    # Exact Hypercube Gray-Code Sweep Helpers (N=4: 3, N=8: 7, N=16: 15, N=32: 31 rounds)
-    # Zero-FLOP perfect-riffle inverse (_hc_unriffle_cols) restores identity column order
-    # at end of every sweep, preserving Hansen/Shroff-Schreiber cyclic phase coherence
-    # and cutting total Jacobi sweeps by 16%-27% across N=4..32 (fp32 & fp64)!
+    # Universal Identity-Ending 1-Swap Hypercube Sweep Helpers (ID_HC)
+    # (N=4: 3, N=8: 7, N=16: 15, N=32: 31 rounds)
+    # Visits all N*(N-1)/2 pairs EXACTLY ONCE per sweep AND lands at BIT-EXACT
+    # IDENTITY [0, 1, ..., N-1] at the end of every sweep with ZERO unriffle,
+    # ZERO cross-warp tl.permute SMEM ConvertLayout stalls on nw=2, and ZERO
+    # extra FLOPs — cutting total Jacobi sweeps by 14%-27% across N=4..32!
     # =========================================================================
-
-    @triton.jit
-    def _hc_unriffle_cols(X, TILE_N: tl.constexpr, H: tl.constexpr):
-        """Zero-FLOP exact inverse of Hypercube Gray-Code end-of-sweep riffle permutation:
-        maps [0, 2, ..., 2H-2, 1, 3, ..., 2H-1] -> [0, 1, 2, ..., 2H-1]."""
-        return tl.reshape(tl.permute(tl.reshape(X, (TILE_N, 2, H)), (0, 2, 1)), (TILE_N, TILE_N))
 
     @triton.jit
     def _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol):
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 2)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 1)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 0, 0)
-        G = _hc_unriffle_cols(G, 8, 4)
-        G = tl.trans(_hc_unriffle_cols(tl.trans(G), 8, 4))
-        V = _hc_unriffle_cols(V, 8, 4)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 9)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 2)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 1)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 0, 0)
-        G = _hc_unriffle_cols(G, 8, 4)
-        G = tl.trans(_hc_unriffle_cols(tl.trans(G), 8, 4))
-        V = _hc_unriffle_cols(V, 8, 4)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 9)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
@@ -346,18 +336,18 @@ try:
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 15)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 4)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 15)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 51)
         G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 2)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 1)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 0, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 51)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 170)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 170)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 150)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
@@ -365,18 +355,18 @@ try:
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 15)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 4)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 15)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 51)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 2)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 1)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 0, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 51)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 170)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 170)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 150)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
@@ -389,7 +379,7 @@ try:
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 255)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
@@ -397,22 +387,22 @@ try:
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 8)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 255)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 3855)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 4)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 3855)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 13107)
         G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 2)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 1)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 0, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 13107)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 43690)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 43690)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 38505)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
@@ -424,7 +414,7 @@ try:
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
@@ -432,121 +422,37 @@ try:
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 8)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 255)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 4)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 3855)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 2)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 1)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 0, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 13107)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 43690)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 38505)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep4_fp32(G, V, pair_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 0)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 1)
-        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 0, 0)
-        G = _hc_unriffle_cols(G, 4, 2)
-        G = tl.trans(_hc_unriffle_cols(tl.trans(G), 4, 2))
-        V = _hc_unriffle_cols(V, 4, 2)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 2)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
     def _hc_sweep4_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 0)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 1)
-        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 0, 0)
-        G = _hc_unriffle_cols(G, 4, 2)
-        G = tl.trans(_hc_unriffle_cols(tl.trans(G), 4, 2))
-        V = _hc_unriffle_cols(V, 4, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 2)
         return half64 * (G + tl.trans(G)), V
-
-    @triton.jit
-    def _gram4_2d(a_n, BLOCK_M: tl.constexpr):
-        """Zero-3D-tensor G = a_n^T @ a_n for [BLOCK_M, 4] (4x lower peak registers than [BLOCK_M, 4, 4])."""
-        ae, ao = tl.split(tl.reshape(a_n, (BLOCK_M, 2, 2)))
-        a0, a2 = tl.split(ae)
-        a1, a3 = tl.split(ao)
-        r0 = tl.sum(a0[:, None] * a_n, axis=0)
-        r1 = tl.sum(a1[:, None] * a_n, axis=0)
-        r2 = tl.sum(a2[:, None] * a_n, axis=0)
-        r3 = tl.sum(a3[:, None] * a_n, axis=0)
-        return tl.reshape(tl.join(tl.join(r0, r2), tl.join(r1, r3)), (4, 4))
-
-    @triton.jit
-    def _matmul4_2d(a_n, M4, BLOCK_M: tl.constexpr):
-        """Zero-3D-tensor U = a_n @ M4 for [BLOCK_M, 4] x [4, 4] (4 pure FMAs, zero axis=1 reduction)."""
-        ae, ao = tl.split(tl.reshape(a_n, (BLOCK_M, 2, 2)))
-        a0, a2 = tl.split(ae)
-        a1, a3 = tl.split(ao)
-        me, mo = tl.split(tl.reshape(tl.trans(M4), (4, 2, 2)))
-        m0, m2 = tl.split(me)
-        m1, m3 = tl.split(mo)
-        return (
-            a0[:, None] * m0[None, :]
-            + a1[:, None] * m1[None, :]
-            + a2[:, None] * m2[None, :]
-            + a3[:, None] * m3[None, :]
-        )
-
-    @triton.jit
-    def _gram8_2d(a_n, BLOCK_M: tl.constexpr):
-        """Zero-3D-tensor G = a_n^T @ a_n for [BLOCK_M, 8] (8x lower peak registers than [BLOCK_M, 8, 8])."""
-        e, o = tl.split(tl.reshape(a_n, (BLOCK_M, 4, 2)))
-        ee, eo = tl.split(tl.reshape(e, (BLOCK_M, 2, 2)))
-        oe, oo = tl.split(tl.reshape(o, (BLOCK_M, 2, 2)))
-        c0, c4 = tl.split(ee)
-        c2, c6 = tl.split(eo)
-        c1, c5 = tl.split(oe)
-        c3, c7 = tl.split(oo)
-        r0 = tl.sum(c0[:, None] * a_n, axis=0)
-        r1 = tl.sum(c1[:, None] * a_n, axis=0)
-        r2 = tl.sum(c2[:, None] * a_n, axis=0)
-        r3 = tl.sum(c3[:, None] * a_n, axis=0)
-        r4 = tl.sum(c4[:, None] * a_n, axis=0)
-        r5 = tl.sum(c5[:, None] * a_n, axis=0)
-        r6 = tl.sum(c6[:, None] * a_n, axis=0)
-        r7 = tl.sum(c7[:, None] * a_n, axis=0)
-        ev = tl.reshape(tl.join(tl.join(r0, r4), tl.join(r2, r6)), (8, 4))
-        od = tl.reshape(tl.join(tl.join(r1, r5), tl.join(r3, r7)), (8, 4))
-        return tl.reshape(tl.join(ev, od), (8, 8))
-
-    @triton.jit
-    def _matmul8_2d(a_n, M8, BLOCK_M: tl.constexpr):
-        """Zero-3D-tensor U = a_n @ M8 for [BLOCK_M, 8] x [8, 8] (8 pure FMAs, zero axis=1 reduction)."""
-        e, o = tl.split(tl.reshape(a_n, (BLOCK_M, 4, 2)))
-        ee, eo = tl.split(tl.reshape(e, (BLOCK_M, 2, 2)))
-        oe, oo = tl.split(tl.reshape(o, (BLOCK_M, 2, 2)))
-        c0, c4 = tl.split(ee)
-        c2, c6 = tl.split(eo)
-        c1, c5 = tl.split(oe)
-        c3, c7 = tl.split(oo)
-        me, mo = tl.split(tl.reshape(tl.trans(M8), (8, 4, 2)))
-        mee, meo = tl.split(tl.reshape(me, (8, 2, 2)))
-        moe, moo = tl.split(tl.reshape(mo, (8, 2, 2)))
-        m0, m4 = tl.split(mee)
-        m2, m6 = tl.split(meo)
-        m1, m5 = tl.split(moe)
-        m3, m7 = tl.split(moo)
-        return (
-            c0[:, None] * m0[None, :]
-            + c1[:, None] * m1[None, :]
-            + c2[:, None] * m2[None, :]
-            + c3[:, None] * m3[None, :]
-            + c4[:, None] * m4[None, :]
-            + c5[:, None] * m5[None, :]
-            + c6[:, None] * m6[None, :]
-            + c7[:, None] * m7[None, :]
-        )
 
     # =========================================================================
     # 0. Native Hypercube Gray-Code Jacobi-4 Kernels (N = 2..4, 3 rounds/sweep!)
@@ -591,7 +497,7 @@ try:
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
             a_n_sp = a_sp * inv_scale
-            G = _gram4_2d(a_n_sp, BLOCK_M)
+            G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
         else:
             scale = tl.full([], 0.0, dtype=tl.float32)
             for m0 in range(0, M, BLOCK_M):
@@ -612,7 +518,7 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 a_n = a_t * inv_scale
-                G = G + _gram4_2d(a_n, BLOCK_M)
+                G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -655,7 +561,7 @@ try:
 
         v_scaled = tl.where(nn_mask, V * inv_sn[None, :], 0.0)
         if SINGLE_PASS:
-            u_sp = _matmul4_2d(a_n_sp, v_scaled, BLOCK_M)
+            u_sp = tl.sum(a_n_sp[:, :, None] * v_scaled[None, :, :], axis=1)
             tl.store(U_ptr + base_mn + sp_m64 * N + col, u_sp.to(U_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for m0 in range(0, M, BLOCK_M):
@@ -666,7 +572,7 @@ try:
                 u_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 a_n = a_t * inv_scale
-                u_t = _matmul4_2d(a_n, v_scaled, BLOCK_M)
+                u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
                 tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -714,7 +620,7 @@ try:
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
             a_n_sp = a_sp * inv_scale
-            G = _gram4_2d(a_n_sp, BLOCK_M)
+            G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
         else:
             scale = z64
             for m0 in range(0, M, BLOCK_M):
@@ -735,7 +641,7 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 a_n = a_t * inv_scale
-                G = G + _gram4_2d(a_n, BLOCK_M)
+                G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -778,7 +684,7 @@ try:
 
         v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
         if SINGLE_PASS:
-            u_sp = _matmul4_2d(a_n_sp, v_scaled, BLOCK_M)
+            u_sp = tl.sum(a_n_sp[:, :, None] * v_scaled[None, :, :], axis=1)
             tl.store(U_ptr + base_mn + sp_m64 * N + col, u_sp.to(U_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for m0 in range(0, M, BLOCK_M):
@@ -789,7 +695,7 @@ try:
                 u_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 a_n = a_t * inv_scale
-                u_t = _matmul4_2d(a_n, v_scaled, BLOCK_M)
+                u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
                 tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -826,7 +732,7 @@ try:
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
             a_n_sp = a_sp * inv_scale
-            G = _gram4_2d(a_n_sp, BLOCK_M)
+            G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
         else:
             scale = tl.full([], 0.0, dtype=tl.float32)
             for m0 in range(0, M, BLOCK_M):
@@ -847,7 +753,7 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 a_n = a_t * inv_scale
-                G = G + _gram4_2d(a_n, BLOCK_M)
+                G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -884,7 +790,7 @@ try:
         p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
 
         if SINGLE_PASS:
-            q_sp = _matmul4_2d(a_n_sp, p_mat, BLOCK_M)
+            q_sp = tl.sum(a_n_sp[:, :, None] * p_mat[None, :, :], axis=1)
             tl.store(Q_ptr + base_mn + sp_m64 * N + col, q_sp.to(Q_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for m0 in range(0, M, BLOCK_M):
@@ -895,7 +801,7 @@ try:
                 q_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 a_n = a_t * inv_scale
-                q_t = _matmul4_2d(a_n, p_mat, BLOCK_M)
+                q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
                 tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -939,7 +845,7 @@ try:
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
             a_n_sp = a_sp * inv_scale
-            G = _gram4_2d(a_n_sp, BLOCK_M)
+            G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
         else:
             scale = z64
             for m0 in range(0, M, BLOCK_M):
@@ -960,7 +866,7 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 a_n = a_t * inv_scale
-                G = G + _gram4_2d(a_n, BLOCK_M)
+                G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -997,7 +903,7 @@ try:
         p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
 
         if SINGLE_PASS:
-            q_sp = _matmul4_2d(a_n_sp, p_mat, BLOCK_M)
+            q_sp = tl.sum(a_n_sp[:, :, None] * p_mat[None, :, :], axis=1)
             tl.store(Q_ptr + base_mn + sp_m64 * N + col, q_sp.to(Q_ptr.dtype.element_ty), mask=sp_mask)
         else:
             for m0 in range(0, M, BLOCK_M):
@@ -1008,7 +914,7 @@ try:
                 q_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 a_n = a_t * inv_scale
-                q_t = _matmul4_2d(a_n, p_mat, BLOCK_M)
+                q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
                 tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     # =========================================================================
@@ -1062,7 +968,7 @@ try:
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
             a_n = a_t * inv_scale
-            G = G + _gram8_2d(a_n, BLOCK_M)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1116,7 +1022,7 @@ try:
             u_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
             a_n = a_t * inv_scale
-            u_t = _matmul8_2d(a_n, v_scaled, BLOCK_M)
+            u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1172,7 +1078,7 @@ try:
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
             a_n = a_t * inv_scale
-            G = G + _gram8_2d(a_n, BLOCK_M)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1225,7 +1131,7 @@ try:
             u_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
             a_n = a_t * inv_scale
-            u_t = _matmul8_2d(a_n, v_scaled, BLOCK_M)
+            u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
             tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1270,7 +1176,7 @@ try:
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
             a_n = a_t * inv_scale
-            G = G + _gram8_2d(a_n, BLOCK_M)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1314,7 +1220,7 @@ try:
             q_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
             a_n = a_t * inv_scale
-            q_t = _matmul8_2d(a_n, p_mat, BLOCK_M)
+            q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1366,7 +1272,7 @@ try:
             a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
             a_n = a_t * inv_scale
-            G = G + _gram8_2d(a_n, BLOCK_M)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
 
         diag_mask = row == col
         off_mask = row != col
@@ -1410,7 +1316,7 @@ try:
             q_idx = base_mn + m64 * N + col
             a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
             a_n = a_t * inv_scale
-            q_t = _matmul8_2d(a_n, p_mat, BLOCK_M)
+            q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
             tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     # =========================================================================
@@ -2277,7 +2183,7 @@ def triton_hjacobi4_svd_fwd(
     nw = 1 if num_warps is None else int(num_warps)
     if compute_dtype == torch.float32:
         sw = 7 if max_sweeps is None else int(max_sweeps)
-        bm = 16 if M <= 16 else (32 if M <= 32 else (64 if M <= 64 else 32))
+        bm = 16 if M <= 16 else 32
         sp = bool(M <= bm)
         try:
             _hjacobi4_svd_fp32_kernel[(B,)](
@@ -2333,7 +2239,7 @@ def triton_hjacobi4_polar_fwd(
 
     if compute_dtype == torch.float32:
         sw = 7 if max_sweeps is None else int(max_sweeps)
-        bm = 16 if M <= 16 else (32 if M <= 32 else (64 if M <= 64 else 32))
+        bm = 16 if M <= 16 else 32
         sp = bool(M <= bm)
         try:
             _hjacobi4_polar_fp32_kernel[(B,)](
@@ -2391,7 +2297,7 @@ def triton_hjacobi8_svd_fwd(
     nw = 1 if num_warps is None else int(num_warps)
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
-        bm = 64 if M >= 64 else (32 if M >= 32 else 16)
+        bm = 32 if M >= 32 else 16
         try:
             _hjacobi8_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
@@ -2407,7 +2313,7 @@ def triton_hjacobi8_svd_fwd(
             return None
 
     sw = 11 if max_sweeps is None else int(max_sweeps)
-    bm = 32 if M >= 32 else 16
+    bm = 16
     try:
         _hjacobi8_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
@@ -2445,7 +2351,7 @@ def triton_hjacobi8_polar_fwd(
 
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
-        bm = 64 if M >= 64 else (32 if M >= 32 else 16)
+        bm = 32 if M >= 32 else 16
         try:
             _hjacobi8_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
@@ -2461,7 +2367,7 @@ def triton_hjacobi8_polar_fwd(
             return None
 
     sw = 11 if max_sweeps is None else int(max_sweeps)
-    bm = 32 if M >= 32 else 16
+    bm = 16
     try:
         _hjacobi8_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,

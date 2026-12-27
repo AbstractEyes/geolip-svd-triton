@@ -77,14 +77,19 @@ def _emit_load_cols(
             f"{indent}{prefix}0{suffix}, {prefix}2{suffix} = tl.split(_e4); {prefix}1{suffix}, {prefix}3{suffix} = tl.split(_o4)",
         ]
     if n == 8:
-        return [
-            f"{indent}_c8 = tl.arange(0, 8); _m8 = ({row_var}[:, None] < M) & (_c8[None, :] < 8)",
-            f"{indent}_t8 = tl.load({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _c8[None, :], mask=_m8, other=0.0).to(DTYPE){sc}",
-            f"{indent}_e8, _o8 = tl.split(tl.reshape(_t8, (BLOCK_M, 4, 2)))",
-            f"{indent}_ee8, _eo8 = tl.split(tl.reshape(_e8, (BLOCK_M, 2, 2))); _oe8, _oo8 = tl.split(tl.reshape(_o8, (BLOCK_M, 2, 2)))",
-            f"{indent}{prefix}0{suffix}, {prefix}4{suffix} = tl.split(_ee8); {prefix}2{suffix}, {prefix}6{suffix} = tl.split(_eo8)",
-            f"{indent}{prefix}1{suffix}, {prefix}5{suffix} = tl.split(_oe8); {prefix}3{suffix}, {prefix}7{suffix} = tl.split(_oo8)",
+        lines_f32 = [
+            f"{indent}    _c8 = tl.arange(0, 8); _m8 = ({row_var}[:, None] < M) & (_c8[None, :] < 8)",
+            f"{indent}    _t8 = tl.load({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _c8[None, :], mask=_m8, other=0.0).to(DTYPE){sc}",
+            f"{indent}    _e8, _o8 = tl.split(tl.reshape(_t8, (BLOCK_M, 4, 2)))",
+            f"{indent}    _ee8, _eo8 = tl.split(tl.reshape(_e8, (BLOCK_M, 2, 2))); _oe8, _oo8 = tl.split(tl.reshape(_o8, (BLOCK_M, 2, 2)))",
+            f"{indent}    {prefix}0{suffix}, {prefix}4{suffix} = tl.split(_ee8); {prefix}2{suffix}, {prefix}6{suffix} = tl.split(_eo8)",
+            f"{indent}    {prefix}1{suffix}, {prefix}5{suffix} = tl.split(_oe8); {prefix}3{suffix}, {prefix}7{suffix} = tl.split(_oo8)",
         ]
+        lines_f64 = [
+            f"{indent}    {prefix}{k}{suffix} = tl.load({ptr} + {base} + {row_var}.to(tl.int64) * 8 + {k}, mask={mask_var}, other=0.0).to(DTYPE){sc}"
+            for k in range(8)
+        ]
+        return [f"{indent}if DTYPE == tl.float32:"] + lines_f32 + [f"{indent}else:"] + lines_f64
     return [
         f"{indent}{prefix}{k}{suffix} = tl.load({ptr} + {base} + {row_var}.to(tl.int64) * {n} + {k}, mask={mask_var}, other=0.0).to(DTYPE){sc}"
         for k in range(n)
@@ -100,7 +105,7 @@ def _emit_store_cols(
     n: int,
     prefix: str,
 ) -> List[str]:
-    """Emit zero-permute binary tl.join + coalesced 2D STG.128 store for N in {2,4,8}, else strided 1D stores."""
+    """Emit zero-permute binary tl.join + coalesced 2D STG.128 store for N in {2,4} (all dtypes) and N=8 (fp32 only)."""
     if n == 2:
         return [
             f"{indent}_sc2 = tl.arange(0, 2); _sm2 = ({row_var}[:, None] < M) & (_sc2[None, :] < 2)",
@@ -113,11 +118,16 @@ def _emit_store_cols(
             f"{indent}tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 4 + _sc4[None, :], _st4.to({ptr}.dtype.element_ty), mask=_sm4)",
         ]
     if n == 8:
-        return [
-            f"{indent}_sc8 = tl.arange(0, 8); _sm8 = ({row_var}[:, None] < M) & (_sc8[None, :] < 8)",
-            f"{indent}_st8 = tl.reshape(tl.join(tl.reshape(tl.join(tl.join({prefix}0, {prefix}4), tl.join({prefix}2, {prefix}6)), (BLOCK_M, 4)), tl.reshape(tl.join(tl.join({prefix}1, {prefix}5), tl.join({prefix}3, {prefix}7)), (BLOCK_M, 4))), (BLOCK_M, 8))",
-            f"{indent}tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _sc8[None, :], _st8.to({ptr}.dtype.element_ty), mask=_sm8)",
+        lines_f32 = [
+            f"{indent}    _sc8 = tl.arange(0, 8); _sm8 = ({row_var}[:, None] < M) & (_sc8[None, :] < 8)",
+            f"{indent}    _st8 = tl.reshape(tl.join(tl.reshape(tl.join(tl.join({prefix}0, {prefix}4), tl.join({prefix}2, {prefix}6)), (BLOCK_M, 4)), tl.reshape(tl.join(tl.join({prefix}1, {prefix}5), tl.join({prefix}3, {prefix}7)), (BLOCK_M, 4))), (BLOCK_M, 8))",
+            f"{indent}    tl.store({ptr} + {base} + {row_var}[:, None].to(tl.int64) * 8 + _sc8[None, :], _st8.to({ptr}.dtype.element_ty), mask=_sm8)",
         ]
+        lines_f64 = [
+            f"{indent}    tl.store({ptr} + {base} + {row_var}.to(tl.int64) * 8 + {r}, {prefix}{r}.to({ptr}.dtype.element_ty), mask={mask_var})"
+            for r in range(8)
+        ]
+        return [f"{indent}if DTYPE == tl.float32:"] + lines_f32 + [f"{indent}else:"] + lines_f64
     return [
         f"{indent}tl.store({ptr} + {base} + {row_var}.to(tl.int64) * {n} + {r}, {prefix}{r}.to({ptr}.dtype.element_ty), mask={mask_var})"
         for r in range(n)
