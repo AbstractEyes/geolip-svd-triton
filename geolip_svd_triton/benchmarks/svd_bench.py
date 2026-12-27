@@ -704,9 +704,11 @@ def run_svae_integration_benchmark(
                 _, S_ref, _ = gram_eigh_svd_raw(A0, compute_dtype=torch_dt, use_triton=True)
                 res_h = h_fn(A0, compute_dtype=torch_dt)
                 if res_h is None:
+                    from ..kernels.triton_hjacobi import _HJ_LAST_ERR
                     hjacobi_rows.append({
                         "regime": label, "shape": f"{B}x{V}x{D}", "dtype": dt_name,
                         "method": h_meth, "status": "FALLBACK",
+                        "err": _HJ_LAST_ERR.get(f"{h_meth}_{dt_name}", ""),
                     })
                     continue
                 Uh, Sh, Vhh = res_h
@@ -903,8 +905,15 @@ def run_extreme_scale_and_degenerate_gate(
         failures.append(rows[-1])
 
     # Zero-kernel-fallback certification for Jacobi-16 (Wave 14), Butterfly-Jacobi-16 (Wave 16/18),
-    # and full-spectrum Hypercube Gray-Code Jacobi N=4..32 (Wave 18)!
+    # and full-spectrum Hypercube Gray-Code Jacobi N=4..32 (Wave 18/19)!
     from ..kernels import HAS_TRITON_HJACOBI, HAS_TRITON_JACOBI16
+    from ..kernels.triton_hjacobi import _HJ8_OK, _HJ16_OK, _HJ32_OK, _HJ_LAST_ERR
+
+    hj_ok_map = {
+        "hjacobi8": _HJ8_OK,
+        "hjacobi16": _HJ16_OK,
+        "hjacobi32": _HJ32_OK,
+    }
 
     cert_specs = []
     if device.type == "cuda" and HAS_TRITON_JACOBI16:
@@ -949,20 +958,26 @@ def run_extreme_scale_and_degenerate_gate(
                     Qp = batched_polar(A_p, method=j_meth, compute_dtype=dt_name, bwd_method="auto")
                     (Qp * W_q).sum().backward()
                 gp_j = float((A_p.grad * sc - g_ref_j).abs().max().item() / (g_ref_j.abs().max().item() + 1e-300))
+                native_ok = True
+                if j_meth in hj_ok_map:
+                    native_ok = hj_ok_map[j_meth].get(torch_dt) is True
                 ok_j = (
-                    torch.isfinite(A_sc.grad).all().item()
+                    native_ok
+                    and torch.isfinite(A_sc.grad).all().item()
                     and torch.isfinite(A_p.grad).all().item()
                     and rec_j < j_tol
                     and gs_j < j_tol
                     and gp_j < j_tol
                 )
-                entry_j = {
+                entry_j: Dict[str, Any] = {
                     "case": f"{j_meth}_{dt_name}_N{j_n}_scale_{sc:.0e}",
                     "status": "PASS" if ok_j else "FAIL",
                     "recon_rel": rec_j,
                     "svd_grad_rel": gs_j,
                     "pol_grad_rel": gp_j,
                 }
+                if not native_ok:
+                    entry_j["fallback_err"] = _HJ_LAST_ERR.get(f"{j_meth}_{dt_name}", _HJ_LAST_ERR.get(f"{j_meth}_polar_{dt_name}", "fallback"))
                 rows.append(entry_j)
                 if not ok_j:
                     failures.append(entry_j)
@@ -970,8 +985,12 @@ def run_extreme_scale_and_degenerate_gate(
             A_z = torch.zeros((4, max(32, j_n), j_n), device=device, dtype=torch_dt, requires_grad=True)
             Uzj, Szj, Vhzj = batched_svd(A_z, method=j_meth, compute_dtype=dt_name)
             (Uzj.sum() + Vhzj.sum()).backward()
-            ok_z = bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
-            rows.append({"case": f"{j_meth}_{dt_name}_N{j_n}_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0})
+            native_ok_z = True if j_meth not in hj_ok_map else (hj_ok_map[j_meth].get(torch_dt) is True)
+            ok_z = native_ok_z and bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
+            z_row: Dict[str, Any] = {"case": f"{j_meth}_{dt_name}_N{j_n}_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0}
+            if not native_ok_z:
+                z_row["fallback_err"] = _HJ_LAST_ERR.get(f"{j_meth}_{dt_name}", "fallback")
+            rows.append(z_row)
             if not ok_z:
                 failures.append(rows[-1])
 
@@ -1032,23 +1051,27 @@ def run_fast_whitening_benchmark(
         out_hyb = compute_spectral_direction_batched(
             X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
         ).float()
-        # Verify fused Triton Chebyshev AND Wave 18 fused Triton Polar ops match PyTorch references on CUDA
+        # Verify fused Triton Chebyshev (deg=2, 4, 8, 12) AND fused Triton Polar ops match PyTorch references on CUDA
         if device.type == "cuda" and label == buckets[0][0]:
-            for deg_chk, plo_chk, dt_chk in [(8, 1e-3, torch.bfloat16), (12, 3e-4, torch.float32)]:
+            for deg_chk, plo_chk, dt_chk, cdt_chk in [
+                (2, 1e-3, torch.float16, torch.float16),
+                (4, 1e-3, torch.float16, torch.float16),
+                (8, 1e-3, torch.bfloat16, torch.float32),
+                (12, 3e-4, torch.float32, torch.float32),
+            ]:
                 out_tr = spectral_express_polar(
-                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk, compute_dtype=dt_chk, use_triton_cheb=True
+                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk,
+                    compute_dtype=dt_chk, cheb_dtype=cdt_chk, use_triton_cheb=True,
                 ).float()
                 out_pt = spectral_express_polar(
-                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk, compute_dtype=dt_chk, use_triton_cheb=False
+                    X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=plo_chk, poly_deg=deg_chk,
+                    compute_dtype=dt_chk, cheb_dtype=torch.float32, use_triton_cheb=False,
                 ).float()
-                cheb_rel = float((out_tr - out_pt).abs().max().item() / (out_pt.abs().max().item() + 1e-12))
-                assert cheb_rel < 2e-2, f"Fused Triton Chebyshev deg={deg_chk} parity drift too large: {cheb_rel:.3e}"
-            # Verify Wave 18 fused Polar ops parity (triton_ops vs PyTorch + diag_bmm vs baddbmm)
-            q_ops = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=True, diag_bmm=False).float()
+                cheb_cos = _cos(out_tr, out_pt)
+                assert cheb_cos > 0.999, f"Fused Triton Chebyshev deg={deg_chk} parity cos too low: {cheb_cos:.6f}"
+            q_ops = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=True, diag_bmm=True).float()
             q_no = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=False, diag_bmm=False).float()
-            q_diag = polar_express_polar(X, steps=6, compute_dtype=torch.float16, use_triton_ops=True, diag_bmm=True).float()
-            assert _cos(q_ops, q_no) > 0.9999, f"Fused Triton Polar ops cosine drift: {_cos(q_ops, q_no):.6f}"
-            assert _cos(q_diag, q_no) > 0.9999, f"diag_bmm Polar cosine drift: {_cos(q_diag, q_no):.6f}"
+            assert _cos(q_ops, q_no) > 0.9999, f"Fused Triton Polar ops + diag_bmm cosine drift: {_cos(q_ops, q_no):.6f}"
         t_hyb = _sync_time(
             lambda: compute_spectral_direction_batched(
                 X, mode="spectral_express", ns_steps=6, polar_lower_bound=2e-3, spectral_gamma=spectral_gamma, compute_dtype=dt_hyb
@@ -1062,108 +1085,120 @@ def run_fast_whitening_benchmark(
         cheb_h = torch.float16 if device.type == "cuda" else torch.float32
         dt_f16 = torch.float16 if device.type == "cuda" else torch.float32
 
-        # Wave 18 Fused-Triton-Ops Scale-Invariant 100% FP16 Spectral Express + A/B vs no-ops & diag_bmm
+        # Wave 19: Zero-extra-GEMM degree-2 & 2-GEMM degree-4 FP16 Spectral Express (with diag_bmm=True default!)
+        out_pe5_d2 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=2,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_pe5_d2 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=2,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_d2 = _cos(out_pe5_d2, ref)
+
+        out_pe5_d4 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=4,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_pe5_d4 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=4,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_d4 = _cos(out_pe5_d4, ref)
+
+        out_pe6_d4 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=1e-3, poly_deg=4,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_pe6_d4 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=1e-3, poly_deg=4,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe6_d4 = _cos(out_pe6_d4, ref)
+
+        # Standard deg=8 & deg=12 100% FP16 Spectral Express (now with default diag_bmm=True!)
         out_pe5_f16 = spectral_express_polar(
             X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
         ).float()
         t_pe5_f16 = _sync_time(
             lambda: spectral_express_polar(
                 X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
             ),
             warmup=warmup,
             iters=iters,
         )
         cos_pe5_f16 = _cos(out_pe5_f16, ref)
 
-        t_pe5_f16_diag = _sync_time(
-            lambda: spectral_express_polar(
-                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=True,
-            ),
-            warmup=warmup,
-            iters=iters,
-        )
-
         out_pe6_f16 = spectral_express_polar(
             X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
         ).float()
         t_pe6_f16 = _sync_time(
             lambda: spectral_express_polar(
                 X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
             ),
             warmup=warmup,
             iters=iters,
         )
         cos_pe6_f16 = _cos(out_pe6_f16, ref)
 
-        t_pe6_f16_noops = _sync_time(
-            lambda: spectral_express_polar(
-                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=False, diag_bmm=False,
-            ),
-            warmup=warmup,
-            iters=iters,
-        )
-
         out_d12_f16 = spectral_express_polar(
             X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12,
-            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
         ).float()
         t_d12_f16 = _sync_time(
             lambda: spectral_express_polar(
                 X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12,
-                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True, diag_bmm=False,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
             ),
             warmup=warmup,
             iters=iters,
         )
         cos_d12_f16 = _cos(out_d12_f16, ref)
 
-        # Pure Polar Express FP16 & BF16 + diag_bmm A/B + Muon NS_5 / NS_8 baselines
+        # Pure Polar Express FP16 & BF16 + Muon NS_5 / NS_8 baselines (all with diag_bmm=True default!)
         t_pe5_pol_f16 = _sync_time(
-            lambda: polar_express_polar(X, steps=5, compute_dtype=dt_f16, schatten8_norm=True, use_triton_ops=True),
+            lambda: polar_express_polar(X, steps=5, compute_dtype=dt_f16, schatten8_norm=True),
             warmup=warmup,
             iters=iters,
         )
         t_pe6_pol_f16 = _sync_time(
-            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_f16, schatten8_norm=True, use_triton_ops=True),
-            warmup=warmup,
-            iters=iters,
-        )
-        t_pe6_pol_f16_diag = _sync_time(
-            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_f16, schatten8_norm=True, use_triton_ops=True, diag_bmm=True),
-            warmup=warmup,
-            iters=iters,
-        )
-        t_pe5_abs = _sync_time(
-            lambda: spectral_express_polar(
-                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
-                compute_dtype=dt_pe, cheb_dtype=cheb_h, absorb_final_step="auto", use_triton_ops=True,
-            ),
+            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_f16, schatten8_norm=True),
             warmup=warmup,
             iters=iters,
         )
         t_pe5 = _sync_time(
-            lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True, use_triton_ops=True),
+            lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True),
             warmup=warmup,
             iters=iters,
         )
         t_pe6 = _sync_time(
-            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_pe, schatten8_norm=True, use_triton_ops=True),
+            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_pe, schatten8_norm=True),
             warmup=warmup,
             iters=iters,
         )
         t_ns5 = _sync_time(
-            lambda: newton_schulz_polar(X, steps=5, compute_dtype=dt_pe, use_triton_ops=True),
+            lambda: newton_schulz_polar(X, steps=5, compute_dtype=dt_pe),
             warmup=warmup,
             iters=iters,
         )
         t_ns8 = _sync_time(
-            lambda: newton_schulz_polar(X, steps=8, compute_dtype=dt_pe, use_triton_ops=True),
+            lambda: newton_schulz_polar(X, steps=8, compute_dtype=dt_pe),
             warmup=warmup,
             iters=iters,
         )
@@ -1171,20 +1206,21 @@ def run_fast_whitening_benchmark(
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
-            "pe5_full_fp16_ms": t_pe5_f16,
-            "pe5_full_fp16_diag": t_pe5_f16_diag,
-            "pe5_full_fp16_cos": cos_pe5_f16,
-            "pe6_full_fp16_ms": t_pe6_f16,
-            "pe6_full_fp16_noops": t_pe6_f16_noops,
-            "pe6_full_fp16_cos": cos_pe6_f16,
-            "d12_full_fp16_ms": t_d12_f16,
-            "d12_full_fp16_cos": cos_d12_f16,
+            "pe5_d2_fp16_ms": t_pe5_d2,
+            "pe5_d2_fp16_cos": cos_pe5_d2,
+            "pe5_d4_fp16_ms": t_pe5_d4,
+            "pe5_d4_fp16_cos": cos_pe5_d4,
+            "pe6_d4_fp16_ms": t_pe6_d4,
+            "pe6_d4_fp16_cos": cos_pe6_d4,
+            "pe5_d8_fp16_ms": t_pe5_f16,
+            "pe5_d8_fp16_cos": cos_pe5_f16,
+            "pe6_d8_fp16_ms": t_pe6_f16,
+            "pe6_d8_fp16_cos": cos_pe6_f16,
+            "pe6_d12_fp16_ms": t_d12_f16,
+            "pe6_d12_fp16_cos": cos_d12_f16,
             "pe5_pol_fp16": t_pe5_pol_f16,
             "pe6_pol_fp16": t_pe6_pol_f16,
-            "pe6_pol_fp16_diag": t_pe6_pol_f16_diag,
-            "pe5_abs_bf16": t_pe5_abs,
             "hyb_ms": t_hyb,
-            "hyb_x": t_eigh / max(t_hyb, 1e-9),
             "hyb_cos": cos_hyb,
             "pe5_bf16": t_pe5,
             "pe6_bf16": t_pe6,

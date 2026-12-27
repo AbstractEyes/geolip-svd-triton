@@ -276,6 +276,88 @@ if HAS_TRITON_CHEB:
         p = bl + 2.0 * (t4b4 + t8b8)
         tl.store(P_out + offs, p.to(P_out.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _cheb2_p_kernel(
+        H_sym,
+        H2,
+        Inv_s4,
+        AB_ptr,
+        C_ptr,
+        P_out,
+        N,
+        stride_b,
+        stride_r,
+        stride_c,
+        BLOCK: tl.constexpr,
+    ):
+        """Zero-extra-GEMM degree-2 Chebyshev: computes P_2(H_n) = c0*I + c1*U + c2*(2*U^2 - I) directly from (H_sym, H2)!"""
+        b = tl.program_id(0).to(tl.int64)
+        br = tl.program_id(1)
+        bc = tl.program_id(2)
+        offs_r = br * BLOCK + tl.arange(0, BLOCK)
+        offs_c = bc * BLOCK + tl.arange(0, BLOCK)
+        mask = (offs_r[:, None] < N) & (offs_c[None, :] < N)
+        idx = b * stride_b + offs_r[:, None].to(tl.int64) * stride_r + offs_c[None, :].to(tl.int64) * stride_c
+
+        alpha = tl.load(AB_ptr + 0).to(tl.float32)
+        beta = tl.load(AB_ptr + 1).to(tl.float32)
+        c0 = tl.load(C_ptr + 0).to(tl.float32)
+        c1 = tl.load(C_ptr + 1).to(tl.float32)
+        c2 = tl.load(C_ptr + 2).to(tl.float32)
+
+        inv_s4 = tl.load(Inv_s4 + b).to(tl.float32)
+        h = tl.load(H_sym + idx, mask=mask, other=0.0).to(tl.float32)
+        h2 = tl.load(H2 + idx, mask=mask, other=0.0).to(tl.float32)
+
+        diag = tl.where(offs_r[:, None] == offs_c[None, :], 1.0, 0.0)
+        hn = h * inv_s4
+        hn2 = h2 * (inv_s4 * inv_s4)
+        u = alpha * hn + beta * diag
+        u2 = (alpha * alpha) * hn2 + (2.0 * alpha * beta) * hn + (beta * beta) * diag
+        t2 = 2.0 * u2 - diag
+        p = c0 * diag + c1 * u + c2 * t2
+        tl.store(P_out + idx, p.to(P_out.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _cheb4_p_kernel(
+        U_in,
+        T2_in,
+        UT2_in,
+        T2T2_in,
+        C_ptr,
+        P_out,
+        N,
+        stride_b,
+        stride_r,
+        stride_c,
+        BLOCK: tl.constexpr,
+    ):
+        """Fused degree-4 Chebyshev evaluator: computes P_4(H_n) directly from (U, T2, U@T2, T2@T2) with 0 final baddbmm!"""
+        b = tl.program_id(0).to(tl.int64)
+        br = tl.program_id(1)
+        bc = tl.program_id(2)
+        offs_r = br * BLOCK + tl.arange(0, BLOCK)
+        offs_c = bc * BLOCK + tl.arange(0, BLOCK)
+        mask = (offs_r[:, None] < N) & (offs_c[None, :] < N)
+        idx = b * stride_b + offs_r[:, None].to(tl.int64) * stride_r + offs_c[None, :].to(tl.int64) * stride_c
+
+        c0 = tl.load(C_ptr + 0).to(tl.float32)
+        c1 = tl.load(C_ptr + 1).to(tl.float32)
+        c2 = tl.load(C_ptr + 2).to(tl.float32)
+        c3 = tl.load(C_ptr + 3).to(tl.float32)
+        c4 = tl.load(C_ptr + 4).to(tl.float32)
+
+        u = tl.load(U_in + idx, mask=mask, other=0.0).to(tl.float32)
+        t2 = tl.load(T2_in + idx, mask=mask, other=0.0).to(tl.float32)
+        ut2 = tl.load(UT2_in + idx, mask=mask, other=0.0).to(tl.float32)
+        t2t2 = tl.load(T2T2_in + idx, mask=mask, other=0.0).to(tl.float32)
+        diag = tl.where(offs_r[:, None] == offs_c[None, :], 1.0, 0.0)
+
+        t3 = 2.0 * ut2 - u
+        t4 = 2.0 * t2t2 - diag
+        p = c0 * diag + c1 * u + c2 * t2 + c3 * t3 + c4 * t4
+        tl.store(P_out + idx, p.to(P_out.dtype.element_ty), mask=mask)
+
 
 _SCALAR_CACHE: dict[Tuple[object, ...], Tuple[Tensor, Tensor]] = {}
 
@@ -524,3 +606,164 @@ def triton_cheb12_eval(
     Bl.baddbmm_(T4, B4, beta=1.0, alpha=2.0)
     Bl.baddbmm_(T8, B8, beta=1.0, alpha=2.0)
     return Bl if out_dtype == cheb_dtype else Bl.to(out_dtype)
+
+
+def triton_cheb2_eval(
+    H_raw: Tensor,
+    coeffs: Tuple[float, ...],
+    *,
+    poly_lo: float = 1e-3,
+    safety: float = 1.01,
+    out_dtype: torch.dtype = torch.float32,
+    cheb_dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Zero-extra-GEMM fused Triton degree-2 Chebyshev polynomial P_2(H_n) over batched N x N matrices.
+
+    Computes ONLY `H2 = H_sym @ H_sym` (already needed for Schatten-4 scaling), then writes `P_2(H_n)`
+    in-place directly into `H_sym` via one Triton kernel (`0` extra GEMMs, `0.9995-0.9998` cosine for
+    `gamma in [-0.10, -0.05]`).
+    """
+    assert HAS_TRITON_CHEB and H_raw.is_cuda, "triton_cheb2_eval requires CUDA + Triton"
+    assert H_raw.ndim == 3 and H_raw.shape[1] == H_raw.shape[2], f"Expected (B, N, N), got {H_raw.shape}"
+    assert len(coeffs) == 3, f"Expected 3 degree-2 coefficients, got {len(coeffs)}"
+    assert cheb_dtype in (torch.float32, torch.float16), f"cheb_dtype must be fp32 or fp16, got {cheb_dtype}"
+
+    B, N, _ = H_raw.shape
+    H_c = H_raw.contiguous()
+    use_scale = cheb_dtype == torch.float16
+    if use_scale:
+        f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
+        inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
+    else:
+        inv_f = H_c
+    H_sym = torch.empty((B, N, N), device=H_raw.device, dtype=cheb_dtype)
+
+    BLOCK = 32
+    grid_2d = (B, triton.cdiv(N, BLOCK), triton.cdiv(N, BLOCK))
+    _symmetrize_fp32_kernel[grid_2d](
+        H_c,
+        H_sym,
+        inv_f,
+        N,
+        H_c.stride(0),
+        H_c.stride(1),
+        H_c.stride(2),
+        H_sym.stride(0),
+        H_sym.stride(1),
+        H_sym.stride(2),
+        USE_SCALE=use_scale,
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+
+    H2 = torch.empty_like(H_sym)
+    torch.bmm(H_sym, H_sym, out=H2)
+    s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
+    inv_s4 = (1.0 / s4).contiguous()
+
+    ab_t, c_t = _get_cached_cheb_scalars(H_raw.device, float(poly_lo), coeffs)
+    P_out = H_sym if out_dtype == cheb_dtype else torch.empty((B, N, N), device=H_raw.device, dtype=out_dtype)
+    _cheb2_p_kernel[grid_2d](
+        H_sym,
+        H2,
+        inv_s4,
+        ab_t,
+        c_t,
+        P_out,
+        N,
+        H_sym.stride(0),
+        H_sym.stride(1),
+        H_sym.stride(2),
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+    return P_out
+
+
+def triton_cheb4_eval(
+    H_raw: Tensor,
+    coeffs: Tuple[float, ...],
+    *,
+    poly_lo: float = 1e-3,
+    safety: float = 1.01,
+    out_dtype: torch.dtype = torch.float32,
+    cheb_dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Fused Triton degree-4 Chebyshev polynomial P_4(H_n) over batched N x N matrices (`0` final baddbmm)."""
+    assert HAS_TRITON_CHEB and H_raw.is_cuda, "triton_cheb4_eval requires CUDA + Triton"
+    assert H_raw.ndim == 3 and H_raw.shape[1] == H_raw.shape[2], f"Expected (B, N, N), got {H_raw.shape}"
+    assert len(coeffs) == 5, f"Expected 5 degree-4 coefficients, got {len(coeffs)}"
+    assert cheb_dtype in (torch.float32, torch.float16), f"cheb_dtype must be fp32 or fp16, got {cheb_dtype}"
+
+    B, N, _ = H_raw.shape
+    H_c = H_raw.contiguous()
+    use_scale = cheb_dtype == torch.float16
+    if use_scale:
+        f_norm = torch.linalg.vector_norm(H_c.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24)
+        inv_f = ((float(N) ** 0.25) / f_norm).contiguous()
+    else:
+        inv_f = H_c
+    H_sym = torch.empty((B, N, N), device=H_raw.device, dtype=cheb_dtype)
+
+    BLOCK = 32
+    grid_2d = (B, triton.cdiv(N, BLOCK), triton.cdiv(N, BLOCK))
+    _symmetrize_fp32_kernel[grid_2d](
+        H_c,
+        H_sym,
+        inv_f,
+        N,
+        H_c.stride(0),
+        H_c.stride(1),
+        H_c.stride(2),
+        H_sym.stride(0),
+        H_sym.stride(1),
+        H_sym.stride(2),
+        USE_SCALE=use_scale,
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+
+    H2 = torch.empty_like(H_sym)
+    torch.bmm(H_sym, H_sym, out=H2)
+    s4 = torch.linalg.vector_norm(H2.flatten(1), dim=-1, dtype=torch.float32).clamp_min(1e-24).sqrt() * float(safety)
+    inv_s4 = (1.0 / s4).contiguous()
+
+    ab_t, c_t = _get_cached_cheb_scalars(H_raw.device, float(poly_lo), coeffs)
+    U = torch.empty_like(H_sym)
+    T2 = torch.empty_like(H_sym)
+    _cheb_u_t2_kernel[grid_2d](
+        H_sym,
+        H2,
+        inv_s4,
+        ab_t,
+        U,
+        T2,
+        N,
+        H_sym.stride(0),
+        H_sym.stride(1),
+        H_sym.stride(2),
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+
+    UT2 = H_sym
+    T2T2 = H2
+    torch.bmm(U, T2, out=UT2)
+    torch.bmm(T2, T2, out=T2T2)
+
+    P_out = U if out_dtype == cheb_dtype else torch.empty((B, N, N), device=H_raw.device, dtype=out_dtype)
+    _cheb4_p_kernel[grid_2d](
+        U,
+        T2,
+        UT2,
+        T2T2,
+        c_t,
+        P_out,
+        N,
+        H_sym.stride(0),
+        H_sym.stride(1),
+        H_sym.stride(2),
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+    return P_out

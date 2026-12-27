@@ -571,11 +571,15 @@ try:
         return tl.reshape(tl.permute(tl.join(a2, b2), (0, 2, 1)), (16, 16))
 
     @triton.jit
-    def _apply_givens_perm_cols_16(X, c1, s1, c2, s2, m2, m4, m8):
-        """Apply 8 disjoint 2x2 Givens rotations with M1 fused algebraically into (c1,s1,c2,s2) + exact 120/120 Pi."""
+    def _apply_givens_perm_cols_16(X, c, s, m1, m2, m4, m8):
+        """Apply 8 disjoint 2x2 Givens rotations (2k, 2k+1) + exact 120/120 15-cycle Pi with ZERO tl.dot!"""
         a, b = tl.split(tl.reshape(X, (16, 8, 2)))
-        a_p = c1[None, :] * a + s1[None, :] * b
-        b_p = c2[None, :] * a + s2[None, :] * b
+        a_r = c[None, :] * a - s[None, :] * b
+        b_r = s[None, :] * a + c[None, :] * b
+        # Fuse stride-1 swap M1 into Givens output for FREE (minimal live register footprint!)
+        m1_b = m1[None, :]
+        a_p = tl.where(m1_b, b_r, a_r)
+        b_p = tl.where(m1_b, a_r, b_r)
         Y = tl.reshape(tl.join(a_p, b_p), (16, 16))
         Y = _xor_swap_cols_16(Y, 2, m2)
         Y = _xor_swap_cols_16(Y, 4, m4)
@@ -735,13 +739,9 @@ try:
                     t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)), 0.0)
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
-                    c1 = tl.where(m1, s, c)
-                    s1 = tl.where(m1, c, -s)
-                    c2 = tl.where(m1, c, s)
-                    s2 = tl.where(m1, -s, c)
-                    G = _apply_givens_perm_cols_16(G, c1, s1, c2, s2, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c1, s1, c2, s2, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c1, s1, c2, s2, m2, m4, m8)
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
         # Zero-tl.dot 10-stage Bitonic descending sort
@@ -870,13 +870,9 @@ try:
                     t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(o64 + tau * tau)), z64)
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
-                    c1 = tl.where(m1, s, c)
-                    s1 = tl.where(m1, c, -s)
-                    c2 = tl.where(m1, c, s)
-                    s2 = tl.where(m1, -s, c)
-                    G = _apply_givens_perm_cols_16(G, c1, s1, c2, s2, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c1, s1, c2, s2, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c1, s1, c2, s2, m2, m4, m8)
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
@@ -994,13 +990,9 @@ try:
                     t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)), 0.0)
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
-                    c1 = tl.where(m1, s, c)
-                    s1 = tl.where(m1, c, -s)
-                    c2 = tl.where(m1, c, s)
-                    s2 = tl.where(m1, -s, c)
-                    G = _apply_givens_perm_cols_16(G, c1, s1, c2, s2, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c1, s1, c2, s2, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c1, s1, c2, s2, m2, m4, m8)
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
@@ -1103,13 +1095,9 @@ try:
                     t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(o64 + tau * tau)), z64)
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
-                    c1 = tl.where(m1, s, c)
-                    s1 = tl.where(m1, c, -s)
-                    c2 = tl.where(m1, c, s)
-                    s2 = tl.where(m1, -s, c)
-                    G = _apply_givens_perm_cols_16(G, c1, s1, c2, s2, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c1, s1, c2, s2, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c1, s1, c2, s2, m2, m4, m8)
+                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)

@@ -281,13 +281,13 @@ def newton_schulz_polar(
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = False,
     use_triton_ops: bool = True,
-    diag_bmm: bool = False,
+    diag_bmm: bool = True,
 ) -> Tensor:
     """Canonical Muon quintic Newton-Schulz orthogonalization baseline (Jordan et al., 2024).
 
     Supports 2D (M, N) or batched (*, M, N). Returns approximate polar factor matching input dtype.
     Uses zero-allocation `vector_norm(..., dtype=float32)`, fused 1-pass Triton pre-scale & Step-1
-    Schatten-8 kernels, cuBLAS `torch.baddbmm` epilogue fusion, and ping-pong `out=` buffers.
+    Schatten-8 kernels, `triton_add_diag_inplace + bmm` zero-extra-read updates, and ping-pong `out=` buffers.
     """
     from .kernels import HAS_TRITON_POLAR_OPS, triton_add_diag_inplace, triton_s8_step1_poly
 
@@ -470,13 +470,13 @@ def polar_express_polar(
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = True,
     use_triton_ops: bool = True,
-    diag_bmm: bool = False,
+    diag_bmm: bool = True,
 ) -> Tensor:
     """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
 
     Uses fused 1-pass Triton pre-scale + transpose + cast (`triton_scale_cast_wide`), fused
-    Step-1 Schatten-8 polynomial builder (`triton_s8_step1_poly`), cuBLAS `torch.baddbmm` epilogue
-    fusion, and ping-pong `out=` buffers for zero temporary fp32 copies and minimal HBM churn.
+    Step-1 Schatten-8 polynomial builder (`triton_s8_step1_poly`), `triton_add_diag_inplace + bmm`
+    zero-extra-read updates, and ping-pong `out=` buffers for minimal HBM churn.
     Supports scale-invariant 312 TFLOPS `torch.float16` (`m^0.25 / ||X||_F` fp32 pre-scaling:
     10x tighter mantissa accuracy than bf16 across 1e-15..1e+15 with zero overflow/underflow).
     """
@@ -526,10 +526,14 @@ def spectral_express_coeffs(
 ) -> Tuple[float, ...]:
     """Cached Lawson-minimax Chebyshev coefficients for f(s) = max(s, floor)^spectral_gamma on [poly_lo, 1.0].
 
-    Supports `poly_deg=8` (3 tiny N x N GEMMs) and `poly_deg=12` (5 tiny N x N GEMMs for kappa >= 1000).
+    Supports:
+      - `poly_deg=2`:  0 extra GEMMs beyond Schatten-4 `H^2` (`0.9995-0.9998` cos for `gamma in [-0.10, -0.05]`)
+      - `poly_deg=4`:  2 tiny `m x m` GEMMs, 0 final `baddbmm` (`0.9997-0.9999` cos!)
+      - `poly_deg=8`:  3 tiny `m x m` GEMMs
+      - `poly_deg=12`: 5 tiny `m x m` GEMMs (high-precision `kappa >= 1000`)
     """
     deg = int(poly_deg)
-    assert deg in (8, 12), f"poly_deg must be 8 or 12, got {deg}"
+    assert deg in (2, 4, 8, 12), f"poly_deg must be 2, 4, 8, or 12, got {deg}"
     grid = np.unique(
         np.concatenate([
             np.geomspace(poly_lo, 1.0, 2500),
@@ -566,15 +570,16 @@ def spectral_express_polar(
     absorb_final_step: bool | str = False,
     exact_h: bool = False,
     use_triton_ops: bool = True,
-    diag_bmm: bool = False,
+    diag_bmm: bool = True,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
     1. Computes Polar factor Q ~= U V^T via single-pass wide-layout Schatten-8 Polar Express in
        `compute_dtype` (scale-invariant `fp16` for 312 TFLOPS + 10-bit TF32-class precision, `bf16`,
-       or `fp32/TF32`) with fused Triton pre-scale and Step-1 Schatten-8 kernels (zero double norm!).
+       or `fp32/TF32`) with fused Triton pre-scale, Step-1 Schatten-8, and `diag_bmm` kernels.
     2. Evaluates the small (m x m) Hermitian factor H = 0.5*(Q X^T + X Q^T) and Lawson-minimax
-       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 or scale-invariant `cheb_dtype=torch.float16`.
+       Chebyshev polynomial p(H_n) ~= S^gamma (`poly_deg in {2, 4, 8, 12}`) in fp32/fp64 or
+       scale-invariant `cheb_dtype=torch.float16`.
     3. When `absorb_final_step=True` (or `"auto"` on rectangular matrices `max(M,N) > 1.2*min(M,N)` with
        `steps >= 2`), algebraically absorbs `W = p(H)` into the final Polar Express step
        (`M = a_l*W + W@B_l; D = M@X`), eliminating one rectangular GEMM!
@@ -585,6 +590,8 @@ def spectral_express_polar(
         HAS_TRITON_CHEB,
         HAS_TRITON_POLAR_OPS,
         triton_add_diag_inplace,
+        triton_cheb2_eval,
+        triton_cheb4_eval,
         triton_cheb12_eval,
         triton_cheb8_eval,
         triton_s8_step1_poly,
@@ -610,8 +617,9 @@ def spectral_express_polar(
     )
 
     def _eval_cheb_poly(H_raw: Tensor, coeffs: Tuple[float, ...], B_sz: int, n_dim: int) -> Tensor:
-        if use_triton_cheb and HAS_TRITON_CHEB and H_raw.is_cuda and int(poly_deg) in (8, 12) and poly_dt == torch.float32:
-            cheb_fn = triton_cheb8_eval if int(poly_deg) == 8 else triton_cheb12_eval
+        deg_i = int(poly_deg)
+        if use_triton_cheb and HAS_TRITON_CHEB and H_raw.is_cuda and deg_i in (2, 4, 8, 12) and poly_dt == torch.float32:
+            cheb_fn = {2: triton_cheb2_eval, 4: triton_cheb4_eval, 8: triton_cheb8_eval, 12: triton_cheb12_eval}[deg_i]
             return cheb_fn(
                 H_raw,
                 coeffs,
@@ -634,9 +642,17 @@ def spectral_express_polar(
         U = alpha * Hn + beta * eye
         U2 = (alpha * alpha) * Hn2 + (2.0 * alpha * beta) * Hn + (beta * beta) * eye
         T2 = 2.0 * U2 - eye
+        if deg_i == 2:
+            c0, c1, c2 = coeffs
+            P = c0 * eye + c1 * U + c2 * T2
+            return P.to(dt)
         T3 = 2.0 * torch.bmm(U, T2) - U
         T4 = 2.0 * torch.bmm(T2, T2) - eye
-        if int(poly_deg) == 8:
+        if deg_i == 4:
+            c0, c1, c2, c3, c4 = coeffs
+            P = c0 * eye + c1 * U + c2 * T2 + c3 * T3 + c4 * T4
+            return P.to(dt)
+        if deg_i == 8:
             c0, c1, c2, c3, c4, c5, c6, c7, c8 = coeffs
             B_high = c5 * U + c6 * T2 + c7 * T3 + c8 * T4
             P = (

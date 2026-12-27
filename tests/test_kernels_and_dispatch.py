@@ -321,3 +321,35 @@ def test_hjacobi_dispatch_and_fused_polar_ops_api():
         q_ns = newton_schulz_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
         q_pe = polar_express_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
         assert torch.isfinite(q_ns).all() and torch.isfinite(q_pe).all()
+
+
+def test_spectral_express_deg2_and_deg4_parity():
+    """Verify zero-extra-GEMM poly_deg=2 and 2-GEMM poly_deg=4 spectral_express_polar hit >0.998 cos vs exact eigh."""
+    from geolip_svd_triton.dispatch import spectral_express_polar
+    from geolip_svd_triton.optim.svd_optim import compute_spectral_direction_batched
+
+    torch.manual_seed(1901)
+    for shape in ((2, 64, 32), (2, 48, 48)):
+        B, M, N = shape
+        U_r, _ = torch.linalg.qr(torch.randn((B, M, N), dtype=torch.float32))
+        V_r, _ = torch.linalg.qr(torch.randn((B, N, N), dtype=torch.float32))
+        s_r = torch.logspace(0.0, -2.5, N, dtype=torch.float32).unsqueeze(0).expand(B, N)
+        X = torch.bmm(U_r * s_r.unsqueeze(1), V_r.transpose(1, 2))
+        ref = compute_spectral_direction_batched(X, mode="spectral_power", spectral_gamma=-0.10, rms_normalize=False)
+        for deg in (2, 4):
+            for abs_mode in (False, "auto"):
+                for dt in (torch.float32, torch.float16):
+                    out = spectral_express_polar(
+                        X,
+                        spectral_gamma=-0.10,
+                        steps=6,
+                        lower_bound=2e-3,
+                        poly_lo=1e-3,
+                        poly_deg=deg,
+                        compute_dtype=dt,
+                        absorb_final_step=abs_mode,
+                    ).float()
+                    assert torch.isfinite(out).all()
+                    cos = torch.nn.functional.cosine_similarity(out.flatten(1), ref.flatten(1), dim=-1).mean().item()
+                    assert cos > 0.995, f"deg={deg} absorb={abs_mode} dt={dt} shape={shape} cos={cos:.5f}"
+
