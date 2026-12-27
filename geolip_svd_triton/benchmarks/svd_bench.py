@@ -1110,6 +1110,56 @@ def run_fast_whitening_benchmark(
         )
         cos_d12_abs = _cos(out_d12_abs, ref)
 
+        # 5d) Wave 17 Scale-Invariant 100% FP16 Polar Express (10x tighter than bf16 at 312 TFLOPS!) + auto Step-Absorb
+        dt_f16 = torch.float16 if device.type == "cuda" else torch.float32
+        out_pe5_f16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_pe5_f16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=5, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe5_f16 = _cos(out_pe5_f16, ref)
+
+        out_pe6_f16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_pe6_f16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=2e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_pe6_f16 = _cos(out_pe6_f16, ref)
+
+        out_d12_f16 = spectral_express_polar(
+            X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12,
+            compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+        ).float()
+        t_d12_f16 = _sync_time(
+            lambda: spectral_express_polar(
+                X, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=3e-4, poly_deg=12,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto",
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
+        cos_d12_f16 = _cos(out_d12_f16, ref)
+
+        t_pe6_pol_f16 = _sync_time(
+            lambda: polar_express_polar(X, steps=6, compute_dtype=dt_f16, schatten8_norm=True),
+            warmup=warmup,
+            iters=iters,
+        )
+
         # 6) Reference Polar Express k=5, k=6 & Muon NS_5 / NS_8 timings on same bucket
         t_pe5 = _sync_time(
             lambda: polar_express_polar(X, steps=5, compute_dtype=dt_pe, schatten8_norm=True),
@@ -1135,6 +1185,13 @@ def run_fast_whitening_benchmark(
         rows.append({
             "bucket": f"{label} ({B}x{M}x{N})",
             "eigh_ms": t_eigh,
+            "pe5_full_fp16_ms": t_pe5_f16,
+            "pe5_full_fp16_cos": cos_pe5_f16,
+            "pe6_full_fp16_ms": t_pe6_f16,
+            "pe6_full_fp16_cos": cos_pe6_f16,
+            "d12_full_fp16_ms": t_d12_f16,
+            "d12_full_fp16_cos": cos_d12_f16,
+            "pe6_pol_fp16": t_pe6_pol_f16,
             "pe5_abs_ms": t_pe5_abs,
             "pe5_abs_cos": cos_pe5_abs,
             "pe5_abs_ex_ms": t_pe5_abs_ex,

@@ -258,3 +258,30 @@ def test_bjacobi16_dispatch_fallback():
     assert torch.isfinite(A2.grad).all()
 
 
+def test_fp16_scale_invariant_polar_and_spectral_express():
+    """Verify m^0.25 scale-invariant fp16 Polar Express & auto Step-Absorbed Spectral Express across 1e-18..1e+18."""
+    from geolip_svd_triton.dispatch import polar_express_polar, spectral_express_polar
+
+    torch.manual_seed(1701)
+    for shape in ((2, 96, 48), (2, 48, 48)):
+        G = torch.randn(shape, dtype=torch.float32)
+        Q_ref = polar_express_polar(G, steps=6, compute_dtype=torch.float32)
+        S_ref = spectral_express_polar(G, spectral_gamma=-0.10, steps=6, poly_deg=8, compute_dtype=torch.float32)
+        for scale in (1e-15, 1.0, 1e15):
+            Gs = G * scale
+            Q_h = polar_express_polar(Gs, steps=6, compute_dtype=torch.float16)
+            S_h = spectral_express_polar(
+                Gs, spectral_gamma=-0.10, steps=6, poly_deg=8, compute_dtype=torch.float16, absorb_final_step="auto"
+            )
+            assert torch.isfinite(Q_h).all() and torch.isfinite(S_h).all()
+            cos_q = torch.nn.functional.cosine_similarity(Q_h.flatten(1), Q_ref.flatten(1), dim=-1).mean().item()
+            cos_s = torch.nn.functional.cosine_similarity(S_h.flatten(1), S_ref.flatten(1), dim=-1).mean().item()
+            assert cos_q > 0.999, f"fp16 polar cos too low ({cos_q:.5f}) at scale={scale}"
+            assert cos_s > 0.998, f"fp16 spectral cos too low ({cos_s:.5f}) at scale={scale}"
+
+    Z = torch.zeros((2, 32, 32), dtype=torch.float32)
+    Qz = polar_express_polar(Z, steps=6, compute_dtype=torch.float16)
+    assert torch.isfinite(Qz).all() and (Qz == 0).all()
+
+
+

@@ -1252,7 +1252,7 @@ def triton_bjacobi16_svd_fwd(
 
     if _BJACOBI16_FP64_OK is False and num_warps is None:
         return triton_jacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
-    nw = 2 if num_warps is None else int(num_warps)
+    nw = 1 if num_warps is None else int(num_warps)
     sw = 9 if max_sweeps is None else int(max_sweeps)
     try:
         _bjacobi16_svd_fp64_kernel[(B,)](
@@ -1308,7 +1308,7 @@ def triton_bjacobi16_polar_fwd(
 
     if _BJACOBI16_FP64_OK is False and num_warps is None:
         return triton_jacobi16_polar_fwd(A, compute_dtype=compute_dtype, max_sweeps=max_sweeps)
-    nw = 2 if num_warps is None else int(num_warps)
+    nw = 1 if num_warps is None else int(num_warps)
     sw = 9 if max_sweeps is None else int(max_sweeps)
     try:
         _bjacobi16_polar_fp64_kernel[(B,)](

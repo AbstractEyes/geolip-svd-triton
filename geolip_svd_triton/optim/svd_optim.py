@@ -232,11 +232,19 @@ def _subspace_svd_update_2d(
 
 def _resolve_cheb_dtype(cheb_dtype: Optional[str], compute_dtype: str, is_cuda: bool) -> torch.dtype:
     if cheb_dtype is None:
-        return torch.float16 if (is_cuda and compute_dtype == "bf16") else torch.float32
+        return torch.float16 if (is_cuda and compute_dtype in ("bf16", "fp16")) else torch.float32
     s = str(cheb_dtype).lower()
     if s in ("fp16", "float16", "half"):
         return torch.float16 if is_cuda else torch.float32
     return torch.float32
+
+
+def _resolve_pe_dtype(compute_dtype: str, is_cuda: bool, dt: torch.dtype) -> torch.dtype:
+    if compute_dtype == "fp16":
+        return torch.float16 if is_cuda else torch.float32
+    if compute_dtype == "bf16" and (not is_cuda or torch.cuda.is_bf16_supported()):
+        return torch.bfloat16
+    return dt
 
 
 def compute_spectral_direction(
@@ -263,11 +271,7 @@ def compute_spectral_direction(
     """Transform a 2D momentum matrix G (M, N) into its orthogonal/spectral update direction."""
     assert G.ndim == 2, f"Expected 2D matrix, got {G.shape}"
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
-    pe_dt = (
-        torch.bfloat16
-        if compute_dtype == "bf16" and (not G.is_cuda or torch.cuda.is_bf16_supported())
-        else dt
-    )
+    pe_dt = _resolve_pe_dtype(compute_dtype, G.is_cuda, dt)
 
     if mode == "muon_ns5":
         use_s8 = False if schatten8_norm is None else bool(schatten8_norm)
@@ -289,6 +293,7 @@ def compute_spectral_direction(
             compute_dtype=pe_dt,
             schatten8_norm=use_s8,
             cheb_dtype=c_dt,
+            absorb_final_step="auto",
         )
     elif mode == "spectral_rational":
         delta = spectral_rational_polar(
@@ -384,11 +389,7 @@ def compute_spectral_direction_batched(
     B, M, N = X_batch.shape
     orig_dtype = X_batch.dtype
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
-    pe_dt = (
-        torch.bfloat16
-        if compute_dtype == "bf16" and (not X_batch.is_cuda or torch.cuda.is_bf16_supported())
-        else dt
-    )
+    pe_dt = _resolve_pe_dtype(compute_dtype, X_batch.is_cuda, dt)
     new_v: Optional[Tensor] = None
 
     if mode == "muon_ns5":
@@ -411,6 +412,7 @@ def compute_spectral_direction_batched(
             compute_dtype=pe_dt,
             schatten8_norm=use_s8,
             cheb_dtype=c_dt,
+            absorb_final_step="auto",
         )
     elif mode == "spectral_rational":
         delta = spectral_rational_polar(

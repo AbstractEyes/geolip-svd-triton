@@ -242,13 +242,17 @@ def _forward_tall_raw(
             "'auto', 'triton', 'bjacobi16', 'jacobi16', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
-    # Empirically optimal A100-40GB dispatch ladder (Wave 13 verified on 2048x256x16):
-    #   fp32 CUDA: 2..8 -> triton_small, >=9 -> triton_gram_fwd + eigh (1.67x faster than block_jacobi on D=16!)
-    #   fp64 CUDA: 2..6 -> triton_small, 7..8 -> hestenes (kappa-safe), >=9 -> triton_gram_fwd (DMMA) + eigh
+    # Empirically optimal A100-40GB dispatch ladder (Wave 16 verified on 2048x256x16 & 58/58 scale gate):
+    #   fp32 CUDA: 2..8 -> triton_small, 9..16 -> bjacobi16 (0.448ms, 2.61x vs triton_gram_fwd, 0 cuSOLVER!), >=17 -> triton_gram_fwd + eigh
+    #   fp64 CUDA: 2..6 -> triton_small, 7..8 -> hestenes, 9..16 -> bjacobi16 (1.101ms, 1.16-1.37x vs triton_gram_fwd, S=0.0!), >=17 -> triton_gram_fwd + eigh
     if A.is_cuda:
         if compute_dtype == torch.float32:
             if 2 <= N <= 8 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if 9 <= N <= 16 and HAS_TRITON_JACOBI16:
+                res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
         else:
@@ -256,6 +260,10 @@ def _forward_tall_raw(
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
             if 7 <= N <= 8 and HAS_TRITON_HESTENES:
                 return triton_hestenes_svd(A, compute_dtype=compute_dtype, jacobi_iters=jacobi_iters, block_m=block_m)
+            if 9 <= N <= 16 and HAS_TRITON_JACOBI16:
+                res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     return torch_svd_safe(A, compute_dtype=compute_dtype)

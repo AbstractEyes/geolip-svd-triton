@@ -695,6 +695,88 @@
         "warmup": 4,
         "iters": 15
       }
+    },
+    {
+      "task_id": "60_wave17_svae_bjacobi16_auto_2000x_record",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "61_wave17_fast_whitening_v8_fp16_polar_express",
+      "type": "bench_fast_whitening",
+      "params": {
+        "spectral_gamma": -0.1,
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "62_wikitext103_large150m_1000s_v4_fp16_champion",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 1000,
+        "warmup_steps": 100,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "polar_exp6_fp16_150m_1000s",
+            "mode": "polar_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.002,
+            "schatten8_norm": true,
+            "compute_dtype": "fp16",
+            "seed": 42
+          },
+          {
+            "name": "spec_exp6_d12_fp16_g005_150m_1000s",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.05,
+            "compute_dtype": "fp16",
+            "cheb_dtype": "fp16",
+            "seed": 42
+          },
+          {
+            "name": "spec_exp6_d12_fp16_g010_150m_1000s",
+            "mode": "spectral_express",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 6,
+            "polar_lower_bound": 0.001,
+            "poly_deg": 12,
+            "poly_lo": 0.0003,
+            "schatten8_norm": true,
+            "spectral_gamma": -0.1,
+            "compute_dtype": "fp16",
+            "cheb_dtype": "fp16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
