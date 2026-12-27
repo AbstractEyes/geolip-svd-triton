@@ -628,6 +628,8 @@ def run_svae_integration_benchmark(
                         t_bj_nw2 = t_bj
                     else:
                         t_bj_nw4 = t_bj
+        t_hj_bm64_nw1 = 0.0
+        t_hj_s2_nw1 = 0.0
         if HAS_TRITON_HJACOBI and device.type == "cuda":
             for nw_val, slot in ((1, "nw1"), (2, "nw2")):
                 res_hj = triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=nw_val)
@@ -648,6 +650,24 @@ def run_svae_integration_benchmark(
                         t_hj_nw1 = t_hj
                     else:
                         t_hj_nw2 = t_hj
+            try:
+                if triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=1, block_m_override=64) is not None:
+                    t_hj_bm64_nw1 = _sync_time(
+                        lambda: triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=1, block_m_override=64),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+            except Exception:
+                t_hj_bm64_nw1 = -1.0
+            try:
+                if triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=1, num_stages=2) is not None:
+                    t_hj_s2_nw1 = _sync_time(
+                        lambda: triton_hjacobi16_svd_fwd(A_gm, compute_dtype=torch_dt, num_warps=1, num_stages=2),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+            except Exception:
+                t_hj_s2_nw1 = -1.0
 
         dU_gm = torch.randn_like(U_gm)
         dS_gm = torch.randn_like(S_gm)
@@ -679,6 +699,8 @@ def run_svae_integration_benchmark(
             "bjacobi16_nw4_ms": t_bj_nw4,
             "hjacobi16_nw1_ms": t_hj_nw1,
             "hjacobi16_nw2_ms": t_hj_nw2,
+            "hjacobi16_bm64_nw1_ms": t_hj_bm64_nw1,
+            "hjacobi16_s2_nw1_ms": t_hj_s2_nw1,
             "j16_vs_gram": (t_triton_fwd / max(t_jacobi16, 1e-9)) if j16_ok else 0.0,
             "bj16_rec_err": bj16_rec_err,
             "bj16_s_err": bj16_s_err,
@@ -811,14 +833,14 @@ def run_svae_integration_benchmark(
                     _wa = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
                     _wb = torch.randn((2048, 2048), device=device, dtype=torch.float32) * 0.01
                     _wc = torch.empty((2048, 2048), device=device, dtype=torch.float32)
-                    for _attempt in range(2):
+                    for _attempt in range(3):
                         t_boost = time.perf_counter()
                         while time.perf_counter() - t_boost < 0.06:
                             for _ in range(4):
                                 torch.mm(_wa, _wb, out=_wc)
                             torch.cuda.synchronize()
                         _tel = query_gpu_telemetry()
-                        if _tel and _tel.get("sm_mhz", 0) >= 1395:
+                        if _tel and _tel.get("sm_mhz", 0) >= 1410:
                             break
                     del _wa, _wb, _wc
                     t_ramp = time.perf_counter()
@@ -866,9 +888,9 @@ def run_svae_integration_benchmark(
         for dt_name in dtypes:
             torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
             cfgs = (
-                [(32, 2), (32, 4), (64, 2), (64, 4), (128, 4)]
+                [(32, 2, None), (32, 4, None), (64, 2, None), (64, 2, 2), (64, 4, None), (64, 4, 2), (128, 4, None)]
                 if dt_name == "fp32"
-                else [(32, 2), (32, 4), (32, 8), (64, 4)]
+                else [(32, 2, None), (32, 4, None), (32, 4, 2), (32, 8, None), (64, 4, None)]
             )
             for label, B_t, V_t, D_t in (("Fresnel_base_D16", 2048, 256, 16), ("Depth32_D32", 512, 256, 32)):
                 torch.manual_seed(9800 + D_t)
@@ -880,21 +902,22 @@ def run_svae_integration_benchmark(
                 dS_t = torch.randn_like(S_t)
                 dVh_t = torch.randn_like(Vh_t)
                 row_t: Dict[str, Any] = {"regime": label, "shape": f"{B_t}x{V_t}x{D_t}", "dtype": dt_name}
-                for bm_v, nw_v in cfgs:
+                for bm_v, nw_v, st_v in cfgs:
                     if dt_name == "fp64" and D_t > 16 and bm_v > 32:
                         continue
+                    key_s = f"bm{bm_v}_nw{nw_v}" + (f"_s{st_v}" if st_v is not None else "") + "_ms"
                     try:
                         t_ms = _sync_time(
-                            lambda bmv=bm_v, nwv=nw_v: triton_medium_svd_bwd(
+                            lambda bmv=bm_v, nwv=nw_v, stv=st_v: triton_medium_svd_bwd(
                                 U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
-                                compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv,
+                                compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv, num_stages=stv,
                             ),
                             warmup=warmup,
                             iters=iters,
                         )
-                        row_t[f"bm{bm_v}_nw{nw_v}_ms"] = t_ms
+                        row_t[key_s] = t_ms
                     except Exception:
-                        row_t[f"bm{bm_v}_nw{nw_v}_ms"] = -1.0
+                        row_t[key_s] = -1.0
                 bwd_tune_rows.append(row_t)
                 cleanup_gpu(synchronize=True)
 

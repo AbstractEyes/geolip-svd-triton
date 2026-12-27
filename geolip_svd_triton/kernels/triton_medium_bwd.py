@@ -200,23 +200,29 @@ try:
         inv_hs = 1.0 / hs
         inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
-        # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
-        s_diff = S[None, :] - S[:, None]
-        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        inv_hd = 1.0 / h_diff
-        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
-
-        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
-        h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        inv_hsum = 1.0 / h_sum
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
-
         if HAS_DS:
             K = tl.where(diag_mask, dS[:, None], zero_2d)
         else:
             K = zero_2d
 
-        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+        if HAS_DU or HAS_DVH:
+            # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
+            s_diff = S[None, :] - S[:, None]
+            h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+            inv_hd = 1.0 / h_diff
+            r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+
+            half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+            h_sum = tl.maximum(tl.abs(half_sum), half_t)
+            inv_hsum = 1.0 / h_sum
+            r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
+
+            if HAS_DU and HAS_DVH:
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+            elif HAS_DU:
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
+            else:
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in MMA accumulator layout; avoids per-tile dot_op stall!)
@@ -339,16 +345,6 @@ try:
         inv_hs = 1.0 / hs
         inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
-        s_diff = S[None, :] - S[:, None]
-        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        inv_hd = 1.0 / h_diff
-        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
-
-        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
-        h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        inv_hsum = 1.0 / h_sum
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
-
         if HAS_DS:
             dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(DTYPE)
             K = tl.where(diag_mask, dS[:, None], zero_2d)
@@ -367,7 +363,23 @@ try:
         else:
             B_skew = zero_2d
 
-        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+        if HAS_DU or HAS_DVH:
+            s_diff = S[None, :] - S[:, None]
+            h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+            inv_hd = 1.0 / h_diff
+            r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+
+            half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+            h_sum = tl.maximum(tl.abs(half_sum), half_t)
+            inv_hsum = 1.0 / h_sum
+            r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
+
+            if HAS_DU and HAS_DVH:
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+            elif HAS_DU:
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
+            else:
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             M_eff = K - C_U * inv_s[None, :]
@@ -537,22 +549,28 @@ try:
         inv_hs = 1.0 / hs
         inv_s = tl.where(n_mask & scale_ok, (S * inv_hs) * inv_hs, zero_1d)
 
-        s_diff = S[None, :] - S[:, None]
-        h_diff = tl.maximum(tl.abs(s_diff), t_floor)
-        inv_hd = 1.0 / h_diff
-        r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
-
-        half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
-        h_sum = tl.maximum(tl.abs(half_sum), half_t)
-        inv_hsum = 1.0 / h_sum
-        r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
-
         if HAS_DS:
             K = tl.where(diag_mask, dS[:, None], zero_2d)
         else:
             K = zero_2d
 
-        K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+        if HAS_DU or HAS_DVH:
+            s_diff = S[None, :] - S[:, None]
+            h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+            inv_hd = 1.0 / h_diff
+            r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+
+            half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+            h_sum = tl.maximum(tl.abs(half_sum), half_t)
+            inv_hsum = 1.0 / h_sum
+            r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
+
+            if HAS_DU and HAS_DVH:
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+            elif HAS_DU:
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
+            else:
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in DMMA accumulator layout; avoids per-tile dot_op stall!)
@@ -596,6 +614,7 @@ def triton_medium_polar_bwd(
     block_m: int = 64,
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
+    num_stages: Optional[int] = None,
 ) -> Tensor:
     """Fused Triton Polar backward for tall (B, M, N), N in 2..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
     global _FP64_TILED_DOT_OK
@@ -606,6 +625,7 @@ def triton_medium_polar_bwd(
 
     _, _, default_rtol = dtype_tolerances(compute_dtype)
     s_abs_min = scale_floor_abs(compute_dtype)
+    stage_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
 
     # Path 1A: Single-kernel 2D-tiled IEEE-FP32 Polar backward (N <= 64, 0 intermediate allocations!)
     if compute_dtype == torch.float32 and N <= 64:
@@ -630,6 +650,7 @@ def triton_medium_polar_bwd(
             RTOL=default_rtol,
             S_MIN=s_abs_min,
             num_warps=n_warps,
+            **stage_kw,
         )
         return dA
 
@@ -657,6 +678,7 @@ def triton_medium_polar_bwd(
                 RTOL=default_rtol,
                 S_MIN=s_abs_min,
                 num_warps=n_warps,
+                **stage_kw,
             )
             _FP64_TILED_DOT_OK = True
             return dA
@@ -712,6 +734,7 @@ def triton_medium_svd_bwd(
     gap_eps: Optional[float] = None,
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
+    num_stages: Optional[int] = None,
 ) -> Tensor:
     """Fused Triton thin-SVD backward for tall (B, M, N), N in 2..64 (factored sum-difference VJP)."""
     global _FP64_TILED_DOT_OK
@@ -726,6 +749,7 @@ def triton_medium_svd_bwd(
     has_du = dU is not None
     has_ds = dS is not None
     has_dvh = dVh is not None
+    stage_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
 
     # Path 1A: Single-kernel 2D-tiled IEEE-FP32 SVD backward (N <= 64, 0 intermediate allocations!)
     if compute_dtype == torch.float32 and N <= 64:
@@ -758,6 +782,7 @@ def triton_medium_svd_bwd(
             RTOL=default_rtol,
             S_MIN=s_abs_min,
             num_warps=n_warps,
+            **stage_kw,
         )
         return dA
 
@@ -793,6 +818,7 @@ def triton_medium_svd_bwd(
                 RTOL=default_rtol,
                 S_MIN=s_abs_min,
                 num_warps=n_warps,
+                **stage_kw,
             )
             _FP64_TILED_DOT_OK = True
             return dA
