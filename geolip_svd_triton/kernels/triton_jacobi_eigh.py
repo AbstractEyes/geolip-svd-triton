@@ -575,9 +575,8 @@ try:
         return tl.reshape(tl.permute(tl.join(a2, b2), (0, 2, 1)), (16, 16))
 
     @triton.jit
-    def _apply_givens_perm_cols_16(X, c, s, m1, m2, m4, m8):
-        """Apply 8 disjoint 2x2 Givens rotations (2k, 2k+1) + exact 120/120 15-cycle Pi with ZERO tl.dot!"""
-        a, b = tl.split(tl.reshape(X, (16, 8, 2)))
+    def _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8):
+        """Apply 8 disjoint 2x2 Givens rotations on pre-split (a, b) [16, 8] + exact 120/120 15-cycle Pi."""
         a_r = c[None, :] * a - s[None, :] * b
         b_r = s[None, :] * a + c[None, :] * b
         # Fuse stride-1 swap M1 into Givens output for FREE (minimal live register footprint!)
@@ -589,6 +588,12 @@ try:
         Y = _xor_swap_cols_16(Y, 4, m4)
         Y = _xor_swap_cols_16(Y, 8, m8)
         return Y
+
+    @triton.jit
+    def _apply_givens_perm_cols_16(X, c, s, m1, m2, m4, m8):
+        """Apply 8 disjoint 2x2 Givens rotations (2k, 2k+1) + exact 120/120 15-cycle Pi with ZERO tl.dot!"""
+        a, b = tl.split(tl.reshape(X, (16, 8, 2)))
+        return _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8)
 
     @triton.jit
     def _bitonic_nodot_stage_16(ev, V, K_SIZE: tl.constexpr, J_STEP: tl.constexpr):
@@ -716,8 +721,8 @@ try:
         # Zero-tl.dot Butterfly-Jacobi-16 eigensolver (exact 120/120 15-round Circle Tournament!)
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
         k8 = tl.arange(0, 8)
+        pair_mask = (row >> 1) == k8[None, :]
         m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
         m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
         m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
@@ -727,29 +732,38 @@ try:
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Monotonic pre-loop g_stop (d_max is non-decreasing under Jacobi) + early-exit flag
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                for _r in range(15):
-                    d16 = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
-                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
-                    g16 = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
-                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
-                    abs_g = tl.abs(g_pq)
-                    active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
-                    h = 0.5 * (d_o - d_e)
-                    r = tl.sqrt(h * h + g_pq * g_pq)
-                    den = r + tl.abs(h)
-                    sgn_h = tl.where(h >= 0.0, 1.0, -1.0)
-                    inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
-                    c = tl.where(active, den * inv_norm, 1.0)
-                    s = sgn_h * g_pq * inv_norm
-                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
-                G = 0.5 * (G + tl.trans(G))
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    for _r in range(15):
+                        a, b = tl.split(tl.reshape(G, (16, 8, 2)))
+                        ag_vec = tl.sum(tl.where(pair_mask, a, 0.0), axis=1)
+                        bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
+                        d_e, g_qp = tl.split(tl.reshape(ag_vec, (8, 2)))
+                        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (8, 2)))
+                        g_pq = 0.5 * (g_pq_b + g_qp)
+                        abs_g = tl.abs(g_pq)
+                        active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
+                        h = 0.5 * (d_o - d_e)
+                        r = tl.sqrt(h * h + g_pq * g_pq)
+                        den = r + tl.abs(h)
+                        sgn_h = tl.where(h >= 0.0, 1.0, -1.0)
+                        inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
+                        c = tl.where(active, den * inv_norm, 1.0)
+                        s = sgn_h * g_pq * inv_norm
+                        G = _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8)
+                        G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                        V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                    G = 0.5 * (G + tl.trans(G))
 
         # Zero-tl.dot 10-stage Bitonic descending sort
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
@@ -850,8 +864,8 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
         k8 = tl.arange(0, 8)
+        pair_mask = (row >> 1) == k8[None, :]
         m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
         m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
         m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
@@ -861,29 +875,40 @@ try:
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        min_g64 = tl.full([], 1e-100, dtype=tl.float64)
+        min_n2_64 = tl.full([], 1e-200, dtype=tl.float64)
+        # Monotonic pre-loop g_stop (d_max is non-decreasing under Jacobi) + early-exit flag
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                for _r in range(15):
-                    d16 = tl.sum(tl.where(diag_mask, G, z64), axis=1)
-                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
-                    g16 = tl.sum(tl.where(adj_mask, G, z64), axis=1)
-                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
-                    abs_g = tl.abs(g_pq)
-                    active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > tl.full([], 1e-100, dtype=tl.float64))
-                    h = half64 * (d_o - d_e)
-                    r = tl.sqrt(h * h + g_pq * g_pq)
-                    den = r + tl.abs(h)
-                    sgn_h = tl.where(h >= z64, o64, m1_64)
-                    inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, tl.full([], 1e-200, dtype=tl.float64))), z64)
-                    c = tl.where(active, den * inv_norm, o64)
-                    s = sgn_h * g_pq * inv_norm
-                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
-                G = half64 * (G + tl.trans(G))
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    for _r in range(15):
+                        a, b = tl.split(tl.reshape(G, (16, 8, 2)))
+                        ag_vec = tl.sum(tl.where(pair_mask, a, z64), axis=1)
+                        bg_vec = tl.sum(tl.where(pair_mask, b, z64), axis=1)
+                        d_e, g_qp = tl.split(tl.reshape(ag_vec, (8, 2)))
+                        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (8, 2)))
+                        g_pq = half64 * (g_pq_b + g_qp)
+                        abs_g = tl.abs(g_pq)
+                        active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > min_g64)
+                        h = half64 * (d_o - d_e)
+                        r = tl.sqrt(h * h + g_pq * g_pq)
+                        den = r + tl.abs(h)
+                        sgn_h = tl.where(h >= z64, o64, m1_64)
+                        inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, min_n2_64)), z64)
+                        c = tl.where(active, den * inv_norm, o64)
+                        s = sgn_h * g_pq * inv_norm
+                        G = _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8)
+                        G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                        V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                    G = half64 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s = tl.where(n_mask, ev, tl.full([], -1e300, dtype=tl.float64))
@@ -973,8 +998,8 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
         k8 = tl.arange(0, 8)
+        pair_mask = (row >> 1) == k8[None, :]
         m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
         m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
         m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
@@ -984,29 +1009,38 @@ try:
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Monotonic pre-loop g_stop (d_max is non-decreasing under Jacobi) + early-exit flag
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                for _r in range(15):
-                    d16 = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
-                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
-                    g16 = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
-                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
-                    abs_g = tl.abs(g_pq)
-                    active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
-                    h = 0.5 * (d_o - d_e)
-                    r = tl.sqrt(h * h + g_pq * g_pq)
-                    den = r + tl.abs(h)
-                    sgn_h = tl.where(h >= 0.0, 1.0, -1.0)
-                    inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
-                    c = tl.where(active, den * inv_norm, 1.0)
-                    s = sgn_h * g_pq * inv_norm
-                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
-                G = 0.5 * (G + tl.trans(G))
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    for _r in range(15):
+                        a, b = tl.split(tl.reshape(G, (16, 8, 2)))
+                        ag_vec = tl.sum(tl.where(pair_mask, a, 0.0), axis=1)
+                        bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
+                        d_e, g_qp = tl.split(tl.reshape(ag_vec, (8, 2)))
+                        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (8, 2)))
+                        g_pq = 0.5 * (g_pq_b + g_qp)
+                        abs_g = tl.abs(g_pq)
+                        active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
+                        h = 0.5 * (d_o - d_e)
+                        r = tl.sqrt(h * h + g_pq * g_pq)
+                        den = r + tl.abs(h)
+                        sgn_h = tl.where(h >= 0.0, 1.0, -1.0)
+                        inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
+                        c = tl.where(active, den * inv_norm, 1.0)
+                        s = sgn_h * g_pq * inv_norm
+                        G = _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8)
+                        G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                        V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                    G = 0.5 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev, 0.0), 0.0))
@@ -1081,8 +1115,8 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
         k8 = tl.arange(0, 8)
+        pair_mask = (row >> 1) == k8[None, :]
         m1 = (k8 == 2) | (k8 == 5) | (k8 == 6)
         m2 = (k8 == 2) | (k8 == 5) | (k8 == 7)
         m4 = (k8 == 2) | (k8 == 4) | (k8 == 7)
@@ -1092,29 +1126,40 @@ try:
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        min_g64 = tl.full([], 1e-100, dtype=tl.float64)
+        min_n2_64 = tl.full([], 1e-200, dtype=tl.float64)
+        # Monotonic pre-loop g_stop (d_max is non-decreasing under Jacobi) + early-exit flag
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                for _r in range(15):
-                    d16 = tl.sum(tl.where(diag_mask, G, z64), axis=1)
-                    d_e, d_o = tl.split(tl.reshape(d16, (8, 2)))
-                    g16 = tl.sum(tl.where(adj_mask, G, z64), axis=1)
-                    g_pq, _g_qp = tl.split(tl.reshape(g16, (8, 2)))
-                    abs_g = tl.abs(g_pq)
-                    active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > tl.full([], 1e-100, dtype=tl.float64))
-                    h = half64 * (d_o - d_e)
-                    r = tl.sqrt(h * h + g_pq * g_pq)
-                    den = r + tl.abs(h)
-                    sgn_h = tl.where(h >= z64, o64, m1_64)
-                    inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, tl.full([], 1e-200, dtype=tl.float64))), z64)
-                    c = tl.where(active, den * inv_norm, o64)
-                    s = sgn_h * g_pq * inv_norm
-                    G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
-                    V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
-                G = half64 * (G + tl.trans(G))
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    for _r in range(15):
+                        a, b = tl.split(tl.reshape(G, (16, 8, 2)))
+                        ag_vec = tl.sum(tl.where(pair_mask, a, z64), axis=1)
+                        bg_vec = tl.sum(tl.where(pair_mask, b, z64), axis=1)
+                        d_e, g_qp = tl.split(tl.reshape(ag_vec, (8, 2)))
+                        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (8, 2)))
+                        g_pq = half64 * (g_pq_b + g_qp)
+                        abs_g = tl.abs(g_pq)
+                        active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > min_g64)
+                        h = half64 * (d_o - d_e)
+                        r = tl.sqrt(h * h + g_pq * g_pq)
+                        den = r + tl.abs(h)
+                        sgn_h = tl.where(h >= z64, o64, m1_64)
+                        inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, min_n2_64)), z64)
+                        c = tl.where(active, den * inv_norm, o64)
+                        s = sgn_h * g_pq * inv_norm
+                        G = _rotate_perm_ab_16(a, b, c, s, m1, m2, m4, m8)
+                        G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
+                        V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
+                    G = half64 * (G + tl.trans(G))
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev, z64), z64))

@@ -1510,6 +1510,48 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "96_wave29_pairmask_gstop_factoredbwd_extreme_scale_gate_130of130",
+      "type": "extreme_scale_gate",
+      "params": {
+        "ns": [
+          3,
+          4,
+          8,
+          12,
+          16,
+          24,
+          32
+        ],
+        "dtypes": [
+          "fp32",
+          "fp64"
+        ],
+        "B": 16,
+        "M": 64
+      }
+    },
+    {
+      "task_id": "97_wave29_svae_pairmask_factoredbwd_12of12_cudagraph_record",
+      "type": "bench_svae_integration",
+      "params": {
+        "dtypes": [
+          "fp64",
+          "fp32"
+        ],
+        "warmup": 4,
+        "iters": 15
+      }
+    },
+    {
+      "task_id": "97b_wave29_grandmaster_v30_11engine_hjacobi16_cudagraph_record",
+      "type": "grandmaster_audit",
+      "params": {
+        "n_images": 32,
+        "bench_batch_size": 32,
+        "parity_speed_only": true
+      }
     }
   ]
 }

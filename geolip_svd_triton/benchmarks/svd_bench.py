@@ -808,6 +808,11 @@ def run_svae_integration_benchmark(
                     torch.cuda.synchronize()
                     cg_finite = bool(A_static.grad is not None and torch.isfinite(A_static.grad).all().item())
                     t_cg = _sync_time(lambda: g.replay(), warmup=warmup, iters=max(iters, 20))
+                    # Sample active SM boost clock mid-burst BEFORE cleanup_gpu() drops GPU to idle clock
+                    for _ in range(16):
+                        g.replay()
+                    row_tel = query_gpu_telemetry()
+                    torch.cuda.synchronize()
                     cudagraph_rows.append({
                         "regime": label,
                         "shape": f"{B}x{V}x{D}",
@@ -818,6 +823,7 @@ def run_svae_integration_benchmark(
                         "cudagraph_fb_ms": t_cg,
                         "cg_vs_eager": t_eager_ref / max(t_cg, 1e-9),
                         "cg_vs_torch": t_torch_ref / max(t_cg, 1e-9),
+                        "sm_mhz": int(row_tel["sm_mhz"]) if row_tel else 0,
                     })
                     del g
                 except Exception as exc:

@@ -156,6 +156,34 @@ try:
             mask=nn_mask,
             other=0.0,
         ).to(tl.float32)
+        if HAS_DS:
+            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+        if HAS_DVH:
+            dVt = tl.load(
+                dVh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+                mask=nn_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+        # Pass 1 runs with S/Vt/dS/dVt HBM loads overlapped, BEFORE materializing 2x (BLOCK_N x BLOCK_N) r_diff/r_sum tiles!
+        if HAS_DU:
+            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
+            A_skew = C_U - tl.trans(C_U)
+        else:
+            A_skew = zero_2d
+
+        if HAS_DVH:
+            C_V = tl.dot(Vt, tl.trans(dVt), input_precision="ieee")
+            B_skew = C_V - tl.trans(C_V)
+        else:
+            B_skew = zero_2d
 
         s_max = tl.max(S, axis=0)
         s_min_c = tl.full([], S_MIN, dtype=tl.float32)
@@ -184,49 +212,25 @@ try:
         r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
         if HAS_DS:
-            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
             K = tl.where(diag_mask, dS[:, None], zero_2d)
         else:
             K = zero_2d
 
-        if HAS_DU:
-            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
-            A_skew = C_U - tl.trans(C_U)
-        else:
-            A_skew = zero_2d
-
-        if HAS_DVH:
-            dVt = tl.load(
-                dVh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
-                mask=nn_mask,
-                other=0.0,
-            ).to(tl.float32)
-            C_V = tl.dot(Vt, tl.trans(dVt), input_precision="ieee")
-            B_skew = C_V - tl.trans(C_V)
-        else:
-            B_skew = zero_2d
-
         K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
+            # Factored Pass 2: dA = (U @ M_eff + dU * inv_s) @ Vt
+            # Eliminates W = M_eff @ Vt GEMM and Z = inv_s * Vt tile entirely!
             M_eff = K - C_U * inv_s[None, :]
-            W = tl.dot(M_eff, Vt, input_precision="ieee")
-            Z = inv_s[:, None] * Vt
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                 mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                dA_t = tl.dot(U_t, W, input_precision="ieee")
-                dA_t = tl.dot(dU_t, Z, acc=dA_t, input_precision="ieee")
+                acc_t = dU_t * inv_s[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                t_t = tl.dot(U_t, M_eff, acc=acc_t, input_precision="ieee")
+                dA_t = tl.dot(t_t, Vt, input_precision="ieee")
                 tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt, input_precision="ieee")
@@ -489,6 +493,34 @@ try:
             mask=nn_mask,
             other=0.0,
         ).to(tl.float64)
+        if HAS_DS:
+            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
+        if HAS_DVH:
+            dVt = tl.load(
+                dVh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
+                mask=nn_mask,
+                other=0.0,
+            ).to(tl.float64)
+
+        # Pass 1 runs with S/Vt/dS/dVt HBM loads overlapped, BEFORE materializing 2x (BLOCK_N x BLOCK_N) r_diff/r_sum tiles!
+        if HAS_DU:
+            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+            for m0 in range(0, M, BLOCK_M):
+                m_offs = m0 + tl.arange(0, BLOCK_M)
+                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
+            A_skew = C_U - tl.trans(C_U)
+        else:
+            A_skew = zero_2d
+
+        if HAS_DVH:
+            C_V = tl.dot(Vt, tl.trans(dVt))
+            B_skew = C_V - tl.trans(C_V)
+        else:
+            B_skew = zero_2d
 
         s_max = tl.max(S, axis=0)
         s_min_c = tl.full([], S_MIN, dtype=tl.float64)
@@ -516,49 +548,25 @@ try:
         r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
         if HAS_DS:
-            dS = tl.load(dS_ptr + base_n + n_offs, mask=n_mask, other=0.0).to(tl.float64)
             K = tl.where(diag_mask, dS[:, None], zero_2d)
         else:
             K = zero_2d
 
-        if HAS_DU:
-            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
-            A_skew = C_U - tl.trans(C_U)
-        else:
-            A_skew = zero_2d
-
-        if HAS_DVH:
-            dVt = tl.load(
-                dVh_ptr + base_nn + n_offs[:, None] * N + n_offs[None, :],
-                mask=nn_mask,
-                other=0.0,
-            ).to(tl.float64)
-            C_V = tl.dot(Vt, tl.trans(dVt))
-            B_skew = C_V - tl.trans(C_V)
-        else:
-            B_skew = zero_2d
-
         K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
 
         if HAS_DU:
+            # Factored Pass 2: dA = (U @ M_eff + dU * inv_s) @ Vt
+            # Eliminates W = M_eff @ Vt DMMA GEMM and Z = inv_s * Vt tile entirely!
             M_eff = K - C_U * inv_s[None, :]
-            W = tl.dot(M_eff, Vt)
-            Z = inv_s[:, None] * Vt
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                 mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                dA_t = tl.dot(U_t, W)
-                dA_t = tl.dot(dU_t, Z, acc=dA_t)
+                acc_t = dU_t * inv_s[None, :]
+                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                t_t = tl.dot(U_t, M_eff, acc=acc_t)
+                dA_t = tl.dot(t_t, Vt)
                 tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt)

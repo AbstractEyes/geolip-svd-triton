@@ -92,8 +92,9 @@ try:
         return out
 
     @triton.jit
-    def _hc_apply_cols(
-        X,
+    def _hc_rotate_ab(
+        a,
+        b,
         c,
         s,
         TILE_N: tl.constexpr,
@@ -101,8 +102,7 @@ try:
         STRIDE: tl.constexpr,
         M1_BIT: tl.constexpr,
     ):
-        """Apply H disjoint 2x2 Givens rotations (low-register (c,s)) + optional transition M1 + 1 b-swap."""
-        a, b = tl.split(tl.reshape(X, (TILE_N, H, 2)))
+        """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + optional M1 + 1 b-swap."""
         a_r = c[None, :] * a - s[None, :] * b
         b_r = s[None, :] * a + c[None, :] * b
         if M1_BIT == 0:
@@ -116,11 +116,24 @@ try:
         return tl.reshape(tl.join(a_p, b_p), (TILE_N, TILE_N))
 
     @triton.jit
+    def _hc_apply_cols(
+        X,
+        c,
+        s,
+        TILE_N: tl.constexpr,
+        H: tl.constexpr,
+        STRIDE: tl.constexpr,
+        M1_BIT: tl.constexpr,
+    ):
+        """Apply H disjoint 2x2 Givens rotations (low-register (c,s)) + optional transition M1 + 1 b-swap."""
+        a, b = tl.split(tl.reshape(X, (TILE_N, H, 2)))
+        return _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
+
+    @triton.jit
     def _hc_round_fp32(
         G,
         V,
-        diag_mask,
-        adj_mask,
+        pair_mask,
         eps_c,
         rot_tol,
         TILE_N: tl.constexpr,
@@ -128,11 +141,13 @@ try:
         STRIDE: tl.constexpr,
         M1_BIT: tl.constexpr,
     ):
-        """One Hypercube Gray-Code parallel Jacobi round (fp32, 0-div tl.rsqrt Givens, balanced tl.trans)."""
-        d_vec = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
-        d_e, d_o = tl.split(tl.reshape(d_vec, (H, 2)))
-        g_vec = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
-        g_pq, _g_qp = tl.split(tl.reshape(g_vec, (H, 2)))
+        """One Hypercube Gray-Code parallel Jacobi round (fp32, half-width pair_mask split-reuse + 0-div rsqrt Givens)."""
+        a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
+        ag_vec = tl.sum(tl.where(pair_mask, a, 0.0), axis=1)
+        bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
+        d_e, g_qp = tl.split(tl.reshape(ag_vec, (H, 2)))
+        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (H, 2)))
+        g_pq = 0.5 * (g_pq_b + g_qp)
         abs_g = tl.abs(g_pq)
         active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
         h = 0.5 * (d_o - d_e)
@@ -143,7 +158,7 @@ try:
         c = tl.where(active, den * inv_norm, 1.0)
         s = sgn_h * g_pq * inv_norm
         # Balanced tl.trans pairs preserve zero-copy ttg.blocked loop-carried layout (avoids SMEM ConvertLayout stalls).
-        G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
         G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         return G, V
@@ -154,7 +169,7 @@ try:
         V,
         d_e,
         d_o,
-        adj_mask,
+        pair_mask,
         eps_c,
         rot_tol,
         TILE_N: tl.constexpr,
@@ -162,9 +177,10 @@ try:
         STRIDE: tl.constexpr,
         M1_BIT: tl.constexpr,
     ):
-        """Multi-warp fp32 Hypercube Jacobi round with Rutishauser 1D diag tracking + 0-div tl.rsqrt Givens."""
-        g_vec = tl.sum(tl.where(adj_mask, G, 0.0), axis=1)
-        g_pq, _g_qp = tl.split(tl.reshape(g_vec, (H, 2)))
+        """Multi-warp fp32 Hypercube Jacobi round: single half-width (TILE_N, H) reduction + Rutishauser 1D diag + 0-div rsqrt."""
+        a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
+        bg_vec = tl.sum(tl.where(pair_mask, b, 0.0), axis=1)
+        g_pq, _d_o_ign = tl.split(tl.reshape(bg_vec, (H, 2)))
         abs_g = tl.abs(g_pq)
         active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > 1e-15)
         h = 0.5 * (d_o - d_e)
@@ -174,7 +190,7 @@ try:
         inv_norm = tl.where(active, tl.rsqrt(tl.maximum(2.0 * r * den, 1e-30)), 0.0)
         c = tl.where(active, den * inv_norm, 1.0)
         s = sgn_h * g_pq * inv_norm
-        G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
         G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         delta = 2.0 * s * (c * g_pq - s * h)
@@ -194,12 +210,12 @@ try:
     def _hc_round_fp64(
         G,
         V,
-        diag_mask,
-        adj_mask,
+        pair_mask,
         z64,
         o64,
         m1_64,
         two64,
+        half64,
         eps_c,
         rot_tol,
         TILE_N: tl.constexpr,
@@ -207,14 +223,15 @@ try:
         STRIDE: tl.constexpr,
         M1_BIT: tl.constexpr,
     ):
-        """One Hypercube Gray-Code parallel Jacobi round (fp64, 1-div exact Givens, balanced tl.trans)."""
-        half64 = tl.full([], 0.5, dtype=tl.float64)
+        """One Hypercube Gray-Code parallel Jacobi round (fp64, half-width pair_mask split-reuse + 1-div exact Givens)."""
         min_g64 = tl.full([], 1e-100, dtype=tl.float64)
         min_n2_64 = tl.full([], 1e-200, dtype=tl.float64)
-        d_vec = tl.sum(tl.where(diag_mask, G, z64), axis=1)
-        d_e, d_o = tl.split(tl.reshape(d_vec, (H, 2)))
-        g_vec = tl.sum(tl.where(adj_mask, G, z64), axis=1)
-        g_pq, _g_qp = tl.split(tl.reshape(g_vec, (H, 2)))
+        a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
+        ag_vec = tl.sum(tl.where(pair_mask, a, z64), axis=1)
+        bg_vec = tl.sum(tl.where(pair_mask, b, z64), axis=1)
+        d_e, g_qp = tl.split(tl.reshape(ag_vec, (H, 2)))
+        g_pq_b, d_o = tl.split(tl.reshape(bg_vec, (H, 2)))
+        g_pq = half64 * (g_pq_b + g_qp)
         abs_g = tl.abs(g_pq)
         active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > min_g64)
         h = half64 * (d_o - d_e)
@@ -224,7 +241,7 @@ try:
         inv_norm = tl.where(active, o64 / tl.sqrt(tl.maximum(two64 * r * den, min_n2_64)), z64)
         c = tl.where(active, den * inv_norm, o64)
         s = sgn_h * g_pq * inv_norm
-        G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = _hc_rotate_ab(a, b, c, s, TILE_N, H, STRIDE, M1_BIT)
         G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         return G, V
@@ -288,148 +305,148 @@ try:
     # =========================================================================
 
     @triton.jit
-    def _hc_sweep8_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 2, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 2, 2)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 1, 1)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 8, 4, 0, 0)
+    def _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol):
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 2, 2)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 1, 1)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 8, 4, 0, 0)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep8_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 2, 2)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 1, 1)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 8, 4, 0, 0)
+    def _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 1)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 0, 0)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep16_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 4, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 4, 4)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 2, 2)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 1, 1)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 16, 8, 0, 0)
+    def _hc_sweep16_fp32(G, V, pair_mask, eps_c, rot_tol):
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 4, 4)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 2, 2)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 1, 1)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 16, 8, 0, 0)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep16_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 4, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 4, 4)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 2, 2)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 1, 1)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 16, 8, 0, 0)
+    def _hc_sweep16_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 4, 4)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 2, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 1, 1)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 16, 8, 0, 0)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep32_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol):
+    def _hc_sweep32_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol):
         d_e, d_o = tl.split(tl.reshape(tl.sum(tl.where(diag_mask, G, 0.0), axis=1), (16, 2)))
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 8, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 8, 8)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 4, 4)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 2, 2)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 1, 1)
-        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, adj_mask, eps_c, rot_tol, 32, 16, 0, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 8, 8)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 4, 4)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 2, 2)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 1, 1)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 32, 16, 0, 0)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep32_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 8, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 8, 8)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 4, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 4, 4)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 2, 2)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 1)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 0, 0)
+    def _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 8, 8)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 4, 4)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 2, 2)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 1, 1)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 32, 16, 0, 0)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol):
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 1, 0)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 1, 1)
-        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 0, 0)
+    def _hc_sweep4_fp32(G, V, pair_mask, eps_c, rot_tol):
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 0)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 1, 1)
+        G, V = _hc_round_fp32(G, V, pair_mask, eps_c, rot_tol, 4, 2, 0, 0)
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
-    def _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 1, 0)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 1, 1)
-        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 0, 0)
+    def _hc_sweep4_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 0)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 1, 1)
+        G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 4, 2, 0, 0)
         return half64 * (G + tl.trans(G)), V
 
     # =========================================================================
@@ -500,19 +517,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 2)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep4_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 2, 1)
@@ -616,19 +640,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 2)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 2e-14, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep4_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 2, 1)
@@ -721,19 +752,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 2)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep4_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         is_real = ev > -0.5
@@ -827,19 +865,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 2)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 2e-14, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep4_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -922,20 +967,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        # Stamp -1.0 sentinel on padded diagonal slots so they travel safely under permutation!
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 4)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep8_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         # 6-stage zero-dot Bitonic sort: real PSD eigenvalues (>=0) automatically sort above -1.0 sentinels!
         ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
@@ -1026,19 +1077,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 4)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep8_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 8, 2, 1)
@@ -1117,19 +1175,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 4)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep8_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         is_real = ev > -0.5
@@ -1206,19 +1271,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 4)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep8_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -1297,19 +1369,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 8)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep16_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep16_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 16, 2, 1)
@@ -1403,19 +1482,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 8)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep16_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep16_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 16, 2, 1)
@@ -1498,19 +1584,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 8)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep16_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep16_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         is_real = ev > -0.5
@@ -1586,19 +1679,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 8)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep16_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep16_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -1676,19 +1776,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 16)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep32_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep32_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 32, 2, 1)
@@ -1787,19 +1894,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 16)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep32_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 32, 2, 1)
@@ -1887,19 +2001,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
-
-        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        pair_mask = (row >> 1) == tl.arange(0, 16)[None, :]
         eps_c = tl.full([], 1e-14, dtype=tl.float32)
         rot_tol = tl.full([], 1e-7, dtype=tl.float32)
         stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep32_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep32_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         is_real = ev > -0.5
@@ -1975,19 +2096,26 @@ try:
 
         diag_mask = row == col
         off_mask = row != col
-        adj_mask = row == (col ^ 1)
-        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
-
-        V = tl.where(diag_mask, o64, z64)
+        pair_mask = (row >> 1) == tl.arange(0, 16)[None, :]
         eps_c = tl.full([], 1e-30, dtype=tl.float64)
         rot_tol = tl.full([], 1e-15, dtype=tl.float64)
         stop_tol = tl.full([], 1e-13, dtype=tl.float64)
+        # Compute monotonic pre-loop g_stop BEFORE stamping -1.0 padded sentinels!
+        d_max_0 = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+        g_stop = stop_tol * tl.maximum(d_max_0, eps_c)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        one_i32 = tl.full([], 1, dtype=tl.int32)
+        zero_i32 = tl.full([], 0, dtype=tl.int32)
+        active_sw = one_i32
 
         for _sw in range(MAX_SWEEPS):
-            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
-            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
-            if off_max > stop_tol * tl.maximum(d_max, eps_c):
-                G, V = _hc_sweep32_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+            if active_sw != 0:
+                off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+                active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
+                if active_sw != 0:
+                    G, V = _hc_sweep32_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -2050,7 +2178,7 @@ def triton_hjacobi4_svd_fwd(
     nw = 1 if num_warps is None else int(num_warps)
     if compute_dtype == torch.float32:
         sw = 7 if max_sweeps is None else int(max_sweeps)
-        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        bm = 16 if M <= 16 else 32
         sp = bool(M <= bm)
         try:
             _hjacobi4_svd_fp32_kernel[(B,)](
@@ -2106,7 +2234,7 @@ def triton_hjacobi4_polar_fwd(
 
     if compute_dtype == torch.float32:
         sw = 7 if max_sweeps is None else int(max_sweeps)
-        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        bm = 16 if M <= 16 else 32
         sp = bool(M <= bm)
         try:
             _hjacobi4_polar_fp32_kernel[(B,)](
