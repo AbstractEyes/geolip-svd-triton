@@ -29,7 +29,7 @@ Tile coverage:
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -114,6 +114,15 @@ try:
         xh = half64 * x_norm
         c15 = tl.full([], 1.5, dtype=tl.float64)
         y = y * (c15 - xh * (y * y))
+        return (y.to(tl.int64, bitcast=True) - (k << 52)).to(tl.float64, bitcast=True)
+
+    @triton.jit
+    def _rsqrt_fp64_0nr(x):
+        """0-NR exponent-normalized fp64 1/sqrt(x) (~1.5e-7 accuracy): pure fp32 SFU rsqrt for Jacobi r_approx paired with exact 2-NR inv_norm(den^2 + g^2)."""
+        bits = x.to(tl.int64, bitcast=True)
+        k = ((bits >> 52) - 1023) >> 1
+        x_norm = (bits - (k << 53)).to(tl.float64, bitcast=True)
+        y = tl.rsqrt(x_norm.to(tl.float32)).to(tl.float64)
         return (y.to(tl.int64, bitcast=True) - (k << 52)).to(tl.float64, bitcast=True)
 
     @triton.jit
@@ -279,9 +288,9 @@ try:
         H: tl.constexpr,
         STRIDE: tl.constexpr,
         M1_MASK: tl.constexpr,
-        USE_FAST_RSQRT: tl.constexpr = False,
+        USE_FAST_RSQRT: tl.constexpr = 0,
     ):
-        """One Identity-Ending Hypercube 1-Swap Jacobi round (fp64, half-width pair_mask split-reuse + 1-div or 0-div fast rsqrt Givens)."""
+        """One Identity-Ending Hypercube 1-Swap Jacobi round (fp64, half-width pair_mask split-reuse + 4-mode Givens rsqrt)."""
         min_g64 = tl.full([], 1e-100, dtype=tl.float64)
         min_n2_64 = tl.full([], 1e-200, dtype=tl.float64)
         a, b = tl.split(tl.reshape(G, (TILE_N, H, 2)))
@@ -293,12 +302,24 @@ try:
         abs_g = tl.abs(g_pq)
         active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > min_g64)
         h = half64 * (d_o - d_e)
-        if USE_FAST_RSQRT:
+        if USE_FAST_RSQRT == 3:
+            r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
+            r = r2 * _rsqrt_fp64_0nr(r2)
+            den = r + tl.abs(h)
+            sgn_h = tl.where(h >= z64, o64, m1_64)
+            inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(den * den + g_pq * g_pq, min_n2_64), half64), z64)
+        elif USE_FAST_RSQRT == 2:
             r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
             r = r2 * _rsqrt_fp64_1nr(r2, half64)
             den = r + tl.abs(h)
             sgn_h = tl.where(h >= z64, o64, m1_64)
             inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(den * den + g_pq * g_pq, min_n2_64), half64), z64)
+        elif USE_FAST_RSQRT == 1:
+            r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
+            r = r2 * _rsqrt_fp64_fast(r2, half64)
+            den = r + tl.abs(h)
+            sgn_h = tl.where(h >= z64, o64, m1_64)
+            inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(two64 * r * den, min_n2_64), half64), z64)
         else:
             r = tl.sqrt(h * h + g_pq * g_pq)
             den = r + tl.abs(h)
@@ -329,7 +350,7 @@ try:
         H: tl.constexpr,
         STRIDE: tl.constexpr,
         M1_MASK: tl.constexpr,
-        USE_FAST_RSQRT: tl.constexpr = False,
+        USE_FAST_RSQRT: tl.constexpr = 0,
     ):
         """Multi-warp fp64 Identity-Ending Hypercube Jacobi round: single half-width reduction + exact Rutishauser 1D diag + selective 32x32 fused M1_MASK."""
         min_g64 = tl.full([], 1e-100, dtype=tl.float64)
@@ -341,12 +362,24 @@ try:
         abs_g = tl.abs(g_pq)
         active = (abs_g > (rot_tol * (tl.abs(d_e) + tl.abs(d_o)))) & (abs_g > min_g64)
         h = half64 * (d_o - d_e)
-        if USE_FAST_RSQRT:
+        if USE_FAST_RSQRT == 3:
+            r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
+            r = r2 * _rsqrt_fp64_0nr(r2)
+            den = r + tl.abs(h)
+            sgn_h = tl.where(h >= z64, o64, m1_64)
+            inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(den * den + g_pq * g_pq, min_n2_64), half64), z64)
+        elif USE_FAST_RSQRT == 2:
             r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
             r = r2 * _rsqrt_fp64_1nr(r2, half64)
             den = r + tl.abs(h)
             sgn_h = tl.where(h >= z64, o64, m1_64)
             inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(den * den + g_pq * g_pq, min_n2_64), half64), z64)
+        elif USE_FAST_RSQRT == 1:
+            r2 = tl.maximum(h * h + g_pq * g_pq, min_n2_64)
+            r = r2 * _rsqrt_fp64_fast(r2, half64)
+            den = r + tl.abs(h)
+            sgn_h = tl.where(h >= z64, o64, m1_64)
+            inv_norm = tl.where(active, _rsqrt_fp64_fast(tl.maximum(two64 * r * den, min_n2_64), half64), z64)
         else:
             r = tl.sqrt(h * h + g_pq * g_pq)
             den = r + tl.abs(h)
@@ -3159,7 +3192,7 @@ def triton_hjacobi4_svd_fwd(
     max_sweeps: Optional[int] = None,
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Zero-tl.dot native 3-round Hypercube Gray-Code Jacobi-4 thin-SVD for tall (B, M, N), N in 2..4."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3199,8 +3232,8 @@ def triton_hjacobi4_svd_fwd(
 
     sw = 9 if max_sweeps is None else int(max_sweeps)
     try:
-        # Wave 43 same-clock proof: _rsqrt_fp64_fast wins -1.6% (0.1056 vs 0.1073 ms) at 2.00e-15!
-        ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+        # Wave 45 same-clock proof: 1-NR r_approx + exact 2-NR inv_norm(den^2+g^2) (mode 2) hits 91.5us Freckles_D4 fp64!
+        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi4_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SINGLE_PASS=sp, USE_FAST_RSQRT=ufast, num_warps=nw,
@@ -3221,7 +3254,7 @@ def triton_hjacobi4_polar_fwd(
     max_sweeps: Optional[int] = None,
     num_warps: Optional[int] = None,
     block_m_override: Optional[int] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tensor]:
     """Zero-tl.dot sort-free native 3-round Hypercube Gray-Code Jacobi-4 Polar forward for tall (B, M, N), N in 2..4."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3259,7 +3292,7 @@ def triton_hjacobi4_polar_fwd(
 
     sw = 9 if max_sweeps is None else int(max_sweeps)
     try:
-        ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi4_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SINGLE_PASS=sp, USE_FAST_RSQRT=ufast, num_warps=nw,
@@ -3282,7 +3315,7 @@ def triton_hjacobi8_svd_fwd(
     num_stages: Optional[int] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Zero-tl.dot Hypercube Gray-Code Jacobi-8 thin-SVD with Speculative 1-Pass Gram (N in 2..8)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3325,8 +3358,8 @@ def triton_hjacobi8_svd_fwd(
     sw = 11 if max_sweeps is None else int(max_sweeps)
     bm = 16
     try:
-        # Wave 43 same-clock proof: _rsqrt_fp64_fast wins -7.5% (0.1769 vs 0.1912 ms -> sub-200us Depth8_D8 fp64!) at 3.11e-15!
-        ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+        # Wave 45 same-clock proof: 1-NR r_approx + exact 2-NR inv_norm(den^2+g^2) (mode 2) hits 165.7us fwd / 196.2us F+B Depth8_D8 fp64!
+        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi8_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **extra_kw,
@@ -3349,7 +3382,7 @@ def triton_hjacobi8_polar_fwd(
     num_stages: Optional[int] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tensor]:
     """Zero-tl.dot sort-free Hypercube Gray-Code Jacobi-8 Polar forward with Speculative 1-Pass Gram (N in 2..8)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3390,7 +3423,7 @@ def triton_hjacobi8_polar_fwd(
     sw = 11 if max_sweeps is None else int(max_sweeps)
     bm = 16
     try:
-        ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+        ufast = 2 if use_fast_rsqrt is None else int(use_fast_rsqrt)
         _hjacobi8_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
             BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **extra_kw,
@@ -3415,7 +3448,7 @@ def triton_hjacobi16_svd_fwd(
     use_gf: Optional[bool] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Hypercube ID_HC Jacobi-16 thin-SVD with Speculative 1-Pass Gram (N in 2..16)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3466,9 +3499,10 @@ def triton_hjacobi16_svd_fwd(
                 _HJ16_OK[torch.float32] = False
             return None
 
-    # Wave 42/43 proof: with _rsqrt_fp64_fast (0 div / 0 sqrt), nw=1 wins B>1024 (0.7765ms!) & nw=2 wins B<=1024 (0.2641ms!)
-    ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+    # Wave 45 split-warp register-occupancy law: nw=1 wins -33.6us with mode 2 (1-NR + den^2+g^2 -> sub-1ms Fresnel_base!),
+    # while nw=2 stays under the 128-reg/thread cliff with mode 1 (2-NR + 2*r*den -> -74us vs mode 2 on Fresnel_small)!
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
+    ufast = (2 if nw == 1 else 1) if use_fast_rsqrt is None else int(use_fast_rsqrt)
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
@@ -3498,7 +3532,7 @@ def triton_hjacobi16_polar_fwd(
     use_gf: Optional[bool] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tensor]:
     """Sort-free Hypercube ID_HC Jacobi-16 Polar forward with Speculative 1-Pass Gram (N in 2..16)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3523,7 +3557,6 @@ def triton_hjacobi16_polar_fwd(
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
     ugf = False if use_gf is None else bool(use_gf)
     sp1 = True if spec_1pass is None else bool(spec_1pass)
-    ufast = True if use_fast_rsqrt is None else bool(use_fast_rsqrt)
 
     if compute_dtype == torch.float32:
         nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
@@ -3546,6 +3579,7 @@ def triton_hjacobi16_polar_fwd(
             return None
 
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
+    ufast = (2 if nw == 1 else 1) if use_fast_rsqrt is None else int(use_fast_rsqrt)
     uruti = False if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
@@ -3575,7 +3609,7 @@ def triton_hjacobi32_svd_fwd(
     use_gf: Optional[bool] = None,
     spec_1pass: Optional[bool] = None,
     use_ruti: Optional[bool] = None,
-    use_fast_rsqrt: Optional[bool] = None,
+    use_fast_rsqrt: Optional[Union[bool, int]] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Hypercube ID_HC Jacobi-32 thin-SVD with Speculative 1-Pass Gram (ZERO cuSOLVER up to N=32)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3620,7 +3654,7 @@ def triton_hjacobi32_svd_fwd(
     sw = 14 if max_sweeps is None else int(max_sweeps)
     bm64 = 32 if block_m_override is None else int(block_m_override)
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
-    ufast = False if use_fast_rsqrt is None else bool(use_fast_rsqrt)
+    ufast = 0 if use_fast_rsqrt is None else int(use_fast_rsqrt)
     # Wave 44 same-clock proof: num_stages=2 wins -22.7us on Depth32_D32 fp64 (N=32) while N<=24 prefers default!
     st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
     try:
