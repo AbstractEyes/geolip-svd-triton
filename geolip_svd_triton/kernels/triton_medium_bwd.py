@@ -571,6 +571,8 @@ def triton_medium_polar_bwd(
     dQ: Tensor,
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 64,
+    num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
 ) -> Tensor:
     """Fused Triton Polar backward for tall (B, M, N), N in 2..64 (single-kernel tiled in fp32 N<=64 & fp64 N<=32)."""
     global _FP64_TILED_DOT_OK
@@ -590,8 +592,8 @@ def triton_medium_polar_bwd(
         dQ_c = dQ.contiguous()
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
-        eff_block_m = 32 if block_n >= 64 else (64 if block_m >= 64 else 32)
-        n_warps = 8 if block_n >= 64 else 4
+        eff_block_m = (32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override)
+        n_warps = (8 if block_n >= 64 else 4) if num_warps is None else int(num_warps)
         _tiled_polar_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -617,8 +619,8 @@ def triton_medium_polar_bwd(
             dQ_c = dQ.contiguous()
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
-            eff_block_m = 32
-            n_warps = 8 if block_n >= 32 else 4
+            eff_block_m = 32 if block_m_override is None else int(block_m_override)
+            n_warps = (8 if block_n >= 32 else 4) if num_warps is None else int(num_warps)
             _tiled_polar_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,
@@ -655,7 +657,7 @@ def triton_medium_polar_bwd(
         M_pol = torch.empty_like(B_mat)
         inv_s = torch.empty((B, N), dtype=compute_dtype, device=U.device)
 
-        n_warps = 8 if block_n >= 64 else 4
+        n_warps = (8 if block_n >= 64 else 4) if num_warps is None else int(num_warps)
         _medium_polar_coupling_kernel[(B,)](
             B_mat,
             S_c,
@@ -685,6 +687,8 @@ def triton_medium_svd_bwd(
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 64,
     gap_eps: Optional[float] = None,
+    num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
 ) -> Tensor:
     """Fused Triton thin-SVD backward for tall (B, M, N), N in 2..64 (factored sum-difference VJP)."""
     global _FP64_TILED_DOT_OK
@@ -710,8 +714,8 @@ def triton_medium_svd_bwd(
         dVh_c = dVh.contiguous() if has_dvh else Vh_c
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
-        eff_block_m = 32 if block_n >= 64 else (64 if block_m >= 64 else 32)
-        n_warps = 8 if block_n >= 64 else 4
+        eff_block_m = (32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override)
+        n_warps = (8 if block_n >= 64 else 4) if num_warps is None else int(num_warps)
         _tiled_svd_bwd_fp32_kernel[(B,)](
             U_c,
             S_c,
@@ -745,8 +749,8 @@ def triton_medium_svd_bwd(
             dVh_c = dVh.contiguous() if has_dvh else Vh_c
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
-            eff_block_m = 32
-            n_warps = 8 if block_n >= 32 else 4
+            eff_block_m = 32 if block_m_override is None else int(block_m_override)
+            n_warps = (8 if block_n >= 32 else 4) if num_warps is None else int(num_warps)
             _tiled_svd_bwd_fp64_kernel[(B,)](
                 U_c,
                 S_c,

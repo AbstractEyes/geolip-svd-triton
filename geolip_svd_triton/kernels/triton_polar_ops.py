@@ -38,6 +38,25 @@ except Exception:
 if HAS_TRITON_POLAR_OPS:
 
     @triton.jit
+    def _scale_cast_1d_kernel(
+        X_in,
+        Scale_ptr,
+        X_out,
+        MN,
+        USE_SCALE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        offs = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < MN
+        idx = b * MN + offs
+        x_val = tl.load(X_in + idx, mask=mask, other=0.0).to(tl.float32)
+        if USE_SCALE:
+            s = tl.load(Scale_ptr + b).to(tl.float32)
+            x_val = x_val * s
+        tl.store(X_out + idx, x_val.to(X_out.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _scale_cast_wide_kernel(
         X_in,
         Scale_ptr,
@@ -132,10 +151,27 @@ def triton_scale_cast_wide(
     """Single-pass fused optional-scale + optional-transpose + cast to contiguous `(B, M_out, N_out)`."""
     assert HAS_TRITON_POLAR_OPS and X_raw.is_cuda
     assert X_raw.ndim == 3
+    use_scale = pre_scale is not None
+    if (not transposed) and X_raw.is_contiguous():
+        B, M_out, N_out = X_raw.shape
+        out = torch.empty((B, M_out, N_out), device=X_raw.device, dtype=out_dtype)
+        scale_c = pre_scale.reshape(-1).contiguous() if use_scale else X_raw
+        MN = M_out * N_out
+        BLOCK = 1024
+        grid_1d = (B, triton.cdiv(MN, BLOCK))
+        _scale_cast_1d_kernel[grid_1d](
+            X_raw,
+            scale_c,
+            out,
+            MN,
+            USE_SCALE=use_scale,
+            BLOCK=BLOCK,
+            num_warps=4,
+        )
+        return out
     X_view = X_raw.transpose(1, 2) if transposed else X_raw
     B, M_out, N_out = X_view.shape
     out = torch.empty((B, M_out, N_out), device=X_raw.device, dtype=out_dtype)
-    use_scale = pre_scale is not None
     scale_c = pre_scale.reshape(-1).contiguous() if use_scale else X_view
     BLOCK_R = 32
     BLOCK_C = 32

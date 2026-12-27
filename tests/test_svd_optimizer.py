@@ -334,3 +334,35 @@ def test_spectral_express_gamma_blend_and_schedule(tmp_path):
     assert summary["receipts"][0]["completed"] is True
     assert summary["receipts"][0]["nonfinite_steps"] == 0
 
+
+def test_wide_layout_batched_parity():
+    """Native wide-layout (B, min(M,N), max(M,N)) batching matches tall (B, M, N) transposed to machine tolerance."""
+    from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer, compute_spectral_direction_batched
+
+    torch.manual_seed(2029)
+    X_tall = torch.randn((3, 48, 16), dtype=torch.float32)
+    X_wide = X_tall.transpose(1, 2).contiguous()
+
+    for mode, extra in [
+        ("muon_ns5", dict(ns_steps=6)),
+        ("polar_express", dict(ns_steps=5, polar_lower_bound=2e-3)),
+        ("spectral_express", dict(ns_steps=6, polar_lower_bound=1e-3, poly_deg=8, spectral_gamma=-0.07)),
+    ]:
+        out_t = compute_spectral_direction_batched(X_tall, mode=mode, compute_dtype="fp32", rms_normalize=True, **extra)
+        out_w = compute_spectral_direction_batched(X_wide, mode=mode, compute_dtype="fp32", rms_normalize=True, **extra)
+        diff = (out_w - out_t.transpose(1, 2)).abs().max().item()
+        assert diff < 1e-4, f"Wide vs tall mismatch for mode={mode}: max_diff={diff:.3e}"
+
+    model = build_text_lm("tiny_cpu", seed=44, max_seq_len=32)
+    opt = SVDTextOptimizer.from_model(
+        model, mode="spectral_express", lr=3e-3, ns_steps=6, polar_lower_bound=1e-3, poly_deg=8, spectral_gamma=-0.07
+    )
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    opt.zero_grad(set_to_none=True)
+    _, loss = model(x, targets=y)
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+
+

@@ -823,12 +823,51 @@ def run_svae_integration_benchmark(
                     })
                 cleanup_gpu(synchronize=True)
 
+    # Compact Triton medium SVD backward occupancy tuning (Fresnel_base_D16 & Depth32_D32)
+    bwd_tune_rows: List[Dict[str, Any]] = []
+    if device.type == "cuda":
+        for dt_name in dtypes:
+            torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+            cfgs = (
+                [(32, 2), (32, 4), (64, 2), (64, 4), (128, 4)]
+                if dt_name == "fp32"
+                else [(32, 2), (32, 4), (32, 8), (64, 4)]
+            )
+            for label, B_t, V_t, D_t in (("Fresnel_base_D16", 2048, 256, 16), ("Depth32_D32", 512, 256, 32)):
+                torch.manual_seed(9800 + D_t)
+                A_t = torch.nn.functional.normalize(
+                    torch.randn((B_t, V_t, D_t), device=device, dtype=torch.float32), dim=-1
+                ).to(torch_dt)
+                U_t, S_t, Vh_t = batched_svd(A_t, method="auto", compute_dtype=dt_name, differentiable=False)
+                dU_t = torch.randn_like(U_t)
+                dS_t = torch.randn_like(S_t)
+                dVh_t = torch.randn_like(Vh_t)
+                row_t: Dict[str, Any] = {"regime": label, "shape": f"{B_t}x{V_t}x{D_t}", "dtype": dt_name}
+                for bm_v, nw_v in cfgs:
+                    if dt_name == "fp64" and D_t > 16 and bm_v > 32:
+                        continue
+                    try:
+                        t_ms = _sync_time(
+                            lambda bmv=bm_v, nwv=nw_v: triton_medium_svd_bwd(
+                                U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                                compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv,
+                            ),
+                            warmup=warmup,
+                            iters=iters,
+                        )
+                        row_t[f"bm{bm_v}_nw{nw_v}_ms"] = t_ms
+                    except Exception:
+                        row_t[f"bm{bm_v}_nw{nw_v}_ms"] = -1.0
+                bwd_tune_rows.append(row_t)
+                cleanup_gpu(synchronize=True)
+
     md = (
         format_markdown_table(rows)
         + "\n\n### Fresnel/Grandmaster `2048x256x16` Stage Breakdown (`triton_gram_fwd` vs `bjacobi16` vs `hjacobi16`)\n\n"
         + format_markdown_table(stage_rows)
         + ("\n\n### Full-Spectrum Hypercube Gray-Code Jacobi (`N = 4..32`, ZERO cuSOLVER)\n\n" + format_markdown_table(hjacobi_rows) if hjacobi_rows else "")
         + ("\n\n### CUDA-Graph Captured SV-AE F+B (True GPU-Only Speed, Zero Python Dispatch Floor)\n\n" + format_markdown_table(cudagraph_rows) if cudagraph_rows else "")
+        + ("\n\n### Triton Medium SVD Backward Occupancy Tuning (`block_m` x `num_warps`)\n\n" + format_markdown_table(bwd_tune_rows) if bwd_tune_rows else "")
         + "\n\n### Active Ortho Layers (FP32 F+B)\n\n"
         + format_markdown_table(layer_rows)
     )
@@ -838,6 +877,7 @@ def run_svae_integration_benchmark(
         "stage_rows": stage_rows,
         "hjacobi_rows": hjacobi_rows,
         "cudagraph_rows": cudagraph_rows,
+        "bwd_tune_rows": bwd_tune_rows,
         "layer_rows": layer_rows,
         "markdown_table": md,
     }
@@ -1253,7 +1293,26 @@ def run_fast_whitening_benchmark(
         )
         cos_d12_f16 = _cos(out_d12_f16, ref)
 
-        # Pure Polar Express FP16 & BF16 + Muon NS_5 / NS_8 baselines (all with diag_bmm=True default!)
+        # Pure Polar Express FP16 & BF16 + Muon NS_5 / NS_6 / NS_8 + native wide-layout baselines
+        X_w = X.transpose(1, 2).contiguous()
+        if device.type == "cuda" and label == buckets[0][0]:
+            w_check = compute_spectral_direction_batched(
+                X_w, mode="spectral_express", ns_steps=6, polar_lower_bound=1e-3, poly_deg=8, poly_lo=1e-3,
+                spectral_gamma=spectral_gamma, compute_dtype="fp16", cheb_dtype="fp16", rms_normalize=True,
+            ).float()
+            t_check = compute_spectral_direction_batched(
+                X, mode="spectral_express", ns_steps=6, polar_lower_bound=1e-3, poly_deg=8, poly_lo=1e-3,
+                spectral_gamma=spectral_gamma, compute_dtype="fp16", cheb_dtype="fp16", rms_normalize=True,
+            ).float().transpose(1, 2)
+            assert _cos(w_check, t_check) > 0.9999, f"Wide 1D vs tall 2D parity drift: {_cos(w_check, t_check):.6f}"
+        t_pe6_d8_wide_f16 = _sync_time(
+            lambda: spectral_express_polar(
+                X_w, spectral_gamma=spectral_gamma, steps=6, lower_bound=1e-3, poly_lo=1e-3, poly_deg=8,
+                compute_dtype=dt_f16, cheb_dtype=cheb_h, absorb_final_step="auto", target_rms=0.2,
+            ),
+            warmup=warmup,
+            iters=iters,
+        )
         t_pe5_pol_f16 = _sync_time(
             lambda: polar_express_polar(X, steps=5, compute_dtype=dt_f16, schatten8_norm=True),
             warmup=warmup,
@@ -1279,8 +1338,18 @@ def run_fast_whitening_benchmark(
             warmup=warmup,
             iters=iters,
         )
+        t_ns6_wide = _sync_time(
+            lambda: newton_schulz_polar(X_w, steps=6, compute_dtype=dt_pe, target_rms=0.2),
+            warmup=warmup,
+            iters=iters,
+        )
         t_ns8 = _sync_time(
             lambda: newton_schulz_polar(X, steps=8, compute_dtype=dt_pe),
+            warmup=warmup,
+            iters=iters,
+        )
+        t_ns8_wide = _sync_time(
+            lambda: newton_schulz_polar(X_w, steps=8, compute_dtype=dt_pe, target_rms=0.2),
             warmup=warmup,
             iters=iters,
         )
@@ -1297,6 +1366,7 @@ def run_fast_whitening_benchmark(
             "pe5_d8_fp16_ms": t_pe5_f16,
             "pe5_d8_fp16_cos": cos_pe5_f16,
             "pe6_d8_fp16_ms": t_pe6_f16,
+            "pe6_d8_wide_rms": t_pe6_d8_wide_f16,
             "pe6_d8_fp16_cos": cos_pe6_f16,
             "pe6_d12_fp16_ms": t_d12_f16,
             "pe6_d12_fp16_cos": cos_d12_f16,
@@ -1307,7 +1377,9 @@ def run_fast_whitening_benchmark(
             "pe5_bf16": t_pe5,
             "pe6_bf16": t_pe6,
             "ns5_bf16": t_ns5,
+            "ns6_wide_rms": t_ns6_wide,
             "ns8_bf16": t_ns8,
+            "ns8_wide_rms": t_ns8_wide,
         })
         cleanup_gpu(synchronize=True)
 

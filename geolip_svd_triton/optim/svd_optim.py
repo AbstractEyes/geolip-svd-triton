@@ -385,7 +385,9 @@ def compute_spectral_direction_batched(
     """
     from ..hardware import ieee_fp32_matmul
 
-    assert X_batch.ndim == 3 and X_batch.shape[1] >= X_batch.shape[2], f"Expected tall (B, M, N), got {X_batch.shape}"
+    assert X_batch.ndim == 3, f"Expected 3D batch (B, M, N), got {X_batch.shape}"
+    if mode not in ("muon_ns5", "polar_express", "spectral_express"):
+        assert X_batch.shape[1] >= X_batch.shape[2], f"Expected tall (B, M, N) for mode={mode!r}, got {X_batch.shape}"
     B, M, N = X_batch.shape
     orig_dtype = X_batch.dtype
     dt = torch.float64 if compute_dtype == "fp64" else torch.float32
@@ -696,13 +698,14 @@ class SVDTextOptimizer(Optimizer):
                     torch._foreach_add_(active_bufs, active_grads)
                     update_ins = torch._foreach_add(active_grads, active_bufs, alpha=mu) if nesterov else active_bufs
 
+                    prefer_wide = mode in ("muon_ns5", "polar_express", "spectral_express")
                     buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[torch.nn.Parameter, Tensor, bool]]] = {}
                     for p, u_in in zip(active_params, update_ins):
                         M, N = u_in.shape
-                        trans = M < N
-                        u_tall = u_in.transpose(0, 1) if trans else u_in
-                        key = (u_tall.shape[0], u_tall.shape[1], u_tall.dtype, u_tall.device)
-                        buckets.setdefault(key, []).append((p, u_tall, trans))
+                        trans = (M > N) if prefer_wide else (M < N)
+                        u_oriented = u_in.transpose(0, 1) if trans else u_in
+                        key = (u_oriented.shape[0], u_oriented.shape[1], u_oriented.dtype, u_oriented.device)
+                        buckets.setdefault(key, []).append((p, u_oriented, trans))
 
                     refresh_k = max(1, int(group.get("refresh_interval", 8)))
                     all_update_params: List[torch.nn.Parameter] = []
