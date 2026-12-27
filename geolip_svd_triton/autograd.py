@@ -322,6 +322,10 @@ def _forward_tall_raw(
                     res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                     if res is not None:
                         return res
+            if 17 <= N <= 32 and HAS_TRITON_HJACOBI and torch.cuda.is_current_stream_capturing():
+                res = triton_hjacobi32_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if N >= 2:
                 return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     return torch_svd_safe(A, compute_dtype=compute_dtype)

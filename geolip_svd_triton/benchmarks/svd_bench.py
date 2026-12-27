@@ -766,10 +766,16 @@ def run_svae_integration_benchmark(
                 t_torch_ref = float(ref_r.get("torch_fb_ms", 0.0))
                 t_eager_ref = float(ref_r.get("ours_triton_fb_ms", 0.0))
                 try:
-                    # Warmup on side stream before CUDAGraph capture (PyTorch requirement)
+                    # Warmup on side stream before CUDAGraph capture (PyTorch requirement).
+                    # For fp64 N=17..32, pre-warm hjacobi32 JIT once since method="auto" auto-routes
+                    # stream capture away from cuSOLVER eigh (which forbids CUDAGraph capture).
                     s_cap = torch.cuda.Stream()
                     s_cap.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(s_cap):
+                        if dt_name == "fp64" and 17 <= D <= 32:
+                            A_static.grad = None
+                            u_w, s_w, _ = batched_svd(A_static, method="hjacobi32", compute_dtype=dt_name, bwd_method="auto")
+                            ((u_w * dU_s).sum() + (s_w * dS_s).sum()).backward()
                         for _ in range(3):
                             A_static.grad = None
                             u_w, s_w, _ = batched_svd(A_static, method="auto", compute_dtype=dt_name, bwd_method="auto")
