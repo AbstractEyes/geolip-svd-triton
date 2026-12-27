@@ -624,6 +624,41 @@ try:
     # =========================================================================
 
     @triton.jit
+    def _gram4_sym_from_cols(a0, a1, a2, a3, idx, row):
+        """Zero-3D symmetric 4x4 Gram matrix using only 10 unique dot products (no [BLOCK_M, 4, 4] tensor!)."""
+        g00 = tl.sum(a0 * a0, axis=0)
+        g01 = tl.sum(a0 * a1, axis=0)
+        g02 = tl.sum(a0 * a2, axis=0)
+        g03 = tl.sum(a0 * a3, axis=0)
+        g11 = tl.sum(a1 * a1, axis=0)
+        g12 = tl.sum(a1 * a2, axis=0)
+        g13 = tl.sum(a1 * a3, axis=0)
+        g22 = tl.sum(a2 * a2, axis=0)
+        g23 = tl.sum(a2 * a3, axis=0)
+        g33 = tl.sum(a3 * a3, axis=0)
+        r0 = tl.where(idx == 0, g00, tl.where(idx == 1, g01, tl.where(idx == 2, g02, g03)))
+        r1 = tl.where(idx == 0, g01, tl.where(idx == 1, g11, tl.where(idx == 2, g12, g13)))
+        r2 = tl.where(idx == 0, g02, tl.where(idx == 1, g12, tl.where(idx == 2, g22, g23)))
+        r3 = tl.where(idx == 0, g03, tl.where(idx == 1, g13, tl.where(idx == 2, g23, g33)))
+        return tl.where(
+            row == 0, r0[None, :],
+            tl.where(row == 1, r1[None, :], tl.where(row == 2, r2[None, :], r3[None, :])),
+        )
+
+    @triton.jit
+    def _matmul4_from_cols(a0, a1, a2, a3, W):
+        """Zero-3D [BLOCK_M, 4] = [a0, a1, a2, a3] @ W[4, 4] via pure 2D register FMAs (0 reductions!)."""
+        we, wo = tl.split(tl.reshape(tl.trans(W), (4, 2, 2)))
+        w0, w2 = tl.split(we)
+        w1, w3 = tl.split(wo)
+        return (
+            a0[:, None] * w0[None, :]
+            + a1[:, None] * w1[None, :]
+            + a2[:, None] * w2[None, :]
+            + a3[:, None] * w3[None, :]
+        )
+
+    @triton.jit
     def _hjacobi4_svd_fp32_kernel(
         A_ptr,
         U_ptr,
@@ -661,12 +696,14 @@ try:
             nonzero = scale > 0.0
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
-            need_rescale = tl.where(nonzero & ((scale > 1e14) | (scale < 1e-12)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
-            if need_rescale != 0:
-                a_n_sp = a_sp * inv_scale
-                G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
-            else:
-                G = tl.sum(a_sp[:, :, None] * a_sp[:, None, :], axis=0) * (inv_scale * inv_scale)
+            ae, ao = tl.split(tl.reshape(a_sp, (BLOCK_M, 2, 2)))
+            a0, a2 = tl.split(ae)
+            a1, a3 = tl.split(ao)
+            a0 = a0 * inv_scale
+            a1 = a1 * inv_scale
+            a2 = a2 * inv_scale
+            a3 = a3 * inv_scale
+            G = _gram4_sym_from_cols(a0, a1, a2, a3, idx, row)
         else:
             scale = tl.full([], 0.0, dtype=tl.float32)
             G = tl.zeros([4, 4], dtype=tl.float32)
@@ -676,7 +713,10 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-                G = G + tl.sum(a_t[:, :, None] * a_t[:, None, :], axis=0)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             nonzero = scale > 0.0
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
@@ -687,9 +727,11 @@ try:
                     m_offs = m0 + tl.arange(0, BLOCK_M)
                     mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                     a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                    a_n = a_t * inv_scale
-                    G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32) * inv_scale
+                    ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                    a0_t, a2_t = tl.split(ae)
+                    a1_t, a3_t = tl.split(ao)
+                    G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             else:
                 G = G * (inv_scale * inv_scale)
 
@@ -732,11 +774,12 @@ try:
         vh_out = tl.trans(V)
         tl.store(Vh_ptr + base_nn + row.to(tl.int64) * N + col, vh_out.to(Vh_ptr.dtype.element_ty), mask=nn_mask)
 
-        v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], 0.0)
         if SINGLE_PASS:
-            u_sp = tl.sum(a_sp[:, :, None] * v_scaled[None, :, :], axis=1)
+            v_scaled = tl.where(nn_mask, V * inv_sn[None, :], 0.0)
+            u_sp = _matmul4_from_cols(a0, a1, a2, a3, v_scaled)
             tl.store(U_ptr + base_mn + sp_m64 * N + col, u_sp.to(U_ptr.dtype.element_ty), mask=sp_mask)
         else:
+            v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], 0.0)
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -744,7 +787,10 @@ try:
                 a_idx = base_a + m64 * stride_am + n64 * stride_an
                 u_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                u_t = tl.sum(a_t[:, :, None] * v_scaled[None, :, :], axis=1)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                u_t = _matmul4_from_cols(a0_t, a1_t, a2_t, a3_t, v_scaled)
                 tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -791,14 +837,14 @@ try:
             nonzero = scale > z64
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
-            hi_safe64 = tl.full([], 1e120, dtype=tl.float64)
-            lo_safe64 = tl.full([], 1e-110, dtype=tl.float64)
-            need_rescale = tl.where(nonzero & ((scale > hi_safe64) | (scale < lo_safe64)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
-            if need_rescale != 0:
-                a_n_sp = a_sp * inv_scale
-                G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
-            else:
-                G = tl.sum(a_sp[:, :, None] * a_sp[:, None, :], axis=0) * (inv_scale * inv_scale)
+            ae, ao = tl.split(tl.reshape(a_sp, (BLOCK_M, 2, 2)))
+            a0, a2 = tl.split(ae)
+            a1, a3 = tl.split(ao)
+            a0 = a0 * inv_scale
+            a1 = a1 * inv_scale
+            a2 = a2 * inv_scale
+            a3 = a3 * inv_scale
+            G = _gram4_sym_from_cols(a0, a1, a2, a3, idx, row)
         else:
             scale = z64
             G = tl.zeros([4, 4], dtype=tl.float64)
@@ -808,7 +854,10 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-                G = G + tl.sum(a_t[:, :, None] * a_t[:, None, :], axis=0)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             nonzero = scale > z64
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
@@ -821,9 +870,11 @@ try:
                     m_offs = m0 + tl.arange(0, BLOCK_M)
                     mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                     a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                    a_n = a_t * inv_scale
-                    G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64) * inv_scale
+                    ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                    a0_t, a2_t = tl.split(ae)
+                    a1_t, a3_t = tl.split(ao)
+                    G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             else:
                 G = G * (inv_scale * inv_scale)
 
@@ -866,11 +917,12 @@ try:
         vh_out = tl.trans(V)
         tl.store(Vh_ptr + base_nn + row.to(tl.int64) * N + col, vh_out.to(Vh_ptr.dtype.element_ty), mask=nn_mask)
 
-        v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], z64)
         if SINGLE_PASS:
-            u_sp = tl.sum(a_sp[:, :, None] * v_scaled[None, :, :], axis=1)
+            v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
+            u_sp = _matmul4_from_cols(a0, a1, a2, a3, v_scaled)
             tl.store(U_ptr + base_mn + sp_m64 * N + col, u_sp.to(U_ptr.dtype.element_ty), mask=sp_mask)
         else:
+            v_scaled = tl.where(nn_mask, V * (inv_sn * inv_scale)[None, :], z64)
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -878,7 +930,10 @@ try:
                 a_idx = base_a + m64 * stride_am + n64 * stride_an
                 u_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                u_t = tl.sum(a_t[:, :, None] * v_scaled[None, :, :], axis=1)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                u_t = _matmul4_from_cols(a0_t, a1_t, a2_t, a3_t, v_scaled)
                 tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -914,12 +969,14 @@ try:
             nonzero = scale > 0.0
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
-            need_rescale = tl.where(nonzero & ((scale > 1e14) | (scale < 1e-12)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
-            if need_rescale != 0:
-                a_n_sp = a_sp * inv_scale
-                G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
-            else:
-                G = tl.sum(a_sp[:, :, None] * a_sp[:, None, :], axis=0) * (inv_scale * inv_scale)
+            ae, ao = tl.split(tl.reshape(a_sp, (BLOCK_M, 2, 2)))
+            a0, a2 = tl.split(ae)
+            a1, a3 = tl.split(ao)
+            a0 = a0 * inv_scale
+            a1 = a1 * inv_scale
+            a2 = a2 * inv_scale
+            a3 = a3 * inv_scale
+            G = _gram4_sym_from_cols(a0, a1, a2, a3, idx, row)
         else:
             scale = tl.full([], 0.0, dtype=tl.float32)
             G = tl.zeros([4, 4], dtype=tl.float32)
@@ -929,7 +986,10 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
                 scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-                G = G + tl.sum(a_t[:, :, None] * a_t[:, None, :], axis=0)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             nonzero = scale > 0.0
             safe_scale = tl.where(nonzero, scale, 1.0)
             inv_scale = tl.where(nonzero, 1.0 / safe_scale, 0.0)
@@ -940,9 +1000,11 @@ try:
                     m_offs = m0 + tl.arange(0, BLOCK_M)
                     mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                     a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                    a_n = a_t * inv_scale
-                    G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32) * inv_scale
+                    ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                    a0_t, a2_t = tl.split(ae)
+                    a1_t, a3_t = tl.split(ao)
+                    G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             else:
                 G = G * (inv_scale * inv_scale)
 
@@ -977,13 +1039,15 @@ try:
         s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
         inv_sn = tl.where(is_real & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
         V_act = tl.where(n_mask[:, None] & is_real[None, :], V, 0.0)
-        V_sc = V_act * (inv_sn * inv_scale)[None, :]
-        p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
 
         if SINGLE_PASS:
-            q_sp = tl.sum(a_sp[:, :, None] * p_mat[None, :, :], axis=1)
+            V_sc = V_act * inv_sn[None, :]
+            p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
+            q_sp = _matmul4_from_cols(a0, a1, a2, a3, p_mat)
             tl.store(Q_ptr + base_mn + sp_m64 * N + col, q_sp.to(Q_ptr.dtype.element_ty), mask=sp_mask)
         else:
+            V_sc = V_act * (inv_sn * inv_scale)[None, :]
+            p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -991,7 +1055,10 @@ try:
                 a_idx = base_a + m64 * stride_am + n64 * stride_an
                 q_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                q_t = tl.sum(a_t[:, :, None] * p_mat[None, :, :], axis=1)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                q_t = _matmul4_from_cols(a0_t, a1_t, a2_t, a3_t, p_mat)
                 tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     @triton.jit
@@ -1034,14 +1101,14 @@ try:
             nonzero = scale > z64
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
-            hi_safe64 = tl.full([], 1e120, dtype=tl.float64)
-            lo_safe64 = tl.full([], 1e-110, dtype=tl.float64)
-            need_rescale = tl.where(nonzero & ((scale > hi_safe64) | (scale < lo_safe64)), tl.full([], 1, dtype=tl.int32), tl.full([], 0, dtype=tl.int32))
-            if need_rescale != 0:
-                a_n_sp = a_sp * inv_scale
-                G = tl.sum(a_n_sp[:, :, None] * a_n_sp[:, None, :], axis=0)
-            else:
-                G = tl.sum(a_sp[:, :, None] * a_sp[:, None, :], axis=0) * (inv_scale * inv_scale)
+            ae, ao = tl.split(tl.reshape(a_sp, (BLOCK_M, 2, 2)))
+            a0, a2 = tl.split(ae)
+            a1, a3 = tl.split(ao)
+            a0 = a0 * inv_scale
+            a1 = a1 * inv_scale
+            a2 = a2 * inv_scale
+            a3 = a3 * inv_scale
+            G = _gram4_sym_from_cols(a0, a1, a2, a3, idx, row)
         else:
             scale = z64
             G = tl.zeros([4, 4], dtype=tl.float64)
@@ -1051,7 +1118,10 @@ try:
                 a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
                 scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
-                G = G + tl.sum(a_t[:, :, None] * a_t[:, None, :], axis=0)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             nonzero = scale > z64
             safe_scale = tl.where(nonzero, scale, o64)
             inv_scale = tl.where(nonzero, o64 / safe_scale, z64)
@@ -1064,9 +1134,11 @@ try:
                     m_offs = m0 + tl.arange(0, BLOCK_M)
                     mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
                     a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
-                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                    a_n = a_t * inv_scale
-                    G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+                    a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64) * inv_scale
+                    ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                    a0_t, a2_t = tl.split(ae)
+                    a1_t, a3_t = tl.split(ao)
+                    G = G + _gram4_sym_from_cols(a0_t, a1_t, a2_t, a3_t, idx, row)
             else:
                 G = G * (inv_scale * inv_scale)
 
@@ -1101,13 +1173,15 @@ try:
         s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
         inv_sn = tl.where(is_real & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
         V_act = tl.where(n_mask[:, None] & is_real[None, :], V, z64)
-        V_sc = V_act * (inv_sn * inv_scale)[None, :]
-        p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
 
         if SINGLE_PASS:
-            q_sp = tl.sum(a_sp[:, :, None] * p_mat[None, :, :], axis=1)
+            V_sc = V_act * inv_sn[None, :]
+            p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
+            q_sp = _matmul4_from_cols(a0, a1, a2, a3, p_mat)
             tl.store(Q_ptr + base_mn + sp_m64 * N + col, q_sp.to(Q_ptr.dtype.element_ty), mask=sp_mask)
         else:
+            V_sc = V_act * (inv_sn * inv_scale)[None, :]
+            p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
             for m0 in range(0, M, BLOCK_M):
                 m_offs = m0 + tl.arange(0, BLOCK_M)
                 mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
@@ -1115,7 +1189,10 @@ try:
                 a_idx = base_a + m64 * stride_am + n64 * stride_an
                 q_idx = base_mn + m64 * N + col
                 a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                q_t = tl.sum(a_t[:, :, None] * p_mat[None, :, :], axis=1)
+                ae, ao = tl.split(tl.reshape(a_t, (BLOCK_M, 2, 2)))
+                a0_t, a2_t = tl.split(ae)
+                a1_t, a3_t = tl.split(ao)
+                q_t = _matmul4_from_cols(a0_t, a1_t, a2_t, a3_t, p_mat)
                 tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     # =========================================================================
@@ -2836,10 +2913,11 @@ def triton_hjacobi8_svd_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
+        st32 = 2 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
-                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ8_OK[torch.float32] = True
@@ -2895,10 +2973,11 @@ def triton_hjacobi8_polar_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
+        st32 = 2 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
-                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ8_OK[torch.float32] = True

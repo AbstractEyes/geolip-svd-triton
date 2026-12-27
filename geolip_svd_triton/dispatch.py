@@ -128,6 +128,7 @@ def batched_polar(
         HAS_TRITON_JACOBI16,
         HAS_TRITON_SMALL,
         triton_bjacobi16_polar_fwd,
+        triton_bjacobi32_polar_fwd,
         triton_block_jacobi_polar,
         triton_hjacobi4_polar_fwd,
         triton_hjacobi8_polar_fwd,
@@ -168,6 +169,11 @@ def batched_polar(
         if Q_w is not None:
             return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
+    if method == "bjacobi32" and A_work.is_cuda and HAS_TRITON_JACOBI16 and 2 <= n_work <= 32:
+        Q_w = triton_bjacobi32_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
     if (method == "bjacobi16" or (method == "auto" and 9 <= n_work <= 16)) and A_work.is_cuda and HAS_TRITON_JACOBI16 and 2 <= n_work <= 16:
         Q_w = triton_bjacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
         if Q_w is not None:
@@ -205,7 +211,7 @@ def batched_polar(
         return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     use_gram_polar = (
-        method in ("gram_eigh", "jacobi16", "bjacobi16", "hjacobi8", "hjacobi16", "hjacobi32")
+        method in ("gram_eigh", "jacobi16", "bjacobi16", "bjacobi32", "hjacobi8", "hjacobi16", "hjacobi32")
         or (
             method == "auto"
             and A_work.is_cuda

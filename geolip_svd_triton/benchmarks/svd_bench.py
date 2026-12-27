@@ -543,6 +543,7 @@ def run_svae_integration_benchmark(
         HAS_TRITON_HJACOBI,
         HAS_TRITON_JACOBI16,
         triton_bjacobi16_svd_fwd,
+        triton_bjacobi32_svd_fwd,
         triton_hjacobi4_svd_fwd,
         triton_hjacobi8_svd_fwd,
         triton_hjacobi16_svd_fwd,
@@ -802,11 +803,12 @@ def run_svae_integration_benchmark(
                 t_nw4 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=4), warmup=warmup, iters=iters) if D >= 16 else 0.0
                 t_probe1 = 0.0
                 t_probe2 = 0.0
+                t_probe3 = 0.0
                 if D == 8:
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_stages=2) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, num_stages=3) is not None:
                             t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_stages=2),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_stages=3),
                                 warmup=warmup,
                                 iters=iters,
                             )
@@ -814,23 +816,51 @@ def run_svae_integration_benchmark(
                         t_probe1 = -1.0
                 elif D == 16:
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, block_m_override=64) is not None:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
                             t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64),
+                                lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1) is not None:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2) is not None:
                             t_probe2 = _sync_time(
-                                lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=1),
+                                lambda: triton_bjacobi16_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe2 = -1.0
+                elif D >= 24:
+                    try:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2) is not None:
+                            t_probe1 = _sync_time(
+                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe1 = -1.0
+                    try:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=4) is not None:
+                            t_probe2 = _sync_time(
+                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=4),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe2 = -1.0
+                    try:
+                        if HAS_TRITON_JACOBI16 and triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=(dt_name == "fp64")) is not None:
+                            t_probe3 = _sync_time(
+                                lambda: triton_bjacobi32_svd_fwd(A0, compute_dtype=torch_dt, num_warps=2, spec_1pass=(dt_name == "fp64")),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe3 = -1.0
                 hjacobi_rows.append({
                     "regime": label,
                     "shape": f"{B}x{V}x{D}",
@@ -842,8 +872,9 @@ def run_svae_integration_benchmark(
                     "fwd_nw1_ms": t_nw1,
                     "fwd_nw2_ms": t_nw2,
                     "fwd_nw4_ms": t_nw4,
-                    "fwd_s2_or_bm64_ms": t_probe1,
-                    "fwd_bj16_nw1_ms": t_probe2,
+                    "fwd_bj_p1_ms": t_probe1,
+                    "fwd_bj_p2_ms": t_probe2,
+                    "fwd_bj_p3_ms": t_probe3,
                     "rec_err": h_rec_err,
                     "s_err": h_s_err,
                 })
@@ -1015,6 +1046,19 @@ def run_svae_integration_benchmark(
                         row_s[f"bm{bm_v}_nw{nw_v}_ms"] = t_ms
                     except Exception:
                         row_s[f"bm{bm_v}_nw{nw_v}_ms"] = -1.0
+                if D_t == 8:
+                    for nw_m in (2, 4):
+                        try:
+                            row_s[f"med_bm32_nw{nw_m}_ms"] = _sync_time(
+                                lambda nwm=nw_m: triton_medium_svd_bwd(
+                                    U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                                    compute_dtype=torch_dt, num_warps=nwm, block_m_override=32,
+                                ),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                        except Exception:
+                            row_s[f"med_bm32_nw{nw_m}_ms"] = -1.0
                 small_bwd_tune_rows.append(row_s)
                 cleanup_gpu(synchronize=True)
 
@@ -1191,6 +1235,7 @@ def run_extreme_scale_and_degenerate_gate(
     # Zero-kernel-fallback certification for Jacobi-16 (Wave 14), Butterfly-Jacobi-16 (Wave 16/18),
     # and full-spectrum Hypercube Gray-Code Jacobi N=3..32 (Wave 18/19/26)!
     from ..kernels import HAS_TRITON_HJACOBI, HAS_TRITON_JACOBI16
+    from ..kernels import triton_jacobi_eigh as _tje
     from ..kernels.triton_hjacobi import _HJ4_OK, _HJ8_OK, _HJ16_OK, _HJ32_OK, _HJ_LAST_ERR
 
     hj_ok_map = {
@@ -1202,7 +1247,7 @@ def run_extreme_scale_and_degenerate_gate(
 
     cert_specs = []
     if device.type == "cuda" and HAS_TRITON_JACOBI16:
-        cert_specs.extend([("jacobi16", 16), ("bjacobi16", 16)])
+        cert_specs.extend([("jacobi16", 16), ("bjacobi16", 16), ("bjacobi32", 24), ("bjacobi32", 32)])
     if device.type == "cuda" and HAS_TRITON_HJACOBI:
         cert_specs.extend([
             ("hjacobi4", 3),
@@ -1248,6 +1293,8 @@ def run_extreme_scale_and_degenerate_gate(
                 native_ok = True
                 if j_meth in hj_ok_map:
                     native_ok = hj_ok_map[j_meth].get(torch_dt) is True
+                elif j_meth == "bjacobi32":
+                    native_ok = (_tje._BJACOBI32_FP64_OK if torch_dt == torch.float64 else _tje._BJACOBI32_FP32_OK) is True
                 ok_j = (
                     native_ok
                     and torch.isfinite(A_sc.grad).all().item()
@@ -1272,7 +1319,12 @@ def run_extreme_scale_and_degenerate_gate(
             A_z = torch.zeros((4, max(32, j_n), j_n), device=device, dtype=torch_dt, requires_grad=True)
             Uzj, Szj, Vhzj = batched_svd(A_z, method=j_meth, compute_dtype=dt_name)
             (Uzj.sum() + Vhzj.sum()).backward()
-            native_ok_z = True if j_meth not in hj_ok_map else (hj_ok_map[j_meth].get(torch_dt) is True)
+            if j_meth in hj_ok_map:
+                native_ok_z = hj_ok_map[j_meth].get(torch_dt) is True
+            elif j_meth == "bjacobi32":
+                native_ok_z = (_tje._BJACOBI32_FP64_OK if torch_dt == torch.float64 else _tje._BJACOBI32_FP32_OK) is True
+            else:
+                native_ok_z = True
             ok_z = native_ok_z and bool(torch.isfinite(A_z.grad).all().item() and (A_z.grad == 0).all().item())
             z_row: Dict[str, Any] = {"case": f"{j_meth}_{dt_name}_N{j_n}_zero", "status": "PASS" if ok_z else "FAIL", "recon_rel": 0.0, "svd_grad_rel": 0.0, "pol_grad_rel": 0.0}
             if not native_ok_z:
