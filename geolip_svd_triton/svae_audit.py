@@ -231,6 +231,12 @@ class AuditPatchSVAE(nn.Module):
         elif eng == "triton_bjacobi16_fp32":
             bm = "triton" if M.is_cuda else "auto"
             return batched_svd(M, method="bjacobi16", compute_dtype="fp32", bwd_method=bm)
+        elif eng == "triton_hjacobi16_fp64":
+            bm = "triton" if M.is_cuda else "auto"
+            return batched_svd(M, method="hjacobi16", compute_dtype="fp64", bwd_method=bm)
+        elif eng == "triton_hjacobi16_fp32":
+            bm = "triton" if M.is_cuda else "auto"
+            return batched_svd(M, method="hjacobi16", compute_dtype="fp32", bwd_method=bm)
         else:
             raise ValueError(f"Unknown svd_engine: {eng!r}")
 
@@ -939,7 +945,7 @@ def _bench_triton_recon_parity_and_speed(
                 torch.backends.cudnn.benchmark = prev_bench
         return rec_det, s_det, g_svd, g_enc
 
-    from .kernels import HAS_TRITON_JACOBI16
+    from .kernels import HAS_TRITON_HJACOBI, HAS_TRITON_JACOBI16
 
     engines = ["torch_svd_fp64", "gram_eigh_fp64", "triton_factored_fp64", "torch_svd_fp32", "triton_factored_fp32"]
     if device.type == "cuda" and HAS_TRITON_JACOBI16:
@@ -949,10 +955,12 @@ def _bench_triton_recon_parity_and_speed(
             "triton_factored_fp64",
             "triton_jacobi16_fp64",
             "triton_bjacobi16_fp64",
+            *(["triton_hjacobi16_fp64"] if HAS_TRITON_HJACOBI else []),
             "torch_svd_fp32",
             "triton_factored_fp32",
             "triton_jacobi16_fp32",
             "triton_bjacobi16_fp32",
+            *(["triton_hjacobi16_fp32"] if HAS_TRITON_HJACOBI else []),
         ]
     ref_r_g, ref_S_g, ref_svd_grad, ref_grad = _grad_probe("torch_svd_fp64")
 
