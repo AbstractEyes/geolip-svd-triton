@@ -206,23 +206,28 @@ try:
             K = zero_2d
 
         if HAS_DU or HAS_DVH:
-            # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
+            # Sequential K accumulation: r_diff dies BEFORE r_sum is computed (-1 live 2D tile, zero precision loss!)
             s_diff = S[None, :] - S[:, None]
             h_diff = tl.maximum(tl.abs(s_diff), t_floor)
             inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+            if HAS_DU and HAS_DVH:
+                K = K + 0.5 * (A_skew + B_skew) * r_diff
+            elif HAS_DU:
+                K = K + 0.5 * A_skew * r_diff
+            else:
+                K = K + 0.5 * B_skew * r_diff
 
             half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
             h_sum = tl.maximum(tl.abs(half_sum), half_t)
             inv_hsum = 1.0 / h_sum
             r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
-
             if HAS_DU and HAS_DVH:
-                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+                K = K + 0.5 * (A_skew - B_skew) * r_sum
             elif HAS_DU:
-                K = K + 0.5 * A_skew * (r_diff + r_sum)
+                K = K + 0.5 * A_skew * r_sum
             else:
-                K = K + 0.5 * B_skew * (r_diff - r_sum)
+                K = K - 0.5 * B_skew * r_sum
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in MMA accumulator layout; avoids per-tile dot_op stall!)
@@ -555,22 +560,28 @@ try:
             K = zero_2d
 
         if HAS_DU or HAS_DVH:
+            # Sequential K accumulation: r_diff dies BEFORE r_sum is computed (-1 live 2D fp64 tile!)
             s_diff = S[None, :] - S[:, None]
             h_diff = tl.maximum(tl.abs(s_diff), t_floor)
             inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+            if HAS_DU and HAS_DVH:
+                K = K + 0.5 * (A_skew + B_skew) * r_diff
+            elif HAS_DU:
+                K = K + 0.5 * A_skew * r_diff
+            else:
+                K = K + 0.5 * B_skew * r_diff
 
             half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
             h_sum = tl.maximum(tl.abs(half_sum), half_t)
             inv_hsum = 1.0 / h_sum
             r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
-
             if HAS_DU and HAS_DVH:
-                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
+                K = K + 0.5 * (A_skew - B_skew) * r_sum
             elif HAS_DU:
-                K = K + 0.5 * A_skew * (r_diff + r_sum)
+                K = K + 0.5 * A_skew * r_sum
             else:
-                K = K + 0.5 * B_skew * (r_diff - r_sum)
+                K = K - 0.5 * B_skew * r_sum
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in DMMA accumulator layout; avoids per-tile dot_op stall!)

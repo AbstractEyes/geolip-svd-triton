@@ -817,12 +817,9 @@ def run_svae_integration_benchmark(
                         t_probe1 = -1.0
                     if dt_name == "fp64":
                         try:
-                            res_p2 = h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True)
-                            if res_p2 is not None:
-                                Up2, Sp2, Vhp2 = res_p2
-                                p1_rec_err = float((torch.bmm(Up2.double() * Sp2.double().unsqueeze(1), Vhp2.double()) - A0.double()).abs().max().item())
+                            if h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=False) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=False),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -840,12 +837,9 @@ def run_svae_integration_benchmark(
                         t_probe1 = -1.0
                     if dt_name == "fp64":
                         try:
-                            res_p2 = h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True)
-                            if res_p2 is not None:
-                                Up2, Sp2, Vhp2 = res_p2
-                                p1_rec_err = float((torch.bmm(Up2.double() * Sp2.double().unsqueeze(1), Vhp2.double()) - A0.double()).abs().max().item())
+                            if h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=False) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=False),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -854,18 +848,18 @@ def run_svae_integration_benchmark(
                 elif D == 16:
                     if dt_name == "fp64":
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=False) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=2) is not None:
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=False),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=2),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                         except Exception:
                             t_probe1 = -1.0
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=False) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, num_stages=2) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=False),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, num_stages=2),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -873,9 +867,13 @@ def run_svae_integration_benchmark(
                             t_probe2 = -1.0
                     else:
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False) is not None:
+                            nw_def = 2 if B <= 1024 else 1
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, use_fast_rsqrt=True)
+                            if res_p1 is not None:
+                                Up1, Sp1, Vhp1 = res_p1
+                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, use_fast_rsqrt=True),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -902,6 +900,16 @@ def run_svae_integration_benchmark(
                 elif D >= 24:
                     try:
                         if dt_name == "fp64":
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=2)
+                            if res_p1 is not None:
+                                Up1, Sp1, Vhp1 = res_p1
+                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
+                                t_probe1 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=2),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        else:
                             res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True)
                             if res_p1 is not None:
                                 Up1, Sp1, Vhp1 = res_p1
