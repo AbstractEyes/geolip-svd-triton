@@ -140,9 +140,9 @@ try:
         t = tl.where(active, sgn / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau)), 0.0)
         c = 1.0 / tl.sqrt(1.0 + t * t)
         s = t * c
-        # Single-transpose symmetric similarity: (G Q)^T Q = Q^T G^T Q = Q^T G Q (50% fewer SMEM transposes!)
+        # Balanced tl.trans pairs preserve zero-copy ttg.blocked loop-carried layout (avoids SMEM ConvertLayout stalls).
         G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = _hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         return G, V
 
@@ -171,7 +171,7 @@ try:
         c = 1.0 / tl.sqrt(1.0 + t * t)
         s = t * c
         G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = _hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         de_r = d_e - t * g_pq
         do_r = d_o + t * g_pq
@@ -215,7 +215,7 @@ try:
         c = o64 / tl.sqrt(o64 + t * t)
         s = t * c
         G = _hc_apply_cols(G, c, s, TILE_N, H, STRIDE, M1_BIT)
-        G = _hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT)
+        G = tl.trans(_hc_apply_cols(tl.trans(G), c, s, TILE_N, H, STRIDE, M1_BIT))
         V = _hc_apply_cols(V, c, s, TILE_N, H, STRIDE, M1_BIT)
         return G, V
 
@@ -407,6 +407,383 @@ try:
         G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 1, 1)
         G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 32, 16, 0, 0)
         return half64 * (G + tl.trans(G)), V
+
+    @triton.jit
+    def _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol):
+        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 1, 0)
+        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 1, 1)
+        G, V = _hc_round_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol, 4, 2, 0, 0)
+        return 0.5 * (G + tl.trans(G)), V
+
+    @triton.jit
+    def _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 1, 0)
+        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 1, 1)
+        G, V = _hc_round_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, eps_c, rot_tol, 4, 2, 0, 0)
+        return half64 * (G + tl.trans(G)), V
+
+    # =========================================================================
+    # 0. Native Hypercube Gray-Code Jacobi-4 Kernels (N = 2..4, 3 rounds/sweep!)
+    # =========================================================================
+
+    @triton.jit
+    def _hjacobi4_svd_fp32_kernel(
+        A_ptr,
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        idx = tl.arange(0, 4)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
+        G = tl.zeros([4, 4], dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        eps_c = tl.full([], 1e-14, dtype=tl.float32)
+        rot_tol = tl.full([], 1e-7, dtype=tl.float32)
+        stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                G, V = _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+
+        ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 2, 1)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 4, 2)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 4, 1)
+
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev_s, 0.0), 0.0))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
+
+        s_out = s_n * scale
+        tl.store(S_ptr + base_n + idx, s_out.to(S_ptr.dtype.element_ty), mask=n_mask)
+        vh_out = tl.trans(V)
+        tl.store(Vh_ptr + base_nn + row.to(tl.int64) * N + col, vh_out.to(Vh_ptr.dtype.element_ty), mask=nn_mask)
+
+        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], 0.0)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            u_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
+            tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _hjacobi4_svd_fp64_kernel(
+        A_ptr,
+        U_ptr,
+        S_ptr,
+        Vh_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+        base_nn = bid * N * N
+        base_n = bid * N
+
+        z64 = tl.full([], 0.0, dtype=tl.float64)
+        o64 = tl.full([], 1.0, dtype=tl.float64)
+        m1_64 = tl.full([], -1.0, dtype=tl.float64)
+        two64 = tl.full([], 2.0, dtype=tl.float64)
+        half64 = tl.full([], 0.5, dtype=tl.float64)
+
+        idx = tl.arange(0, 4)
+        n_mask = idx < N
+        nn_mask = n_mask[:, None] & n_mask[None, :]
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = z64
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+
+        G = tl.zeros([4, 4], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        eps_c = tl.full([], 1e-30, dtype=tl.float64)
+        rot_tol = tl.full([], 1e-15, dtype=tl.float64)
+        stop_tol = tl.full([], 2e-14, dtype=tl.float64)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                G, V = _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+
+        ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 2, 1)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 4, 2)
+        ev_s, V = _bitonic_nodot_stage(ev_s, V, 4, 4, 1)
+
+        s_n = tl.sqrt(tl.maximum(tl.where(n_mask, ev_s, z64), z64))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(n_mask & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
+
+        s_out = s_n * scale
+        tl.store(S_ptr + base_n + idx, s_out.to(S_ptr.dtype.element_ty), mask=n_mask)
+        vh_out = tl.trans(V)
+        tl.store(Vh_ptr + base_nn + row.to(tl.int64) * N + col, vh_out.to(Vh_ptr.dtype.element_ty), mask=nn_mask)
+
+        v_scaled = tl.where(nn_mask, V * inv_sn[None, :], z64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            u_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            u_t = tl.sum(a_n[:, :, None] * v_scaled[None, :, :], axis=1)
+            tl.store(U_ptr + u_idx, u_t.to(U_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _hjacobi4_polar_fp32_kernel(
+        A_ptr,
+        Q_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+
+        idx = tl.arange(0, 4)
+        n_mask = idx < N
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = tl.full([], 0.0, dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > 0.0
+        safe_scale = tl.where(nonzero, scale, 1.0)
+
+        G = tl.zeros([4, 4], dtype=tl.float32)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        G = tl.where(diag_mask & (~n_mask[:, None]), -1.0, G)
+
+        V = tl.where(diag_mask, 1.0, 0.0).to(tl.float32)
+        eps_c = tl.full([], 1e-14, dtype=tl.float32)
+        rot_tol = tl.full([], 1e-7, dtype=tl.float32)
+        stop_tol = tl.full([], 2e-6, dtype=tl.float32)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                G, V = _hc_sweep4_fp32(G, V, diag_mask, adj_mask, eps_c, rot_tol)
+
+        ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
+        is_real = ev > -0.5
+        s_n = tl.sqrt(tl.maximum(tl.where(is_real, ev, 0.0), 0.0))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float32)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(is_real & nonzero & (s_n > s_floor), 1.0 / tl.maximum(s_n, s_min_c), 0.0)
+        V_act = tl.where(n_mask[:, None] & is_real[None, :], V, 0.0)
+        V_sc = V_act * inv_sn[None, :]
+        p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
+
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            q_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float32)
+            a_n = tl.where(nonzero, a_t / safe_scale, 0.0)
+            q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
+            tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
+
+    @triton.jit
+    def _hjacobi4_polar_fp64_kernel(
+        A_ptr,
+        Q_ptr,
+        M,
+        N,
+        stride_ab,
+        stride_am,
+        stride_an,
+        BLOCK_M: tl.constexpr,
+        MAX_SWEEPS: tl.constexpr,
+        S_MIN: tl.constexpr,
+    ):
+        bid = tl.program_id(0).to(tl.int64)
+        base_a = bid * stride_ab
+        base_mn = bid * M * N
+
+        z64 = tl.full([], 0.0, dtype=tl.float64)
+        o64 = tl.full([], 1.0, dtype=tl.float64)
+        m1_64 = tl.full([], -1.0, dtype=tl.float64)
+        two64 = tl.full([], 2.0, dtype=tl.float64)
+        half64 = tl.full([], 0.5, dtype=tl.float64)
+        mhalf64 = tl.full([], -0.5, dtype=tl.float64)
+
+        idx = tl.arange(0, 4)
+        n_mask = idx < N
+        row = idx[:, None]
+        col = idx[None, :]
+        n64 = idx[None, :].to(tl.int64)
+
+        scale = z64
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            scale = tl.maximum(scale, tl.max(tl.max(tl.abs(a_t), axis=0), axis=0))
+
+        nonzero = scale > z64
+        safe_scale = tl.where(nonzero, scale, o64)
+
+        G = tl.zeros([4, 4], dtype=tl.float64)
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            a_idx = base_a + m_offs[:, None].to(tl.int64) * stride_am + n64 * stride_an
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            G = G + tl.sum(a_n[:, :, None] * a_n[:, None, :], axis=0)
+
+        diag_mask = row == col
+        off_mask = row != col
+        adj_mask = row == (col ^ 1)
+        G = tl.where(diag_mask & (~n_mask[:, None]), m1_64, G)
+
+        V = tl.where(diag_mask, o64, z64)
+        eps_c = tl.full([], 1e-30, dtype=tl.float64)
+        rot_tol = tl.full([], 1e-15, dtype=tl.float64)
+        stop_tol = tl.full([], 2e-14, dtype=tl.float64)
+
+        for _sw in range(MAX_SWEEPS):
+            d_max = tl.max(tl.max(tl.where(diag_mask, tl.abs(G), z64), axis=0), axis=0)
+            off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
+            if off_max > stop_tol * tl.maximum(d_max, eps_c):
+                G, V = _hc_sweep4_fp64(G, V, diag_mask, adj_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+
+        ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
+        is_real = ev > mhalf64
+        s_n = tl.sqrt(tl.maximum(tl.where(is_real, ev, z64), z64))
+        s_n_max = tl.max(s_n, axis=0)
+        s_min_c = tl.full([], S_MIN, dtype=tl.float64)
+        s_floor = tl.maximum(s_min_c * s_n_max, s_min_c)
+        inv_sn = tl.where(is_real & nonzero & (s_n > s_floor), o64 / tl.maximum(s_n, s_min_c), z64)
+        V_act = tl.where(n_mask[:, None] & is_real[None, :], V, z64)
+        V_sc = V_act * inv_sn[None, :]
+        p_mat = tl.sum(V_sc[:, None, :] * V_act[None, :, :], axis=2)
+
+        for m0 in range(0, M, BLOCK_M):
+            m_offs = m0 + tl.arange(0, BLOCK_M)
+            mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+            m64 = m_offs[:, None].to(tl.int64)
+            a_idx = base_a + m64 * stride_am + n64 * stride_an
+            q_idx = base_mn + m64 * N + col
+            a_t = tl.load(A_ptr + a_idx, mask=mn_mask, other=0.0).to(tl.float64)
+            a_n = tl.where(nonzero, a_t / safe_scale, z64)
+            q_t = tl.sum(a_n[:, :, None] * p_mat[None, :, :], axis=1)
+            tl.store(Q_ptr + q_idx, q_t.to(Q_ptr.dtype.element_ty), mask=mn_mask)
 
     # =========================================================================
     # 1. Hypercube Gray-Code Jacobi-8 Kernels (N = 2..8, ZERO tl.dot ANYWHERE!)
@@ -1548,10 +1925,121 @@ except ImportError:
 # Python Launchers (Safe Fallback + Diagnostic Recording)
 # =========================================================================
 
+_HJ4_OK: Dict[torch.dtype, Optional[bool]] = {torch.float32: None, torch.float64: None}
 _HJ8_OK: Dict[torch.dtype, Optional[bool]] = {torch.float32: None, torch.float64: None}
 _HJ16_OK: Dict[torch.dtype, Optional[bool]] = {torch.float32: None, torch.float64: None}
 _HJ32_OK: Dict[torch.dtype, Optional[bool]] = {torch.float32: None, torch.float64: None}
 _HJ_LAST_ERR: Dict[str, str] = {}
+
+
+def triton_hjacobi4_svd_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    max_sweeps: Optional[int] = None,
+    num_warps: Optional[int] = None,
+) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
+    """Zero-tl.dot native 3-round Hypercube Gray-Code Jacobi-4 thin-SVD for tall (B, M, N), N in 2..4."""
+    if not (HAS_TRITON_HJACOBI and A.is_cuda):
+        return None
+    B, M, N = A.shape
+    if not (2 <= N <= 4):
+        return None
+    if _HJ4_OK.get(compute_dtype) is False and num_warps is None:
+        return None
+
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    U = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
+    S = torch.empty((B, N), device=A.device, dtype=A.dtype)
+    Vh = torch.empty((B, N, N), device=A.device, dtype=A.dtype)
+    sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
+
+    nw = 1 if num_warps is None else int(num_warps)
+    if compute_dtype == torch.float32:
+        sw = 7 if max_sweeps is None else int(max_sweeps)
+        bm = 64 if M >= 48 else (32 if M >= 32 else 16)
+        try:
+            _hjacobi4_svd_fp32_kernel[(B,)](
+                A, U, S, Vh, M, N, sab, sam, san,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+            )
+            if num_warps is None:
+                _HJ4_OK[torch.float32] = True
+            return U, S, Vh
+        except Exception as exc:
+            _HJ_LAST_ERR["hjacobi4_fp32"] = repr(exc)
+            if num_warps is None:
+                _HJ4_OK[torch.float32] = False
+            return None
+
+    sw = 9 if max_sweeps is None else int(max_sweeps)
+    bm = 32 if M >= 32 else 16
+    try:
+        _hjacobi4_svd_fp64_kernel[(B,)](
+            A, U, S, Vh, M, N, sab, sam, san,
+            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+        )
+        if num_warps is None:
+            _HJ4_OK[torch.float64] = True
+        return U, S, Vh
+    except Exception as exc:
+        _HJ_LAST_ERR["hjacobi4_fp64"] = repr(exc)
+        if num_warps is None:
+            _HJ4_OK[torch.float64] = False
+        return None
+
+
+def triton_hjacobi4_polar_fwd(
+    A: Tensor,
+    compute_dtype: torch.dtype = torch.float64,
+    max_sweeps: Optional[int] = None,
+    num_warps: Optional[int] = None,
+) -> Optional[Tensor]:
+    """Zero-tl.dot sort-free native 3-round Hypercube Gray-Code Jacobi-4 Polar forward for tall (B, M, N), N in 2..4."""
+    if not (HAS_TRITON_HJACOBI and A.is_cuda):
+        return None
+    B, M, N = A.shape
+    if not (2 <= N <= 4):
+        return None
+    if _HJ4_OK.get(compute_dtype) is False and num_warps is None:
+        return None
+
+    _, s_min, _ = dtype_tolerances(compute_dtype)
+    Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
+    sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
+    nw = 1 if num_warps is None else int(num_warps)
+
+    if compute_dtype == torch.float32:
+        sw = 7 if max_sweeps is None else int(max_sweeps)
+        bm = 64 if M >= 48 else (32 if M >= 32 else 16)
+        try:
+            _hjacobi4_polar_fp32_kernel[(B,)](
+                A, Q, M, N, sab, sam, san,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+            )
+            if num_warps is None:
+                _HJ4_OK[torch.float32] = True
+            return Q
+        except Exception as exc:
+            _HJ_LAST_ERR["hjacobi4_polar_fp32"] = repr(exc)
+            if num_warps is None:
+                _HJ4_OK[torch.float32] = False
+            return None
+
+    sw = 9 if max_sweeps is None else int(max_sweeps)
+    bm = 32 if M >= 32 else 16
+    try:
+        _hjacobi4_polar_fp64_kernel[(B,)](
+            A, Q, M, N, sab, sam, san,
+            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, num_warps=nw,
+        )
+        if num_warps is None:
+            _HJ4_OK[torch.float64] = True
+        return Q
+    except Exception as exc:
+        _HJ_LAST_ERR["hjacobi4_polar_fp64"] = repr(exc)
+        if num_warps is None:
+            _HJ4_OK[torch.float64] = False
+        return None
 
 
 def triton_hjacobi8_svd_fwd(

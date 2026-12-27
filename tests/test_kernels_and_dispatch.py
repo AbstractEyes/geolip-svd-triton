@@ -295,7 +295,7 @@ def test_hjacobi_dispatch_and_fused_polar_ops_api():
     )
 
     torch.manual_seed(1801)
-    for meth, n in (("hjacobi8", 4), ("hjacobi8", 8), ("hjacobi16", 16), ("hjacobi32", 24), ("hjacobi32", 32)):
+    for meth, n in (("hjacobi4", 3), ("hjacobi4", 4), ("hjacobi8", 4), ("hjacobi8", 8), ("hjacobi16", 16), ("hjacobi32", 24), ("hjacobi32", 32)):
         A = torch.randn((2, 48, n), dtype=torch.float64, requires_grad=True)
         U, S, Vh = batched_svd(A, method=meth, compute_dtype="fp64")
         assert ((torch.bmm(U * S.unsqueeze(1), Vh) - A).abs().max().item()) < 1e-11
@@ -319,8 +319,9 @@ def test_hjacobi_dispatch_and_fused_polar_ops_api():
         cos_sa = torch.nn.functional.cosine_similarity(s_std.flatten(1), s_abs.flatten(1), dim=-1).mean().item()
         assert cos_sa > 0.9999, f"Standard vs exact_h absorbed mismatch: {cos_sa:.6f}"
         q_ns = newton_schulz_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
+        q_ns7_f16 = newton_schulz_polar(G, steps=7, schatten8_norm=True, compute_dtype=torch.float16, diag_bmm=True)
         q_pe = polar_express_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
-        assert torch.isfinite(q_ns).all() and torch.isfinite(q_pe).all()
+        assert torch.isfinite(q_ns).all() and torch.isfinite(q_ns7_f16).all() and torch.isfinite(q_pe).all()
 
 
 def test_spectral_express_deg2_and_deg4_parity():

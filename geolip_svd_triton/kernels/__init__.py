@@ -45,6 +45,8 @@ from .triton_jacobi_eigh import (
 )
 from .triton_hjacobi import (
     HAS_TRITON_HJACOBI,
+    triton_hjacobi4_polar_fwd,
+    triton_hjacobi4_svd_fwd,
     triton_hjacobi8_polar_fwd,
     triton_hjacobi8_svd_fwd,
     triton_hjacobi16_polar_fwd,
@@ -93,6 +95,8 @@ __all__ = [
     "triton_jacobi16_polar_fwd",
     "triton_bjacobi16_svd_fwd",
     "triton_bjacobi16_polar_fwd",
+    "triton_hjacobi4_svd_fwd",
+    "triton_hjacobi4_polar_fwd",
     "triton_hjacobi8_svd_fwd",
     "triton_hjacobi8_polar_fwd",
     "triton_hjacobi16_svd_fwd",

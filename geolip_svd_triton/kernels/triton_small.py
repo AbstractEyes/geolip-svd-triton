@@ -175,10 +175,13 @@ def triton_small_svd_bwd(
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 128,
     gap_eps: Optional[float] = None,
+    num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
 ) -> Tensor:
     """Launch register-resident fused Triton thin-SVD backward for tall (B, M, N), N in 2..8.
 
     Uses the overflow/underflow-proof factored sum-difference VJP (never squares S).
+    Single-warp (`num_warps=1`) launch eliminates all `N^2` cross-warp SMEM reductions & barriers!
     """
     assert HAS_TRITON_SMALL and U.is_cuda, "Triton small-N backward requires CUDA + Triton."
     B, M, N = U.shape
@@ -200,6 +203,16 @@ def triton_small_svd_bwd(
     _, _, default_rtol = dtype_tolerances(compute_dtype)
     s_abs_min = scale_floor_abs(compute_dtype)
     eff_gap = -1.0 if gap_eps is None else float(gap_eps)
+    eff_bm = (
+        int(block_m_override)
+        if block_m_override is not None
+        else (64 if (M <= 64 or (compute_dtype == torch.float64 and N >= 6)) else block_m)
+    )
+    eff_nw = (
+        int(num_warps)
+        if num_warps is not None
+        else (1 if (N <= 4 or (compute_dtype == torch.float32 and N <= 8)) else 2)
+    )
 
     SVD_BWD_KERNELS[N][(B,)](
         U_c,
@@ -210,7 +223,7 @@ def triton_small_svd_bwd(
         dVh_c,
         dA,
         M,
-        BLOCK_M=block_m,
+        BLOCK_M=eff_bm,
         HAS_DU=has_du,
         HAS_DS=has_ds,
         HAS_DVH=has_dvh,
@@ -218,6 +231,7 @@ def triton_small_svd_bwd(
         GAP_EPS=eff_gap,
         RTOL=default_rtol,
         S_MIN=s_abs_min,
+        num_warps=eff_nw,
     )
     return dA
 
@@ -229,6 +243,8 @@ def triton_small_polar_bwd(
     dQ: Tensor,
     compute_dtype: torch.dtype = torch.float64,
     block_m: int = 128,
+    num_warps: Optional[int] = None,
+    block_m_override: Optional[int] = None,
 ) -> Tensor:
     """Launch scale-invariant singularity-free Triton Polar backward (Q = U V^T) for tall (B, M, N), N in 2..8."""
     assert HAS_TRITON_SMALL and U.is_cuda, "Triton small-N Polar backward requires CUDA + Triton."
@@ -244,6 +260,16 @@ def triton_small_polar_bwd(
 
     _, _, default_rtol = dtype_tolerances(compute_dtype)
     s_abs_min = scale_floor_abs(compute_dtype)
+    eff_bm = (
+        int(block_m_override)
+        if block_m_override is not None
+        else (64 if (M <= 64 or (compute_dtype == torch.float64 and N >= 6)) else block_m)
+    )
+    eff_nw = (
+        int(num_warps)
+        if num_warps is not None
+        else (1 if (N <= 4 or (compute_dtype == torch.float32 and N <= 8)) else 2)
+    )
     POLAR_BWD_KERNELS[N][(B,)](
         U_c,
         S_c,
@@ -251,9 +277,10 @@ def triton_small_polar_bwd(
         dQ_c,
         dA,
         M,
-        BLOCK_M=block_m,
+        BLOCK_M=eff_bm,
         DTYPE=_tl_dtype(compute_dtype),
         RTOL=default_rtol,
         S_MIN=s_abs_min,
+        num_warps=eff_nw,
     )
     return dA

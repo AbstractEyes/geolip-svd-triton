@@ -129,6 +129,7 @@ def batched_polar(
         HAS_TRITON_SMALL,
         triton_bjacobi16_polar_fwd,
         triton_block_jacobi_polar,
+        triton_hjacobi4_polar_fwd,
         triton_hjacobi8_polar_fwd,
         triton_hjacobi16_polar_fwd,
         triton_hjacobi32_polar_fwd,
@@ -140,6 +141,11 @@ def batched_polar(
     transposed = M < N
     A_work = A.transpose(-2, -1).contiguous() if transposed else A
     n_work = A_work.shape[2]
+
+    if (method == "hjacobi4" or (method == "auto" and n_work == 4)) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 4:
+        Q_w = triton_hjacobi4_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     if (method == "hjacobi8" or (method == "auto" and 4 <= n_work <= 8)) and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 8:
         Q_w = triton_hjacobi8_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)

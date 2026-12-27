@@ -45,6 +45,8 @@ from .kernels import (
     triton_gram_eigh_polar_fwd,
     triton_gram_eigh_svd_fwd,
     triton_hestenes_svd,
+    triton_hjacobi4_polar_fwd,
+    triton_hjacobi4_svd_fwd,
     triton_hjacobi8_polar_fwd,
     triton_hjacobi8_svd_fwd,
     triton_hjacobi16_polar_fwd,
@@ -218,6 +220,11 @@ def _forward_tall_raw(
         return torch_svd_safe(A, compute_dtype=compute_dtype)
     if method == "gram_eigh":
         return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "hjacobi4":
+        res = triton_hjacobi4_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     if method == "hjacobi8":
         res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
         if res is not None:
@@ -261,26 +268,32 @@ def _forward_tall_raw(
     if method != "auto":
         raise ValueError(
             f"Unknown method {method!r}; expected one of "
-            "'auto', 'triton', 'hjacobi8', 'hjacobi16', 'hjacobi32', 'bjacobi16', 'jacobi16', "
+            "'auto', 'triton', 'hjacobi4', 'hjacobi8', 'hjacobi16', 'hjacobi32', 'bjacobi16', 'jacobi16', "
             "'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
-    # Empirically optimal A100-40GB dispatch ladder (Wave 19 certified 98/98 zero-fallback + Task 67 shootout):
+    # Empirically optimal A100-40GB dispatch ladder:
     #   fp32 CUDA:
     #     2..3   -> triton_small (exact closed-form / 3-pair)
-    #     4..8   -> hjacobi8 (0.117ms fwd, 1.03-1.05x F+B vs triton_small, ZERO cuSOLVER!)
-    #     9..16  -> hjacobi16 (B<=1024, nw=2, 0.188ms) / bjacobi16 (B>1024, nw=1, 0.353-0.433ms)
-    #     17..32 -> hjacobi32 (nw=2, 1.15x at N=24 and 1.58x at N=32 vs cuSOLVER eigh, ZERO cuSOLVER!)
+    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, ZERO cuSOLVER!)
+    #     5..8   -> hjacobi8 (ZERO cuSOLVER!)
+    #     9..16  -> hjacobi16 (B<=1024) / bjacobi16 (B>1024, nw=1)
+    #     17..32 -> hjacobi32 (nw=2, multi-warp Rutishauser + 1-transpose, ZERO cuSOLVER!)
     #     >=33   -> triton_gram_fwd + eigh
     #   fp64 CUDA:
     #     2..3   -> triton_small
-    #     4..8   -> hjacobi8 (1.61x faster at N=8 vs hestenes, 2.55e-15 err, ZERO cuSOLVER!)
-    #     9..16  -> hjacobi16 (nw=2, 0.370ms B=512 / 0.905ms B=2048, ZERO cuSOLVER!)
-    #     >=17   -> triton_gram_fwd + eigh
+    #     4      -> hjacobi4 (native 4x4 3-round Hypercube Jacobi, ZERO cuSOLVER!)
+    #     5..8   -> hjacobi8 (ZERO cuSOLVER!)
+    #     9..16  -> hjacobi16 (B<=1024) / bjacobi16 (B>1024, nw=1)
+    #     >=17   -> hjacobi32 (during CUDAGraph capture) / triton_gram_fwd + eigh
     if A.is_cuda:
         if compute_dtype == torch.float32:
             if 2 <= N <= 3 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if N == 4 and HAS_TRITON_HJACOBI:
+                res = triton_hjacobi4_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if 4 <= N <= 8 and HAS_TRITON_HJACOBI:
                 res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                 if res is not None:
@@ -305,6 +318,10 @@ def _forward_tall_raw(
         else:
             if 2 <= N <= 3 and HAS_TRITON_SMALL:
                 return triton_small_svd_fwd(A, compute_dtype=compute_dtype, block_m=block_m, jacobi_iters=jacobi_iters)
+            if N == 4 and HAS_TRITON_HJACOBI:
+                res = triton_hjacobi4_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+                if res is not None:
+                    return res
             if 4 <= N <= 8 and HAS_TRITON_HJACOBI:
                 res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
                 if res is not None:

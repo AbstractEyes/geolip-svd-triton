@@ -740,7 +740,7 @@ try:
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
@@ -871,7 +871,7 @@ try:
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 
@@ -991,7 +991,7 @@ try:
                     c = 1.0 / tl.sqrt(1.0 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = 0.5 * (G + tl.trans(G))
 
@@ -1096,7 +1096,7 @@ try:
                     c = o64 / tl.sqrt(o64 + t * t)
                     s = t * c
                     G = _apply_givens_perm_cols_16(G, c, s, m1, m2, m4, m8)
-                    G = _apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8)
+                    G = tl.trans(_apply_givens_perm_cols_16(tl.trans(G), c, s, m1, m2, m4, m8))
                     V = _apply_givens_perm_cols_16(V, c, s, m1, m2, m4, m8)
                 G = half64 * (G + tl.trans(G))
 

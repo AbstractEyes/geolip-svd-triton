@@ -543,11 +543,13 @@ def run_svae_integration_benchmark(
         HAS_TRITON_HJACOBI,
         HAS_TRITON_JACOBI16,
         triton_bjacobi16_svd_fwd,
+        triton_hjacobi4_svd_fwd,
         triton_hjacobi8_svd_fwd,
         triton_hjacobi16_svd_fwd,
         triton_hjacobi32_svd_fwd,
         triton_jacobi16_svd_fwd,
         triton_medium_svd_bwd,
+        triton_small_svd_bwd,
     )
 
     stage_rows: List[Dict[str, Any]] = []
@@ -692,8 +694,18 @@ def run_svae_integration_benchmark(
         for dt_name in dtypes:
             torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
             for label, B, V, D in regimes:
-                h_meth = "hjacobi8" if D <= 8 else ("hjacobi16" if D <= 16 else "hjacobi32")
-                h_fn = triton_hjacobi8_svd_fwd if D <= 8 else (triton_hjacobi16_svd_fwd if D <= 16 else triton_hjacobi32_svd_fwd)
+                if D <= 4:
+                    h_meth = "hjacobi4"
+                    h_fn = triton_hjacobi4_svd_fwd
+                elif D <= 8:
+                    h_meth = "hjacobi8"
+                    h_fn = triton_hjacobi8_svd_fwd
+                elif D <= 16:
+                    h_meth = "hjacobi16"
+                    h_fn = triton_hjacobi16_svd_fwd
+                else:
+                    h_meth = "hjacobi32"
+                    h_fn = triton_hjacobi32_svd_fwd
                 torch.manual_seed(9000 + D)
                 A0 = torch.nn.functional.normalize(
                     torch.randn((B, V, D), device=device, dtype=torch.float32), dim=-1
@@ -861,6 +873,37 @@ def run_svae_integration_benchmark(
                 bwd_tune_rows.append(row_t)
                 cleanup_gpu(synchronize=True)
 
+    # Small-N (N=4, N=8) register-resident Triton SVD backward occupancy tuning (num_warps=1/2/4 x bm=64/128)
+    small_bwd_tune_rows: List[Dict[str, Any]] = []
+    if device.type == "cuda":
+        for dt_name in dtypes:
+            torch_dt = torch.float64 if dt_name == "fp64" else torch.float32
+            for label, B_t, V_t, D_t in (("Freckles_D4", 2048, 48, 4), ("Depth8_D8", 512, 256, 8)):
+                torch.manual_seed(9850 + D_t)
+                A_t = torch.nn.functional.normalize(
+                    torch.randn((B_t, V_t, D_t), device=device, dtype=torch.float32), dim=-1
+                ).to(torch_dt)
+                U_t, S_t, Vh_t = batched_svd(A_t, method="auto", compute_dtype=dt_name, differentiable=False)
+                dU_t = torch.randn_like(U_t)
+                dS_t = torch.randn_like(S_t)
+                dVh_t = torch.randn_like(Vh_t)
+                row_s: Dict[str, Any] = {"regime": label, "shape": f"{B_t}x{V_t}x{D_t}", "dtype": dt_name}
+                for bm_v, nw_v in ((64, 1), (64, 2), (64, 4), (128, 1), (128, 2), (128, 4)):
+                    try:
+                        t_ms = _sync_time(
+                            lambda bmv=bm_v, nwv=nw_v: triton_small_svd_bwd(
+                                U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                                compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv,
+                            ),
+                            warmup=warmup,
+                            iters=iters,
+                        )
+                        row_s[f"bm{bm_v}_nw{nw_v}_ms"] = t_ms
+                    except Exception:
+                        row_s[f"bm{bm_v}_nw{nw_v}_ms"] = -1.0
+                small_bwd_tune_rows.append(row_s)
+                cleanup_gpu(synchronize=True)
+
     md = (
         format_markdown_table(rows)
         + "\n\n### Fresnel/Grandmaster `2048x256x16` Stage Breakdown (`triton_gram_fwd` vs `bjacobi16` vs `hjacobi16`)\n\n"
@@ -868,6 +911,7 @@ def run_svae_integration_benchmark(
         + ("\n\n### Full-Spectrum Hypercube Gray-Code Jacobi (`N = 4..32`, ZERO cuSOLVER)\n\n" + format_markdown_table(hjacobi_rows) if hjacobi_rows else "")
         + ("\n\n### CUDA-Graph Captured SV-AE F+B (True GPU-Only Speed, Zero Python Dispatch Floor)\n\n" + format_markdown_table(cudagraph_rows) if cudagraph_rows else "")
         + ("\n\n### Triton Medium SVD Backward Occupancy Tuning (`block_m` x `num_warps`)\n\n" + format_markdown_table(bwd_tune_rows) if bwd_tune_rows else "")
+        + ("\n\n### Triton Small-N SVD Backward Occupancy Tuning (`block_m` x `num_warps`)\n\n" + format_markdown_table(small_bwd_tune_rows) if small_bwd_tune_rows else "")
         + "\n\n### Active Ortho Layers (FP32 F+B)\n\n"
         + format_markdown_table(layer_rows)
     )
@@ -878,6 +922,7 @@ def run_svae_integration_benchmark(
         "hjacobi_rows": hjacobi_rows,
         "cudagraph_rows": cudagraph_rows,
         "bwd_tune_rows": bwd_tune_rows,
+        "small_bwd_tune_rows": small_bwd_tune_rows,
         "layer_rows": layer_rows,
         "markdown_table": md,
     }
@@ -1021,11 +1066,12 @@ def run_extreme_scale_and_degenerate_gate(
         failures.append(rows[-1])
 
     # Zero-kernel-fallback certification for Jacobi-16 (Wave 14), Butterfly-Jacobi-16 (Wave 16/18),
-    # and full-spectrum Hypercube Gray-Code Jacobi N=4..32 (Wave 18/19)!
+    # and full-spectrum Hypercube Gray-Code Jacobi N=3..32 (Wave 18/19/26)!
     from ..kernels import HAS_TRITON_HJACOBI, HAS_TRITON_JACOBI16
-    from ..kernels.triton_hjacobi import _HJ8_OK, _HJ16_OK, _HJ32_OK, _HJ_LAST_ERR
+    from ..kernels.triton_hjacobi import _HJ4_OK, _HJ8_OK, _HJ16_OK, _HJ32_OK, _HJ_LAST_ERR
 
     hj_ok_map = {
+        "hjacobi4": _HJ4_OK,
         "hjacobi8": _HJ8_OK,
         "hjacobi16": _HJ16_OK,
         "hjacobi32": _HJ32_OK,
@@ -1036,6 +1082,8 @@ def run_extreme_scale_and_degenerate_gate(
         cert_specs.extend([("jacobi16", 16), ("bjacobi16", 16)])
     if device.type == "cuda" and HAS_TRITON_HJACOBI:
         cert_specs.extend([
+            ("hjacobi4", 3),
+            ("hjacobi4", 4),
             ("hjacobi8", 4),
             ("hjacobi8", 8),
             ("hjacobi16", 16),
