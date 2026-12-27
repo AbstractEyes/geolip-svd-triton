@@ -815,6 +815,19 @@ def run_svae_integration_benchmark(
                             )
                     except Exception:
                         t_probe1 = -1.0
+                    if dt_name == "fp64":
+                        try:
+                            res_p2 = h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True)
+                            if res_p2 is not None:
+                                Up2, Sp2, Vhp2 = res_p2
+                                p1_rec_err = float((torch.bmm(Up2.double() * Sp2.double().unsqueeze(1), Vhp2.double()) - A0.double()).abs().max().item())
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe2 = -1.0
                 elif D == 8:
                     try:
                         if h_fn(A0, compute_dtype=torch_dt, num_stages=3) is not None:
@@ -825,33 +838,34 @@ def run_svae_integration_benchmark(
                             )
                     except Exception:
                         t_probe1 = -1.0
-                    try:
-                        if h_fn(A0, compute_dtype=torch_dt, use_ruti=True) is not None:
-                            t_probe2 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, use_ruti=True),
-                                warmup=warmup,
-                                iters=iters,
-                            )
-                    except Exception:
-                        t_probe2 = -1.0
+                    if dt_name == "fp64":
+                        try:
+                            res_p2 = h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True)
+                            if res_p2 is not None:
+                                Up2, Sp2, Vhp2 = res_p2
+                                p1_rec_err = float((torch.bmm(Up2.double() * Sp2.double().unsqueeze(1), Vhp2.double()) - A0.double()).abs().max().item())
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=True),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        except Exception:
+                            t_probe2 = -1.0
                 elif D == 16:
                     if dt_name == "fp64":
                         try:
-                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True)
-                            if res_p1 is not None:
-                                Up1, Sp1, Vhp1 = res_p1
-                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=False) is not None:
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=True),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_fast_rsqrt=False),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                         except Exception:
                             t_probe1 = -1.0
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=True) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=False) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=True),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_fast_rsqrt=False),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -1263,6 +1277,8 @@ def run_extreme_scale_and_degenerate_gate(
                         "s_max": float(S_d.max().item()),
                         "g1_max": float(A_d1.grad.abs().max().item()),
                         "g2_max": float(A_d2.grad.abs().max().item()),
+                        "vh_bad": Vh_d[int((torch.bmm(U_d, Vh_d) - Q_d).abs().amax(dim=(1, 2)).argmax().item())].tolist(),
+                        "uTa_bad": (torch.bmm(U_d.transpose(1, 2), A_deg) * 0.5)[int((torch.bmm(U_d, Vh_d) - Q_d).abs().amax(dim=(1, 2)).argmax().item())].tolist(),
                     }
             rows.append(entry_deg)
             if not ok_deg:

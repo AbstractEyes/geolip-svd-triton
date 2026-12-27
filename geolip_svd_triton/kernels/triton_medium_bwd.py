@@ -206,30 +206,23 @@ try:
             K = zero_2d
 
         if HAS_DU or HAS_DVH:
-            # Scale-normalized Montgomery batch inversion (-50% 2D IEEE divisions; zero overflow/underflow at ties & 1e+-20!)
-            s_max_eff = tl.maximum(s_max, t_floor)
-            inv_norm = tl.where(scale_ok, 1.0 / tl.where(scale_ok, s_max_eff, 1.0), 0.0)
-            Sn = S * inv_norm
-            tn = tl.where(scale_ok, t_floor * inv_norm, 1.0)
-            half_tn = 0.5 * tn
-
-            s_diff = Sn[None, :] - Sn[:, None]
-            h_diff = tl.maximum(tl.abs(s_diff), tn)
-            half_sum = 0.5 * Sn[None, :] + 0.5 * Sn[:, None]
-            h_sum = tl.maximum(tl.abs(half_sum), half_tn)
-
-            inv_prod = 1.0 / (h_diff * h_sum)
-            inv_hd = h_sum * inv_prod
-            inv_hsum = h_diff * inv_prod
+            # Factored sum-difference reciprocals (ZERO S^2 squaring; preserves exact 1/(s_j+s_i) at ties!)
+            s_diff = S[None, :] - S[:, None]
+            h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+            inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
+
+            half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+            h_sum = tl.maximum(tl.abs(half_sum), half_t)
+            inv_hsum = 1.0 / h_sum
             r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
             if HAS_DU and HAS_DVH:
-                K = K + (0.5 * inv_norm) * ((A_skew + B_skew) * r_diff + (A_skew - B_skew) * r_sum)
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
             elif HAS_DU:
-                K = K + (0.5 * inv_norm) * A_skew * (r_diff + r_sum)
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
             else:
-                K = K + (0.5 * inv_norm) * B_skew * (r_diff - r_sum)
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in MMA accumulator layout; avoids per-tile dot_op stall!)
@@ -562,33 +555,22 @@ try:
             K = zero_2d
 
         if HAS_DU or HAS_DVH:
-            # Scale-normalized Montgomery batch inversion (-50% 2D fp64 IEEE divisions; exact across 1e+-100 & ties!)
-            o64 = tl.full([], 1.0, dtype=tl.float64)
-            z64 = tl.full([], 0.0, dtype=tl.float64)
-            half64 = tl.full([], 0.5, dtype=tl.float64)
-            s_max_eff = tl.maximum(s_max, t_floor)
-            inv_norm = tl.where(scale_ok, o64 / tl.where(scale_ok, s_max_eff, o64), z64)
-            Sn = S * inv_norm
-            tn = tl.where(scale_ok, t_floor * inv_norm, o64)
-            half_tn = half64 * tn
-
-            s_diff = Sn[None, :] - Sn[:, None]
-            h_diff = tl.maximum(tl.abs(s_diff), tn)
-            half_sum = half64 * Sn[None, :] + half64 * Sn[:, None]
-            h_sum = tl.maximum(tl.abs(half_sum), half_tn)
-
-            inv_prod = o64 / (h_diff * h_sum)
-            inv_hd = h_sum * inv_prod
-            inv_hsum = h_diff * inv_prod
+            s_diff = S[None, :] - S[:, None]
+            h_diff = tl.maximum(tl.abs(s_diff), t_floor)
+            inv_hd = 1.0 / h_diff
             r_diff = tl.where(off_mask & scale_ok, (s_diff * inv_hd) * inv_hd, zero_2d)
-            r_sum = tl.where(off_mask & scale_ok, half64 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
+
+            half_sum = 0.5 * S[None, :] + 0.5 * S[:, None]
+            h_sum = tl.maximum(tl.abs(half_sum), half_t)
+            inv_hsum = 1.0 / h_sum
+            r_sum = tl.where(off_mask & scale_ok, 0.5 * ((half_sum * inv_hsum) * inv_hsum), zero_2d)
 
             if HAS_DU and HAS_DVH:
-                K = K + (half64 * inv_norm) * ((A_skew + B_skew) * r_diff + (A_skew - B_skew) * r_sum)
+                K = K + 0.5 * (A_skew + B_skew) * r_diff + 0.5 * (A_skew - B_skew) * r_sum
             elif HAS_DU:
-                K = K + (half64 * inv_norm) * A_skew * (r_diff + r_sum)
+                K = K + 0.5 * A_skew * (r_diff + r_sum)
             else:
-                K = K + (half64 * inv_norm) * B_skew * (r_diff - r_sum)
+                K = K + 0.5 * B_skew * (r_diff - r_sum)
 
         if HAS_DU:
             # Non-chained Pass 2 (keeps dA in DMMA accumulator layout; avoids per-tile dot_op stall!)
