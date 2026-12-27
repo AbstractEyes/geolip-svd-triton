@@ -284,4 +284,40 @@ def test_fp16_scale_invariant_polar_and_spectral_express():
     assert torch.isfinite(Qz).all() and (Qz == 0).all()
 
 
+def test_hjacobi_dispatch_and_fused_polar_ops_api():
+    """Verify hjacobi8/16/32 SVD+Polar dispatch APIs and wide-layout Spectral Express parity (CPU/CUDA)."""
+    from geolip_svd_triton.dispatch import (
+        batched_polar,
+        batched_svd,
+        newton_schulz_polar,
+        polar_express_polar,
+        spectral_express_polar,
+    )
 
+    torch.manual_seed(1801)
+    for meth, n in (("hjacobi8", 4), ("hjacobi8", 8), ("hjacobi16", 16), ("hjacobi32", 24), ("hjacobi32", 32)):
+        A = torch.randn((2, 48, n), dtype=torch.float64, requires_grad=True)
+        U, S, Vh = batched_svd(A, method=meth, compute_dtype="fp64")
+        assert ((torch.bmm(U * S.unsqueeze(1), Vh) - A).abs().max().item()) < 1e-11
+        (torch.bmm(U, Vh)).sum().backward()
+        assert torch.isfinite(A.grad).all()
+
+        A2 = torch.randn((2, 48, n), dtype=torch.float64, requires_grad=True)
+        Q = batched_polar(A2, method=meth, compute_dtype="fp64")
+        Q.sum().backward()
+        assert torch.isfinite(A2.grad).all()
+
+    # Verify wide-layout standard vs step-absorbed spectral_express_polar + diag_bmm / use_triton_ops flags
+    for shape in ((2, 64, 32), (2, 32, 64), (2, 48, 48)):
+        G = torch.randn(shape, dtype=torch.float32)
+        s_std = spectral_express_polar(
+            G, spectral_gamma=-0.10, steps=6, poly_deg=8, compute_dtype=torch.float32, absorb_final_step=False
+        )
+        s_abs = spectral_express_polar(
+            G, spectral_gamma=-0.10, steps=6, poly_deg=8, compute_dtype=torch.float32, absorb_final_step=True, exact_h=True
+        )
+        cos_sa = torch.nn.functional.cosine_similarity(s_std.flatten(1), s_abs.flatten(1), dim=-1).mean().item()
+        assert cos_sa > 0.9999, f"Standard vs exact_h absorbed mismatch: {cos_sa:.6f}"
+        q_ns = newton_schulz_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
+        q_pe = polar_express_polar(G, steps=5, schatten8_norm=True, compute_dtype=torch.float32, diag_bmm=True)
+        assert torch.isfinite(q_ns).all() and torch.isfinite(q_pe).all()

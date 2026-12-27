@@ -123,10 +123,14 @@ def batched_polar(
     from .hardware import ieee_fp32_matmul
     from .kernels import (
         HAS_TRITON_BLOCK,
+        HAS_TRITON_HJACOBI,
         HAS_TRITON_JACOBI16,
         HAS_TRITON_SMALL,
         triton_bjacobi16_polar_fwd,
         triton_block_jacobi_polar,
+        triton_hjacobi8_polar_fwd,
+        triton_hjacobi16_polar_fwd,
+        triton_hjacobi32_polar_fwd,
         triton_jacobi16_polar_fwd,
         triton_small_polar_fwd,
     )
@@ -135,6 +139,21 @@ def batched_polar(
     transposed = M < N
     A_work = A.transpose(-2, -1).contiguous() if transposed else A
     n_work = A_work.shape[2]
+
+    if method == "hjacobi8" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 8:
+        Q_w = triton_hjacobi8_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
+    if method == "hjacobi16" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 16:
+        Q_w = triton_hjacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
+
+    if method == "hjacobi32" and A_work.is_cuda and HAS_TRITON_HJACOBI and 2 <= n_work <= 32:
+        Q_w = triton_hjacobi32_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
+        if Q_w is not None:
+            return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     if (method == "bjacobi16" or (method == "auto" and 9 <= n_work <= 16)) and A_work.is_cuda and HAS_TRITON_JACOBI16 and 2 <= n_work <= 16:
         Q_w = triton_bjacobi16_polar_fwd(A_work, compute_dtype=dt, max_sweeps=jacobi_iters)
@@ -173,7 +192,7 @@ def batched_polar(
         return Q_w.transpose(-2, -1).contiguous() if transposed else Q_w
 
     use_gram_polar = (
-        method in ("gram_eigh", "jacobi16")
+        method in ("gram_eigh", "jacobi16", "bjacobi16", "hjacobi8", "hjacobi16", "hjacobi32")
         or (
             method == "auto"
             and A_work.is_cuda
@@ -221,19 +240,57 @@ def polar(
     return Q.reshape(*lead, M, N)
 
 
+def _scale_to_wide_buf(
+    X_raw: Tensor,
+    dt: torch.dtype,
+    *,
+    transposed: bool,
+    scale_num: float,
+    eps: float = 1e-7,
+    use_triton_ops: bool = True,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Scale `(B, M, N)` to contiguous wide `(B, m_small, n_large)` in `dt` in ONE pass when CUDA+Triton."""
+    from .kernels import HAS_TRITON_POLAR_OPS, triton_scale_cast_wide
+
+    B_sz = X_raw.shape[0]
+    norm = torch.linalg.vector_norm(X_raw.reshape(B_sz, -1), dim=-1, dtype=torch.float32)
+    if dt == torch.float16:
+        nonzero = norm > 1e-30
+        safe_norm = torch.where(nonzero, norm, torch.ones_like(norm))
+        pre_scale = torch.where(nonzero, float(scale_num) / safe_norm, torch.zeros_like(norm))
+    else:
+        nonzero = None
+        pre_scale = float(scale_num) / norm.clamp_min(eps)
+
+    if use_triton_ops and HAS_TRITON_POLAR_OPS and X_raw.is_cuda:
+        X = triton_scale_cast_wide(X_raw, pre_scale, dt, transposed=transposed)
+        return X, nonzero
+
+    X_w = X_raw.transpose(1, 2) if transposed else X_raw
+    if dt == torch.float16:
+        X = (X_w.float() * pre_scale.view(B_sz, 1, 1)).to(torch.float16).contiguous()
+    else:
+        X = (X_w.to(dt) * pre_scale.to(dt).view(B_sz, 1, 1)).contiguous()
+    return X, nonzero
+
+
 def newton_schulz_polar(
     G: Tensor,
     steps: int = 5,
     eps: float = 1e-7,
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = False,
+    use_triton_ops: bool = True,
+    diag_bmm: bool = False,
 ) -> Tensor:
     """Canonical Muon quintic Newton-Schulz orthogonalization baseline (Jordan et al., 2024).
 
     Supports 2D (M, N) or batched (*, M, N). Returns approximate polar factor matching input dtype.
-    Uses zero-allocation `vector_norm(..., dtype=float32)`, cuBLAS `torch.baddbmm` epilogue fusion,
-    and ping-pong `out=` buffers so zero temporary tensors are allocated across iterations.
+    Uses zero-allocation `vector_norm(..., dtype=float32)`, fused 1-pass Triton pre-scale & Step-1
+    Schatten-8 kernels, cuBLAS `torch.baddbmm` epilogue fusion, and ping-pong `out=` buffers.
     """
+    from .kernels import HAS_TRITON_POLAR_OPS, triton_add_diag_inplace, triton_s8_step1_poly
+
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     a, b, c = 3.4445, -4.7750, 2.0315
     orig_shape = G.shape
@@ -241,27 +298,15 @@ def newton_schulz_polar(
     dt = compute_dtype if compute_dtype is not None else (
         torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
     )
+    use_ops = bool(use_triton_ops and HAS_TRITON_POLAR_OPS and G.is_cuda)
     X_raw = G.reshape(-1, orig_shape[-2], orig_shape[-1])
     B_sz = X_raw.shape[0]
     transposed = X_raw.shape[1] > X_raw.shape[2]
     m_small = X_raw.shape[2] if transposed else X_raw.shape[1]
-    if dt == torch.float16:
-        norm = torch.linalg.vector_norm(X_raw.reshape(B_sz, -1), dim=-1, dtype=torch.float32)
-        nonzero = norm > 1e-30
-        safe_norm = torch.where(nonzero, norm, torch.ones_like(norm))
-        X_w = X_raw.transpose(1, 2) if transposed else X_raw
-        scale_num = (float(m_small) ** 0.25) if (schatten8_norm and steps >= 1) else 1.0
-        pre_scale = torch.where(nonzero, scale_num / safe_norm, torch.zeros_like(norm)).view(B_sz, 1, 1)
-        X = (X_w.float() * pre_scale).to(torch.float16).contiguous()
-    else:
-        X = X_raw.to(dt)
-        norm = torch.linalg.vector_norm(X.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(eps).to(dt).view(B_sz, 1, 1)
-        if transposed:
-            X = X.transpose(1, 2)
-        X_norm = torch.empty(X.shape, device=X.device, dtype=dt)
-        torch.div(X, norm, out=X_norm)
-        X = X_norm
-        nonzero = None
+    scale_num = (float(m_small) ** 0.25) if (dt == torch.float16 and schatten8_norm and steps >= 1) else 1.0
+    X, nonzero = _scale_to_wide_buf(
+        X_raw, dt, transposed=transposed, scale_num=scale_num, eps=eps, use_triton_ops=use_ops
+    )
     A_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
     B_buf = torch.empty((B_sz, m_small, m_small), device=X.device, dtype=dt)
     X_buf = torch.empty_like(X)
@@ -272,12 +317,16 @@ def newton_schulz_polar(
         inv_s8_f = 1.0 / (s8 * 1.01)
         if nonzero is not None:
             inv_s8_f = torch.where(nonzero, inv_s8_f, torch.zeros_like(inv_s8_f))
-        inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
-        inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
-        X.mul_(inv_s8)
-        A_buf.mul_(b * inv_s8_2)
-        B_buf.mul_(inv_s8_2).mul_(c * inv_s8_2).add_(A_buf)
-        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        if use_ops:
+            triton_s8_step1_poly(A_buf, B_buf, inv_s8_f, a, b, c)
+            torch.bmm(B_buf, X, out=X_buf)
+        else:
+            inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
+            inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
+            X.mul_(inv_s8)
+            A_buf.mul_(b * inv_s8_2)
+            B_buf.mul_(inv_s8_2).mul_(c * inv_s8_2).add_(A_buf)
+            torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
         X, X_buf = X_buf, X
         rem_steps = steps - 1
     else:
@@ -285,7 +334,11 @@ def newton_schulz_polar(
     for _ in range(rem_steps):
         torch.bmm(X, X.transpose(1, 2), out=A_buf)
         torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
-        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        if diag_bmm and use_ops:
+            triton_add_diag_inplace(B_buf, a)
+            torch.bmm(B_buf, X, out=X_buf)
+        else:
+            torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
         X, X_buf = X_buf, X
     if transposed:
         X = X.transpose(1, 2)
@@ -346,6 +399,68 @@ def polar_express_coeffs(
     return tuple(out)
 
 
+def _polar_express_wide_core(
+    X_in: Tensor,
+    coeffs: Tuple[Tuple[float, float, float], ...],
+    *,
+    dt: torch.dtype,
+    safety: float,
+    schatten8_norm: bool,
+    nonzero: Optional[Tensor],
+    use_ops: bool,
+    diag_bmm: bool,
+    preserve_input: bool = False,
+) -> Tensor:
+    """Core Polar Express loop on already pre-scaled contiguous wide `(B, m_small, n_large)` tensor."""
+    from .kernels import triton_add_diag_inplace, triton_s8_step1_poly
+
+    B_sz, m_small, _ = X_in.shape
+    A_buf = torch.empty((B_sz, m_small, m_small), device=X_in.device, dtype=dt)
+    B_buf = torch.empty((B_sz, m_small, m_small), device=X_in.device, dtype=dt)
+    X_buf = torch.empty_like(X_in)
+
+    if schatten8_norm:
+        torch.bmm(X_in, X_in.transpose(1, 2), out=A_buf)
+        torch.bmm(A_buf, A_buf, out=B_buf)
+        s8 = torch.linalg.vector_norm(B_buf.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(1e-28).pow(0.25)
+        inv_s8_f = 1.0 / (s8 * safety)
+        if nonzero is not None:
+            inv_s8_f = torch.where(nonzero, inv_s8_f, torch.zeros_like(inv_s8_f))
+        a0, b0, c0 = coeffs[0]
+        if use_ops:
+            triton_s8_step1_poly(A_buf, B_buf, inv_s8_f, a0, b0, c0)
+            torch.bmm(B_buf, X_in, out=X_buf)
+            X = X_buf
+            X_buf = torch.empty_like(X_in) if preserve_input else X_in
+        else:
+            inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
+            inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
+            if preserve_input:
+                X = X_in * inv_s8
+            else:
+                X = X_in
+                X.mul_(inv_s8)
+            A_buf.mul_(b0 * inv_s8_2)
+            B_buf.mul_(inv_s8_2).mul_(c0 * inv_s8_2).add_(A_buf)
+            torch.baddbmm(X, B_buf, X, beta=a0, alpha=1.0, out=X_buf)
+            X, X_buf = X_buf, X
+        rem_coeffs = coeffs[1:]
+    else:
+        X = X_in.clone() if preserve_input else X_in
+        rem_coeffs = coeffs
+
+    for a, b, c in rem_coeffs:
+        torch.bmm(X, X.transpose(1, 2), out=A_buf)
+        torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
+        if diag_bmm and use_ops:
+            triton_add_diag_inplace(B_buf, a)
+            torch.bmm(B_buf, X, out=X_buf)
+        else:
+            torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+        X, X_buf = X_buf, X
+    return X
+
+
 def polar_express_polar(
     G: Tensor,
     steps: int = 5,
@@ -354,17 +469,19 @@ def polar_express_polar(
     eps: float = 1e-7,
     compute_dtype: Optional[torch.dtype] = None,
     schatten8_norm: bool = True,
+    use_triton_ops: bool = True,
+    diag_bmm: bool = False,
 ) -> Tensor:
     """Minimax optimal Polar Express polynomial polar factor (Amsel et al., 2025).
 
-    Uses zero-allocation `vector_norm(..., dtype=float32)`, cuBLAS `torch.baddbmm` epilogue fusion,
-    and ping-pong `out=` buffers to eliminate both temporary fp32 copies and per-step HBM churn.
+    Uses fused 1-pass Triton pre-scale + transpose + cast (`triton_scale_cast_wide`), fused
+    Step-1 Schatten-8 polynomial builder (`triton_s8_step1_poly`), cuBLAS `torch.baddbmm` epilogue
+    fusion, and ping-pong `out=` buffers for zero temporary fp32 copies and minimal HBM churn.
     Supports scale-invariant 312 TFLOPS `torch.float16` (`m^0.25 / ||X||_F` fp32 pre-scaling:
     10x tighter mantissa accuracy than bf16 across 1e-15..1e+15 with zero overflow/underflow).
-    With `schatten8_norm=True` (default, 0 extra GEMMs), step 1 normalizes by the provable spectral
-    upper bound `||X||_S8 = ||(X X^T)^2||_F^{1/4} >= sigma_max`.
-    Supports 2D (M, N) or batched (*, M, N).
     """
+    from .kernels import HAS_TRITON_POLAR_OPS
+
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     coeffs = polar_express_coeffs(steps=steps, lower_bound=lower_bound, safety=safety)
     orig_shape = G.shape
@@ -372,57 +489,29 @@ def polar_express_polar(
     dt = compute_dtype if compute_dtype is not None else (
         torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
     )
+    use_ops = bool(use_triton_ops and HAS_TRITON_POLAR_OPS and G.is_cuda)
     X_raw = G.reshape(-1, orig_shape[-2], orig_shape[-1])
-    B_sz = X_raw.shape[0]
     transposed = X_raw.shape[1] > X_raw.shape[2]
     m_small = X_raw.shape[2] if transposed else X_raw.shape[1]
-    A_buf = torch.empty((B_sz, m_small, m_small), device=G.device, dtype=dt)
-    B_buf = torch.empty((B_sz, m_small, m_small), device=G.device, dtype=dt)
-    if dt == torch.float16:
-        norm = torch.linalg.vector_norm(X_raw.reshape(B_sz, -1), dim=-1, dtype=torch.float32)
-        nonzero = norm > 1e-30
-        safe_norm = torch.where(nonzero, norm, torch.ones_like(norm))
-        X_w = X_raw.transpose(1, 2) if transposed else X_raw
-        scale_num = (float(m_small) ** 0.25) if schatten8_norm else (1.0 / float(safety))
-        pre_scale = torch.where(nonzero, scale_num / safe_norm, torch.zeros_like(norm)).view(B_sz, 1, 1)
-        X = (X_w.float() * pre_scale).to(torch.float16).contiguous()
-        X_buf = torch.empty_like(X)
-    else:
-        X = X_raw.to(dt)
-        norm = torch.linalg.vector_norm(X.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(eps).to(dt).view(B_sz, 1, 1)
-        if transposed:
-            X = X.transpose(1, 2)
-        X_norm = torch.empty(X.shape, device=X.device, dtype=dt)
-        X_buf = torch.empty_like(X_norm)
-        if schatten8_norm:
-            torch.div(X, norm, out=X_norm)
-        else:
-            torch.div(X, norm * safety, out=X_norm)
-        X = X_norm
-        nonzero = None
-    if schatten8_norm:
-        torch.bmm(X, X.transpose(1, 2), out=A_buf)
-        torch.bmm(A_buf, A_buf, out=B_buf)
-        s8 = torch.linalg.vector_norm(B_buf.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(1e-28).pow(0.25)
-        inv_s8_f = 1.0 / (s8 * safety)
-        if nonzero is not None:
-            inv_s8_f = torch.where(nonzero, inv_s8_f, torch.zeros_like(inv_s8_f))
-        inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
-        inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
-        X.mul_(inv_s8)
-        a0, b0, c0 = coeffs[0]
-        A_buf.mul_(b0 * inv_s8_2)
-        B_buf.mul_(inv_s8_2).mul_(c0 * inv_s8_2).add_(A_buf)
-        torch.baddbmm(X, B_buf, X, beta=a0, alpha=1.0, out=X_buf)
-        X, X_buf = X_buf, X
-        rem_coeffs = coeffs[1:]
-    else:
-        rem_coeffs = coeffs
-    for a, b, c in rem_coeffs:
-        torch.bmm(X, X.transpose(1, 2), out=A_buf)
-        torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
-        torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
-        X, X_buf = X_buf, X
+    scale_num = (
+        (float(m_small) ** 0.25 if schatten8_norm else (1.0 / float(safety)))
+        if dt == torch.float16
+        else (1.0 if schatten8_norm else (1.0 / float(safety)))
+    )
+    X, nonzero = _scale_to_wide_buf(
+        X_raw, dt, transposed=transposed, scale_num=scale_num, eps=eps, use_triton_ops=use_ops
+    )
+    X = _polar_express_wide_core(
+        X,
+        coeffs,
+        dt=dt,
+        safety=safety,
+        schatten8_norm=schatten8_norm,
+        nonzero=nonzero,
+        use_ops=use_ops,
+        diag_bmm=diag_bmm,
+        preserve_input=False,
+    )
     if transposed:
         X = X.transpose(1, 2)
     return X.reshape(orig_shape).to(orig_dtype)
@@ -476,22 +565,30 @@ def spectral_express_polar(
     cheb_dtype: Optional[torch.dtype] = None,
     absorb_final_step: bool | str = False,
     exact_h: bool = False,
+    use_triton_ops: bool = True,
+    diag_bmm: bool = False,
 ) -> Tensor:
     """Pure Tensor-Core inverse-spectral whitening U diag(S^gamma) V^T with ZERO eigh/cuSOLVER calls.
 
-    1. Computes Polar factor Q ~= U V^T via Schatten-8 Polar Express (`steps` quintic steps) in `compute_dtype`
-       (scale-invariant `fp16` for 312 TFLOPS + 10-bit TF32-class precision, `bf16`, or `fp32/TF32`).
-    2. Always evaluates the small (N x N) Hermitian factor H = 0.5*(Q^T X + X^T Q) and Lawson-minimax
-       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 (or scale-invariant `cheb_dtype=torch.float16`
-       for 312 TFLOPS FP16 Tensor Cores with 10-bit mantissa parity to TF32 and 2x HBM savings).
+    1. Computes Polar factor Q ~= U V^T via single-pass wide-layout Schatten-8 Polar Express in
+       `compute_dtype` (scale-invariant `fp16` for 312 TFLOPS + 10-bit TF32-class precision, `bf16`,
+       or `fp32/TF32`) with fused Triton pre-scale and Step-1 Schatten-8 kernels (zero double norm!).
+    2. Evaluates the small (m x m) Hermitian factor H = 0.5*(Q X^T + X Q^T) and Lawson-minimax
+       Chebyshev polynomial p(H_n) ~= S^gamma in fp32/fp64 or scale-invariant `cheb_dtype=torch.float16`.
     3. When `absorb_final_step=True` (or `"auto"` on rectangular matrices `max(M,N) > 1.2*min(M,N)` with
-       `steps >= 2`), runs Polar Express directly in wide orientation with ping-pong buffers, computes `H`
-       from `X_{steps-1}` (optionally refined via `exact_h=True`), and algebraically absorbs `W = p(H)` into
-       the final Polar Express step (`M = a_l*W + W@B_l; D = M@X`), eliminating one rectangular GEMM!
+       `steps >= 2`), algebraically absorbs `W = p(H)` into the final Polar Express step
+       (`M = a_l*W + W@B_l; D = M@X`), eliminating one rectangular GEMM!
     4. `gamma_blend` in [0, 1] blends `(1 - blend)*I + blend*p(H_n)` directly in polynomial coefficients
        at zero extra compute (skipping the polynomial completely when `gamma_blend <= 1e-4`).
     """
-    from .kernels import HAS_TRITON_CHEB, triton_cheb12_eval, triton_cheb8_eval
+    from .kernels import (
+        HAS_TRITON_CHEB,
+        HAS_TRITON_POLAR_OPS,
+        triton_add_diag_inplace,
+        triton_cheb12_eval,
+        triton_cheb8_eval,
+        triton_s8_step1_poly,
+    )
 
     assert G.ndim >= 2, f"Expected >= 2D tensor, got {G.shape}"
     orig_shape = G.shape
@@ -501,6 +598,7 @@ def spectral_express_polar(
     dt = compute_dtype if compute_dtype is not None else (
         torch.bfloat16 if (G.is_cuda and torch.cuda.is_bf16_supported() and orig_dtype == torch.bfloat16) else torch.float32
     )
+    use_ops = bool(use_triton_ops and HAS_TRITON_POLAR_OPS and G.is_cuda)
     poly_dt = torch.float64 if dt == torch.float64 else torch.float32
     triton_cheb_dt = torch.float32 if cheb_dtype is None else cheb_dtype
     blend = float(gamma_blend)
@@ -566,43 +664,53 @@ def spectral_express_polar(
             P.baddbmm_(T8, B8, beta=1.0, alpha=2.0)
         return P.to(dt)
 
-    if use_absorb and (not skip_poly) and steps >= 2:
-        raw_coeffs = spectral_express_coeffs(
-            spectral_gamma=float(spectral_gamma),
-            poly_lo=float(poly_lo),
-            floor=float(poly_lo),
-            poly_deg=int(poly_deg),
+    # Single-pass wide-layout pre-scale shared by BOTH absorbed and standard paths (ZERO double norm!)
+    X_raw = G.reshape(-1, M_in, N_in)
+    B_sz = X_raw.shape[0]
+    wide_trans = M_in > N_in
+    m_small = N_in if wide_trans else M_in
+    scale_num = (
+        (float(m_small) ** 0.25 if schatten8_norm else (1.0 / float(safety)))
+        if dt == torch.float16
+        else (1.0 if schatten8_norm else (1.0 / float(safety)))
+    )
+    X0_n, nonzero = _scale_to_wide_buf(
+        X_raw, dt, transposed=wide_trans, scale_num=scale_num, eps=1e-7, use_triton_ops=use_ops
+    )
+    pe_coeffs = polar_express_coeffs(steps=steps, lower_bound=lower_bound, safety=safety)
+
+    if skip_poly:
+        out = _polar_express_wide_core(
+            X0_n,
+            pe_coeffs,
+            dt=dt,
+            safety=safety,
+            schatten8_norm=schatten8_norm,
+            nonzero=nonzero,
+            use_ops=use_ops,
+            diag_bmm=diag_bmm,
+            preserve_input=False,
         )
-        if abs(blend - 1.0) > 1e-9:
-            coeffs = ((1.0 - blend) + blend * raw_coeffs[0],) + tuple(blend * c for c in raw_coeffs[1:])
-        else:
-            coeffs = raw_coeffs
+        if wide_trans:
+            out = out.transpose(1, 2)
+        return out.reshape(orig_shape).to(orig_dtype)
 
-        X_raw = G.reshape(-1, M_in, N_in)
-        B_sz = X_raw.shape[0]
-        wide_trans = M_in > N_in
-        m_small = N_in if wide_trans else M_in
-        if dt == torch.float16:
-            norm = torch.linalg.vector_norm(X_raw.reshape(B_sz, -1), dim=-1, dtype=torch.float32)
-            nonzero = norm > 1e-30
-            safe_norm = torch.where(nonzero, norm, torch.ones_like(norm))
-            X_w = X_raw.transpose(1, 2) if wide_trans else X_raw
-            scale_num = (float(m_small) ** 0.25) if schatten8_norm else 1.0
-            pre_scale = torch.where(nonzero, scale_num / safe_norm, torch.zeros_like(norm)).view(B_sz, 1, 1)
-            X0_n = (X_w.float() * pre_scale).to(torch.float16).contiguous()
-        else:
-            X_in = X_raw.to(dt)
-            norm = torch.linalg.vector_norm(X_in.reshape(B_sz, -1), dim=-1, dtype=torch.float32).clamp_min(1e-7).to(dt).view(B_sz, 1, 1)
-            X_w = X_in.transpose(1, 2) if wide_trans else X_in
-            X0_n = torch.empty(X_w.shape, device=G.device, dtype=dt)
-            torch.div(X_w, norm, out=X0_n)
-            nonzero = None
+    raw_coeffs = spectral_express_coeffs(
+        spectral_gamma=float(spectral_gamma),
+        poly_lo=float(poly_lo),
+        floor=float(poly_lo),
+        poly_deg=int(poly_deg),
+    )
+    if abs(blend - 1.0) > 1e-9:
+        coeffs = ((1.0 - blend) + blend * raw_coeffs[0],) + tuple(blend * c for c in raw_coeffs[1:])
+    else:
+        coeffs = raw_coeffs
 
+    if use_absorb and steps >= 2:
         A_buf = torch.empty((B_sz, m_small, m_small), device=G.device, dtype=dt)
         B_buf = torch.empty((B_sz, m_small, m_small), device=G.device, dtype=dt)
         X = torch.empty_like(X0_n)
         X_buf = torch.empty_like(X0_n)
-        pe_coeffs = polar_express_coeffs(steps=steps, lower_bound=lower_bound, safety=safety)
 
         if schatten8_norm:
             torch.bmm(X0_n, X0_n.transpose(1, 2), out=A_buf)
@@ -611,23 +719,31 @@ def spectral_express_polar(
             inv_s8_f = 1.0 / (s8 * safety)
             if nonzero is not None:
                 inv_s8_f = torch.where(nonzero, inv_s8_f, torch.zeros_like(inv_s8_f))
-            inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
-            inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
-            torch.mul(X0_n, inv_s8, out=X)
             a0, b0, c0 = pe_coeffs[0]
-            A_buf.mul_(b0 * inv_s8_2)
-            B_buf.mul_(inv_s8_2).mul_(c0 * inv_s8_2).add_(A_buf)
-            torch.baddbmm(X, B_buf, X, beta=a0, alpha=1.0, out=X_buf)
-            X, X_buf = X_buf, X
+            if use_ops:
+                triton_s8_step1_poly(A_buf, B_buf, inv_s8_f, a0, b0, c0)
+                torch.bmm(B_buf, X0_n, out=X)
+            else:
+                inv_s8 = inv_s8_f.to(dt).view(B_sz, 1, 1)
+                inv_s8_2 = (inv_s8_f * inv_s8_f).to(dt).view(B_sz, 1, 1)
+                torch.mul(X0_n, inv_s8, out=X)
+                A_buf.mul_(b0 * inv_s8_2)
+                B_buf.mul_(inv_s8_2).mul_(c0 * inv_s8_2).add_(A_buf)
+                torch.baddbmm(X, B_buf, X, beta=a0, alpha=1.0, out=X_buf)
+                X, X_buf = X_buf, X
             mid_coeffs = pe_coeffs[1:-1]
         else:
-            torch.div(X0_n, safety, out=X)
+            X.copy_(X0_n)
             mid_coeffs = pe_coeffs[:-1]
 
         for a, b, c in mid_coeffs:
             torch.bmm(X, X.transpose(1, 2), out=A_buf)
             torch.baddbmm(A_buf, A_buf, A_buf, beta=b, alpha=c, out=B_buf)
-            torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
+            if diag_bmm and use_ops:
+                triton_add_diag_inplace(B_buf, a)
+                torch.bmm(B_buf, X, out=X_buf)
+            else:
+                torch.baddbmm(X, B_buf, X, beta=a, alpha=1.0, out=X_buf)
             X, X_buf = X_buf, X
 
         # Final PE step's A_l, B_l + H_raw = X_{steps-1} @ X0_n^T
@@ -647,46 +763,22 @@ def spectral_express_polar(
         out = X_buf.transpose(1, 2) if wide_trans else X_buf
         return out.reshape(orig_shape).to(orig_dtype)
 
-    X3 = G.reshape(-1, M_in, N_in)
-    transposed = M_in < N_in
-    if transposed:
-        X3 = X3.transpose(1, 2)
-    B, M, N = X3.shape
-    if dt == torch.float16:
-        norm_s = torch.linalg.vector_norm(X3.reshape(B, -1), dim=-1, dtype=torch.float32)
-        nz_s = norm_s > 1e-30
-        safe_ns = torch.where(nz_s, norm_s, torch.ones_like(norm_s))
-        pre_s = torch.where(nz_s, (float(N) ** 0.25) / safe_ns, torch.zeros_like(norm_s)).view(B, 1, 1)
-        X_pe = (X3.float() * pre_s).to(torch.float16).contiguous()
-    else:
-        X_pe = X3.to(dt)
-    Q_pe = polar_express_polar(
-        X_pe,
-        steps=steps,
-        lower_bound=lower_bound,
+    # Standard wide-layout path (ZERO double normalization, ZERO extra transpose!)
+    Q_w = _polar_express_wide_core(
+        X0_n,
+        pe_coeffs,
+        dt=dt,
         safety=safety,
-        compute_dtype=dt,
         schatten8_norm=schatten8_norm,
+        nonzero=nonzero,
+        use_ops=use_ops,
+        diag_bmm=diag_bmm,
+        preserve_input=True,
     )
-    if skip_poly:
-        out = Q_pe
-    else:
-        raw_coeffs = spectral_express_coeffs(
-            spectral_gamma=float(spectral_gamma),
-            poly_lo=float(poly_lo),
-            floor=float(poly_lo),
-            poly_deg=int(poly_deg),
-        )
-        if abs(blend - 1.0) > 1e-9:
-            coeffs = ((1.0 - blend) + blend * raw_coeffs[0],) + tuple(blend * c for c in raw_coeffs[1:])
-        else:
-            coeffs = raw_coeffs
-
-        H_raw = torch.bmm(Q_pe.transpose(1, 2), X_pe)
-        P_dt = _eval_cheb_poly(H_raw, coeffs, B, N)
-        out = torch.bmm(Q_pe, P_dt)
-
-    if transposed:
+    H_raw = torch.bmm(Q_w, X0_n.transpose(1, 2))
+    P_dt = _eval_cheb_poly(H_raw, coeffs, B_sz, m_small)
+    out = torch.bmm(P_dt, Q_w)
+    if wide_trans:
         out = out.transpose(1, 2)
     return out.reshape(orig_shape).to(orig_dtype)
 

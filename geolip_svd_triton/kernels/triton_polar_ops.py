@@ -1,0 +1,206 @@
+"""
+triton_polar_ops.py — Fused Triton micro-kernels eliminating HBM overhead in
+scale-invariant FP16/BF16 Polar Express, Newton-Schulz, and Spectral Express whitening.
+
+Kernels:
+  1. `triton_scale_cast_wide(X_raw, pre_scale, out_dtype, transposed)`:
+     Single-pass fused read + fp32 per-batch scaling + optional transpose + cast to contiguous
+     wide `(B, min(M,N), max(M,N))` in `fp16`/`bf16`/`fp32`. Replaces `(X_w.float() * pre_scale).to(fp16).contiguous()`
+     (eliminating 2 full HBM passes and 2 giant fp32 temporary allocations!).
+  2. `triton_s8_step1_poly(A_buf, B_buf, inv_s8, a0, b0, c0)`:
+     Single-pass fused Schatten-8 Step-1 polynomial matrix builder over tiny `(B, m, m)` buffers:
+       `B_buf[b, r, c] <- (a0 * s_b) * delta_{rc} + (b0 * s_b^3) * A_buf[b, r, c] + (c0 * s_b^5) * B_buf[b, r, c]`
+     All powers `s_b, s_b^3, s_b^5` execute in fp32 registers (overflow-proof in fp16 across
+     1e-15..1e+15!). Eliminates 4 Step-1 kernels (`X.mul_`, `A_buf.mul_`, `B_buf.mul_.mul_.add_`,
+     and `baddbmm`'s extra full-matrix read of `X`), leaving one clean `torch.bmm(B_buf, X, out=X_buf)`!
+  3. `triton_add_diag_inplace(B_buf, a_scalar)`:
+     Single ultra-lightweight 1D kernel adding `a_scalar` to the main diagonal of `(B, m, m)`
+     so subsequent Polar Express / Newton-Schulz steps can run `torch.bmm(B_buf, X, out=X_buf)`
+     without `baddbmm`'s extra HBM read of `X`.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON_POLAR_OPS = True
+except Exception:
+    triton = None
+    tl = None
+    HAS_TRITON_POLAR_OPS = False
+
+
+if HAS_TRITON_POLAR_OPS:
+
+    @triton.jit
+    def _scale_cast_wide_kernel(
+        X_in,
+        Scale_ptr,
+        X_out,
+        M_out,
+        N_out,
+        stride_in_b,
+        stride_in_r,
+        stride_in_c,
+        stride_out_b,
+        stride_out_r,
+        stride_out_c,
+        BLOCK_R: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        br = tl.program_id(1)
+        bc = tl.program_id(2)
+        offs_r = br * BLOCK_R + tl.arange(0, BLOCK_R)
+        offs_c = bc * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = (offs_r[:, None] < M_out) & (offs_c[None, :] < N_out)
+
+        r64 = offs_r[:, None].to(tl.int64)
+        c64 = offs_c[None, :].to(tl.int64)
+        s = tl.load(Scale_ptr + b).to(tl.float32)
+        in_idx = b * stride_in_b + r64 * stride_in_r + c64 * stride_in_c
+        out_idx = b * stride_out_b + r64 * stride_out_r + c64 * stride_out_c
+        x_val = tl.load(X_in + in_idx, mask=mask, other=0.0).to(tl.float32)
+        tl.store(X_out + out_idx, (x_val * s).to(X_out.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _s8_step1_poly_kernel(
+        A_ptr,
+        B_ptr,
+        Inv_s8_ptr,
+        M,
+        stride_b,
+        stride_r,
+        stride_c,
+        a0,
+        b0,
+        c0,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        br = tl.program_id(1)
+        bc = tl.program_id(2)
+        offs_r = br * BLOCK + tl.arange(0, BLOCK)
+        offs_c = bc * BLOCK + tl.arange(0, BLOCK)
+        mask = (offs_r[:, None] < M) & (offs_c[None, :] < M)
+        idx = b * stride_b + offs_r[:, None].to(tl.int64) * stride_r + offs_c[None, :].to(tl.int64) * stride_c
+
+        s1 = tl.load(Inv_s8_ptr + b).to(tl.float32)
+        s2 = s1 * s1
+        s3 = s2 * s1
+        s5 = s3 * s2
+
+        a_val = tl.load(A_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        b_val = tl.load(B_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        diag = tl.where(offs_r[:, None] == offs_c[None, :], 1.0, 0.0)
+        m_val = (a0 * s1) * diag + (b0 * s3) * a_val + (c0 * s5) * b_val
+        tl.store(B_ptr + idx, m_val.to(B_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _add_diag_inplace_kernel(
+        B_ptr,
+        M,
+        stride_b,
+        stride_diag,
+        A_VAL,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        k0 = tl.program_id(1) * BLOCK
+        offs = k0 + tl.arange(0, BLOCK)
+        mask = offs < M
+        idx = b * stride_b + offs.to(tl.int64) * stride_diag
+        val = tl.load(B_ptr + idx, mask=mask, other=0.0).to(tl.float32) + A_VAL
+        tl.store(B_ptr + idx, val.to(B_ptr.dtype.element_ty), mask=mask)
+
+
+def triton_scale_cast_wide(
+    X_raw: Tensor,
+    pre_scale: Tensor,
+    out_dtype: torch.dtype,
+    *,
+    transposed: bool = False,
+) -> Tensor:
+    """Single-pass fused scale + optional transpose + cast to contiguous `(B, M_out, N_out)` in `out_dtype`."""
+    assert HAS_TRITON_POLAR_OPS and X_raw.is_cuda
+    assert X_raw.ndim == 3
+    X_view = X_raw.transpose(1, 2) if transposed else X_raw
+    B, M_out, N_out = X_view.shape
+    out = torch.empty((B, M_out, N_out), device=X_raw.device, dtype=out_dtype)
+    scale_c = pre_scale.reshape(-1).contiguous()
+    BLOCK_R = 32
+    BLOCK_C = 32
+    grid = (B, triton.cdiv(M_out, BLOCK_R), triton.cdiv(N_out, BLOCK_C))
+    _scale_cast_wide_kernel[grid](
+        X_view,
+        scale_c,
+        out,
+        M_out,
+        N_out,
+        X_view.stride(0),
+        X_view.stride(1),
+        X_view.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        BLOCK_R=BLOCK_R,
+        BLOCK_C=BLOCK_C,
+        num_warps=4,
+    )
+    return out
+
+
+def triton_s8_step1_poly(
+    A_buf: Tensor,
+    B_buf: Tensor,
+    inv_s8: Tensor,
+    a0: float,
+    b0: float,
+    c0: float,
+) -> Tensor:
+    """In-place fused Step-1 Schatten-8 builder: `B_buf <- (a0*s)*I + (b0*s^3)*A_buf + (c0*s^5)*B_buf`."""
+    assert HAS_TRITON_POLAR_OPS and A_buf.is_cuda and B_buf.is_cuda
+    assert A_buf.ndim == 3 and A_buf.shape == B_buf.shape and A_buf.shape[1] == A_buf.shape[2]
+    B, M, _ = A_buf.shape
+    s_c = inv_s8.reshape(-1).contiguous()
+    BLOCK = 32
+    grid = (B, triton.cdiv(M, BLOCK), triton.cdiv(M, BLOCK))
+    _s8_step1_poly_kernel[grid](
+        A_buf,
+        B_buf,
+        s_c,
+        M,
+        A_buf.stride(0),
+        A_buf.stride(1),
+        A_buf.stride(2),
+        float(a0),
+        float(b0),
+        float(c0),
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+    return B_buf
+
+
+def triton_add_diag_inplace(B_buf: Tensor, a_scalar: float) -> Tensor:
+    """In-place diagonal shift `B_buf[:, i, i] += a_scalar` for zero-extra-read `bmm(B_buf, X)`."""
+    assert HAS_TRITON_POLAR_OPS and B_buf.is_cuda
+    assert B_buf.ndim == 3 and B_buf.shape[1] == B_buf.shape[2]
+    B, M, _ = B_buf.shape
+    BLOCK = 256
+    grid = (B, triton.cdiv(M, BLOCK))
+    _add_diag_inplace_kernel[grid](
+        B_buf,
+        M,
+        B_buf.stride(0),
+        B_buf.stride(1) + B_buf.stride(2),
+        float(a_scalar),
+        BLOCK=BLOCK,
+        num_warps=4,
+    )
+    return B_buf

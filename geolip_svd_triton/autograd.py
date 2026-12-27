@@ -33,6 +33,7 @@ from .kernels import (
     HAS_TRITON_BLOCK,
     HAS_TRITON_GRAM_FWD,
     HAS_TRITON_HESTENES,
+    HAS_TRITON_HJACOBI,
     HAS_TRITON_JACOBI16,
     HAS_TRITON_MEDIUM_BWD,
     HAS_TRITON_SMALL,
@@ -44,6 +45,12 @@ from .kernels import (
     triton_gram_eigh_polar_fwd,
     triton_gram_eigh_svd_fwd,
     triton_hestenes_svd,
+    triton_hjacobi8_polar_fwd,
+    triton_hjacobi8_svd_fwd,
+    triton_hjacobi16_polar_fwd,
+    triton_hjacobi16_svd_fwd,
+    triton_hjacobi32_polar_fwd,
+    triton_hjacobi32_svd_fwd,
     triton_jacobi16_polar_fwd,
     triton_jacobi16_svd_fwd,
     triton_medium_polar_bwd,
@@ -211,6 +218,21 @@ def _forward_tall_raw(
         return torch_svd_safe(A, compute_dtype=compute_dtype)
     if method == "gram_eigh":
         return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "hjacobi8":
+        res = triton_hjacobi8_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "hjacobi16":
+        res = triton_hjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
+    if method == "hjacobi32":
+        res = triton_hjacobi32_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
+        if res is not None:
+            return res
+        return gram_eigh_svd_raw(A, compute_dtype=compute_dtype)
     if method == "bjacobi16":
         res = triton_bjacobi16_svd_fwd(A, compute_dtype=compute_dtype, max_sweeps=jacobi_iters)
         if res is not None:
@@ -239,7 +261,8 @@ def _forward_tall_raw(
     if method != "auto":
         raise ValueError(
             f"Unknown method {method!r}; expected one of "
-            "'auto', 'triton', 'bjacobi16', 'jacobi16', 'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
+            "'auto', 'triton', 'hjacobi8', 'hjacobi16', 'hjacobi32', 'bjacobi16', 'jacobi16', "
+            "'block_jacobi', 'hestenes', 'qr_hestenes', 'gram_eigh', 'torch'"
         )
 
     # Empirically optimal A100-40GB dispatch ladder (Wave 16 verified on 2048x256x16 & 58/58 scale gate):

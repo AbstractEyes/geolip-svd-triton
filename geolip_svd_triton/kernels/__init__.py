@@ -41,6 +41,21 @@ from .triton_jacobi_eigh import (
     triton_jacobi16_polar_fwd,
     triton_jacobi16_svd_fwd,
 )
+from .triton_hjacobi import (
+    HAS_TRITON_HJACOBI,
+    triton_hjacobi8_polar_fwd,
+    triton_hjacobi8_svd_fwd,
+    triton_hjacobi16_polar_fwd,
+    triton_hjacobi16_svd_fwd,
+    triton_hjacobi32_polar_fwd,
+    triton_hjacobi32_svd_fwd,
+)
+from .triton_polar_ops import (
+    HAS_TRITON_POLAR_OPS,
+    triton_add_diag_inplace,
+    triton_s8_step1_poly,
+    triton_scale_cast_wide,
+)
 
 __all__ = [
     "DEFAULT_SMALL_JACOBI_ITERS",
@@ -51,6 +66,8 @@ __all__ = [
     "HAS_TRITON_CHEB",
     "HAS_TRITON_GRAM_FWD",
     "HAS_TRITON_JACOBI16",
+    "HAS_TRITON_HJACOBI",
+    "HAS_TRITON_POLAR_OPS",
     "dtype_tolerances",
     "triton_small_svd_fwd",
     "triton_small_polar_fwd",
@@ -72,4 +89,13 @@ __all__ = [
     "triton_jacobi16_polar_fwd",
     "triton_bjacobi16_svd_fwd",
     "triton_bjacobi16_polar_fwd",
+    "triton_hjacobi8_svd_fwd",
+    "triton_hjacobi8_polar_fwd",
+    "triton_hjacobi16_svd_fwd",
+    "triton_hjacobi16_polar_fwd",
+    "triton_hjacobi32_svd_fwd",
+    "triton_hjacobi32_polar_fwd",
+    "triton_scale_cast_wide",
+    "triton_s8_step1_poly",
+    "triton_add_diag_inplace",
 ]
