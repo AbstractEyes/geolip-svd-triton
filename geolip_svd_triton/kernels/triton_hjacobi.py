@@ -102,26 +102,21 @@ try:
         STRIDE: tl.constexpr,
         M1_MASK: tl.constexpr,
     ):
-        """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + fused zero-where M1_MASK + 1 b-swap."""
+        """Apply H disjoint 2x2 Givens rotations on pre-split (a, b) [TILE_N, H] + optional M1_MASK + 1 b-swap."""
+        a_r = c[None, :] * a - s[None, :] * b
+        b_r = s[None, :] * a + c[None, :] * b
         if TILE_N == 4 and M1_MASK == 2 and STRIDE == 1:
-            a_r = c[None, :] * a - s[None, :] * b
-            b_r = s[None, :] * a + c[None, :] * b
             a0, a1 = tl.split(a_r)
             b0, b1 = tl.split(b_r)
             out = tl.reshape(tl.join(tl.join(a0, b1), tl.join(a1, b0)), (4, 4))
-        elif M1_MASK == 0:
-            a_p = c[None, :] * a - s[None, :] * b
-            b_p = s[None, :] * a + c[None, :] * b
-            b_p = _hc_b_swap_cols(b_p, TILE_N, H, STRIDE)
-            out = tl.reshape(tl.join(a_p, b_p), (TILE_N, TILE_N))
         else:
-            flip = ((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0
-            c1 = tl.where(flip, s, c)
-            s1 = tl.where(flip, c, -s)
-            c2 = tl.where(flip, c, s)
-            s2 = tl.where(flip, -s, c)
-            a_p = c1[None, :] * a + s1[None, :] * b
-            b_p = c2[None, :] * a + s2[None, :] * b
+            if M1_MASK == 0:
+                a_p = a_r
+                b_p = b_r
+            else:
+                flip = (((tl.full([H], M1_MASK, dtype=tl.int32) >> tl.arange(0, H)) & 1) != 0)[None, :]
+                a_p = tl.where(flip, b_r, a_r)
+                b_p = tl.where(flip, a_r, b_r)
             b_p = _hc_b_swap_cols(b_p, TILE_N, H, STRIDE)
             out = tl.reshape(tl.join(a_p, b_p), (TILE_N, TILE_N))
         return out
@@ -526,6 +521,18 @@ try:
         return 0.5 * (G + tl.trans(G)), V
 
     @triton.jit
+    def _hc_sweep8_ruti_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol):
+        d_e, d_o = tl.split(tl.reshape(tl.sum(tl.where(diag_mask, G, 0.0), axis=1), (4, 2)))
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V, d_e, d_o = _hc_round_ruti_fp32(G, V, d_e, d_o, pair_mask, eps_c, rot_tol, 8, 4, 2, 9)
+        return 0.5 * (G + tl.trans(G)), V
+
+    @triton.jit
     def _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
@@ -534,6 +541,18 @@ try:
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
         G, V = _hc_round_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 9)
+        return half64 * (G + tl.trans(G)), V
+
+    @triton.jit
+    def _hc_sweep8_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol):
+        d_e, d_o = tl.split(tl.reshape(tl.sum(tl.where(diag_mask, G, z64), axis=1), (4, 2)))
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 0)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 3)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 1, 10)
+        G, V, d_e, d_o = _hc_round_ruti_fp64(G, V, d_e, d_o, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol, 8, 4, 2, 9)
         return half64 * (G + tl.trans(G)), V
 
     @triton.jit
@@ -1348,6 +1367,7 @@ try:
         MAX_SWEEPS: tl.constexpr,
         S_MIN: tl.constexpr,
         SPEC_1PASS: tl.constexpr = True,
+        USE_RUTI: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base_a = bid * stride_ab
@@ -1428,7 +1448,10 @@ try:
                 off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
                 active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
                 if active_sw != 0:
-                    G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
+                    if USE_RUTI:
+                        G, V = _hc_sweep8_ruti_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol)
+                    else:
+                        G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         # 6-stage zero-dot Bitonic sort: real PSD eigenvalues (>=0) automatically sort above -1.0 sentinels!
         ev_s = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
@@ -1476,6 +1499,7 @@ try:
         MAX_SWEEPS: tl.constexpr,
         S_MIN: tl.constexpr,
         SPEC_1PASS: tl.constexpr = True,
+        USE_RUTI: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base_a = bid * stride_ab
@@ -1564,7 +1588,10 @@ try:
                 off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
                 active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
                 if active_sw != 0:
-                    G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                    if USE_RUTI:
+                        G, V = _hc_sweep8_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                    else:
+                        G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev_s = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         ev_s, V = _bitonic_nodot_stage(ev_s, V, 8, 2, 1)
@@ -1609,6 +1636,7 @@ try:
         MAX_SWEEPS: tl.constexpr,
         S_MIN: tl.constexpr,
         SPEC_1PASS: tl.constexpr = True,
+        USE_RUTI: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base_a = bid * stride_ab
@@ -1686,7 +1714,10 @@ try:
                 off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), 0.0), axis=0), axis=0)
                 active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
                 if active_sw != 0:
-                    G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
+                    if USE_RUTI:
+                        G, V = _hc_sweep8_ruti_fp32(G, V, diag_mask, pair_mask, eps_c, rot_tol)
+                    else:
+                        G, V = _hc_sweep8_fp32(G, V, pair_mask, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, 0.0), axis=1)
         is_real = ev > -0.5
@@ -1722,6 +1753,7 @@ try:
         MAX_SWEEPS: tl.constexpr,
         S_MIN: tl.constexpr,
         SPEC_1PASS: tl.constexpr = True,
+        USE_RUTI: tl.constexpr = False,
     ):
         bid = tl.program_id(0).to(tl.int64)
         base_a = bid * stride_ab
@@ -1808,7 +1840,10 @@ try:
                 off_max = tl.max(tl.max(tl.where(off_mask, tl.abs(G), z64), axis=0), axis=0)
                 active_sw = tl.where(off_max > g_stop, one_i32, zero_i32)
                 if active_sw != 0:
-                    G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                    if USE_RUTI:
+                        G, V = _hc_sweep8_ruti_fp64(G, V, diag_mask, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
+                    else:
+                        G, V = _hc_sweep8_fp64(G, V, pair_mask, z64, o64, m1_64, two64, half64, eps_c, rot_tol)
 
         ev = tl.sum(tl.where(diag_mask, G, z64), axis=1)
         is_real = ev > mhalf64
@@ -2945,7 +2980,7 @@ def triton_hjacobi4_svd_fwd(
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
 
     nw = 1 if num_warps is None else int(num_warps)
-    default_bm = 16 if M <= 16 else (32 if M <= 32 else (64 if M <= 64 else 32))
+    default_bm = 16 if M <= 16 else 32
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
     if compute_dtype == torch.float32:
@@ -3001,7 +3036,7 @@ def triton_hjacobi4_polar_fwd(
     Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
     nw = 1 if num_warps is None else int(num_warps)
-    default_bm = 16 if M <= 16 else (32 if M <= 32 else (64 if M <= 64 else 32))
+    default_bm = 16 if M <= 16 else 32
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
 
@@ -3044,6 +3079,7 @@ def triton_hjacobi8_svd_fwd(
     num_warps: Optional[int] = None,
     num_stages: Optional[int] = None,
     spec_1pass: Optional[bool] = None,
+    use_ruti: Optional[bool] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Zero-tl.dot Hypercube Gray-Code Jacobi-8 thin-SVD with Speculative 1-Pass Gram (N in 2..8)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3051,7 +3087,7 @@ def triton_hjacobi8_svd_fwd(
     B, M, N = A.shape
     if not (2 <= N <= 8):
         return None
-    is_default = (num_warps is None and num_stages is None and spec_1pass is None)
+    is_default = (num_warps is None and num_stages is None and spec_1pass is None and use_ruti is None)
     if _HJ8_OK.get(compute_dtype) is False and is_default:
         return None
 
@@ -3063,6 +3099,7 @@ def triton_hjacobi8_svd_fwd(
 
     nw = 1 if num_warps is None else int(num_warps)
     sp1 = True if spec_1pass is None else bool(spec_1pass)
+    uruti = False if use_ruti is None else bool(use_ruti)
     extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
@@ -3071,7 +3108,7 @@ def triton_hjacobi8_svd_fwd(
         try:
             _hjacobi8_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
-                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ8_OK[torch.float32] = True
@@ -3087,7 +3124,7 @@ def triton_hjacobi8_svd_fwd(
     try:
         _hjacobi8_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
-            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
+            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, num_warps=nw, **extra_kw,
         )
         if is_default:
             _HJ8_OK[torch.float64] = True
@@ -3106,6 +3143,7 @@ def triton_hjacobi8_polar_fwd(
     num_warps: Optional[int] = None,
     num_stages: Optional[int] = None,
     spec_1pass: Optional[bool] = None,
+    use_ruti: Optional[bool] = None,
 ) -> Optional[Tensor]:
     """Zero-tl.dot sort-free Hypercube Gray-Code Jacobi-8 Polar forward with Speculative 1-Pass Gram (N in 2..8)."""
     if not (HAS_TRITON_HJACOBI and A.is_cuda):
@@ -3113,7 +3151,7 @@ def triton_hjacobi8_polar_fwd(
     B, M, N = A.shape
     if not (2 <= N <= 8):
         return None
-    is_default = (num_warps is None and num_stages is None and spec_1pass is None)
+    is_default = (num_warps is None and num_stages is None and spec_1pass is None and use_ruti is None)
     if _HJ8_OK.get(compute_dtype) is False and is_default:
         return None
 
@@ -3122,6 +3160,7 @@ def triton_hjacobi8_polar_fwd(
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
     nw = 1 if num_warps is None else int(num_warps)
     sp1 = True if spec_1pass is None else bool(spec_1pass)
+    uruti = False if use_ruti is None else bool(use_ruti)
     extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
 
     if compute_dtype == torch.float32:
@@ -3131,7 +3170,7 @@ def triton_hjacobi8_polar_fwd(
         try:
             _hjacobi8_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
-                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
+                BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ8_OK[torch.float32] = True
@@ -3147,7 +3186,7 @@ def triton_hjacobi8_polar_fwd(
     try:
         _hjacobi8_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
-            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, num_warps=nw, **extra_kw,
+            BLOCK_M=bm, MAX_SWEEPS=sw, S_MIN=s_min, SPEC_1PASS=sp1, USE_RUTI=uruti, num_warps=nw, **extra_kw,
         )
         if is_default:
             _HJ8_OK[torch.float64] = True
@@ -3192,15 +3231,12 @@ def triton_hjacobi16_svd_fwd(
     S = torch.empty((B, N), device=A.device, dtype=A.dtype)
     Vh = torch.empty((B, N, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
-    # Wave 34/35 proof: nw=2 wins on fp64-I/O B>1024 (0.692ms!), nw=1 wins on fp32-I/O B>1024!
-    nw = (
-        (2 if (B <= 1024 or (compute_dtype == torch.float64 and A.dtype == torch.float64)) else 1)
-        if num_warps is None
-        else int(num_warps)
-    )
+    # Wave 40 4/4 Inversion Law: B>1024 wins with nw=1 + RUTI=True (-5.1% fp32 / -15.4% fp64);
+    # B<=1024 wins with nw=2 + RUTI=False (-12.3% fp32 / -33.0% fp64)!
+    nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
     ugf = False if use_gf is None else bool(use_gf)
     sp1 = True if spec_1pass is None else bool(spec_1pass)
-    uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
+    uruti = (nw == 1) if use_ruti is None else bool(use_ruti)
 
     if compute_dtype == torch.float32:
         sw = 10 if max_sweeps is None else int(max_sweeps)
@@ -3269,14 +3305,10 @@ def triton_hjacobi16_polar_fwd(
     _, s_min, _ = dtype_tolerances(compute_dtype)
     Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
-    nw = (
-        (2 if (B <= 1024 or (compute_dtype == torch.float64 and A.dtype == torch.float64)) else 1)
-        if num_warps is None
-        else int(num_warps)
-    )
+    nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
     ugf = False if use_gf is None else bool(use_gf)
     sp1 = True if spec_1pass is None else bool(spec_1pass)
-    uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
+    uruti = (nw == 1) if use_ruti is None else bool(use_ruti)
 
     if compute_dtype == torch.float32:
         sw = 10 if max_sweeps is None else int(max_sweeps)

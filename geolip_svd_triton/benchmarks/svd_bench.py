@@ -806,9 +806,9 @@ def run_svae_integration_benchmark(
                 t_probe3 = 0.0
                 if D == 4:
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, block_m_override=32) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, block_m_override=64) is not None:
                             t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=32),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64),
                                 warmup=warmup,
                                 iters=iters,
                             )
@@ -824,20 +824,30 @@ def run_svae_integration_benchmark(
                             )
                     except Exception:
                         t_probe1 = -1.0
+                    try:
+                        if h_fn(A0, compute_dtype=torch_dt, use_ruti=True) is not None:
+                            t_probe2 = _sync_time(
+                                lambda: h_fn(A0, compute_dtype=torch_dt, use_ruti=True),
+                                warmup=warmup,
+                                iters=iters,
+                            )
+                    except Exception:
+                        t_probe2 = -1.0
                 elif D == 16:
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False) is not None:
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False) is not None:
                             t_probe1 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, use_ruti=False),
+                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=False),
                                 warmup=warmup,
                                 iters=iters,
                             )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=True) is not None:
+                        alt_bm = 64 if dt_name == "fp64" else 32
+                        if h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=alt_bm) is not None:
                             t_probe2 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1, use_ruti=True),
+                                lambda bm_v=alt_bm: h_fn(A0, compute_dtype=torch_dt, num_warps=1, block_m_override=bm_v),
                                 warmup=warmup,
                                 iters=iters,
                             )
