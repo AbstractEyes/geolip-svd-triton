@@ -1147,20 +1147,19 @@ def run_svae_integration_benchmark(
                         )
                     except Exception:
                         row_t["bm32_nw4_exactdiv_ms"] = -1.0
-                # Wave 50 probe: num_stages=1 on tiled medium_bwd (tests reduced SMEM staging for higher CTA occupancy)
-                try:
-                    bm_s1 = 64 if (dt_name == "fp32" or (B_t > 1024 and D_t <= 16)) else 32
-                    nw_s1 = (4 if D_t >= 32 else 2) if dt_name == "fp32" else 4
-                    row_t["def_s1_ms"] = _sync_time(
-                        lambda bmv=bm_s1, nwv=nw_s1: triton_medium_svd_bwd(
-                            U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
-                            compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv, num_stages=1,
-                        ),
-                        warmup=warmup,
-                        iters=iters,
-                    )
-                except Exception:
-                    row_t["def_s1_ms"] = -1.0
+                # Wave 52 probe: bm=64 + exactdiv (use_fast_rcp=False) on fp64 N<=16 (Fresnel_small & Fresnel_base_D16)
+                if dt_name == "fp64" and D_t <= 16:
+                    try:
+                        row_t["bm64_nw4_exactdiv_ms"] = _sync_time(
+                            lambda: triton_medium_svd_bwd(
+                                U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                                compute_dtype=torch_dt, num_warps=4, block_m_override=64, use_fast_rcp=False,
+                            ),
+                            warmup=warmup,
+                            iters=iters,
+                        )
+                    except Exception:
+                        row_t["bm64_nw4_exactdiv_ms"] = -1.0
                 bwd_tune_rows.append(row_t)
                 cleanup_gpu(synchronize=True)
 

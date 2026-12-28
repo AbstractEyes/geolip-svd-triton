@@ -3502,10 +3502,10 @@ def triton_hjacobi16_svd_fwd(
                 _HJ16_OK[torch.float32] = False
             return None
 
-    # Wave 46/47 proof: 0-NR (mode 3) wins across D=16 nw=1 & nw=2; fp32-IO B>1024 wins -5.8us with num_stages=2 (0.6427ms)!
+    # Wave 46/47/51 proof: 0-NR (mode 3) wins across D=16 nw=1 & nw=2; RUTI wins -3.0us at nw=1 (0.5782 vs 0.5812ms locked 1410 MHz) while nw=2 prefers RUTI=False!
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    uruti = False if use_ruti is None else bool(use_ruti)
+    uruti = (nw == 1) if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
     extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if (A.dtype != torch.float64 and B > 1024) else {})
@@ -3582,7 +3582,7 @@ def triton_hjacobi16_polar_fwd(
 
     nw = (2 if B <= 1024 else 1) if num_warps is None else int(num_warps)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    uruti = False if use_ruti is None else bool(use_ruti)
+    uruti = (nw == 1) if use_ruti is None else bool(use_ruti)
     sw = 12 if max_sweeps is None else int(max_sweeps)
     bm = (64 if A.dtype != torch.float64 else 32) if block_m_override is None else int(block_m_override)
     extra_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if (A.dtype != torch.float64 and B > 1024) else {})
@@ -3635,7 +3635,7 @@ def triton_hjacobi32_svd_fwd(
     if compute_dtype == torch.float32:
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
-        # Wave 50 proof: N<=24 (CV_cliff_D24 fp32) wins -7.6us with bm=64, s=1 (0.4392 vs 0.4468ms); N>24 (D32) prefers bm=32, s=1!
+        # Wave 50/51 proof: N<=24 (CV_cliff_D24 fp32) shattered -89.8us (606.4 -> 516.6us, 849.6x!) with bm=64, s=1; N>24 (D32) prefers bm=32, s=1!
         bm32 = (64 if N <= 24 else 32) if block_m_override is None else int(block_m_override)
         st32 = 1 if num_stages is None else int(num_stages)
         ufast32 = False if use_fast_rsqrt is None else bool(use_fast_rsqrt)
@@ -3655,17 +3655,15 @@ def triton_hjacobi32_svd_fwd(
 
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
-    # Wave 47 same-clock proof: bm=64 wins -11.5us (1.2340 vs 1.2455ms) on Depth32_D32 fp64 while N<=24 prefers bm=32!
-    bm64 = (64 if N > 24 else 32) if block_m_override is None else int(block_m_override)
+    # Wave 51 boost-locked 1410 MHz proof: bm=64 + num_stages=1 wins across BOTH D24 (-12.1us: 0.9022 -> 0.8901ms!) and D32 (0.9971ms sub-1ms fwd)!
+    bm64 = 64 if block_m_override is None else int(block_m_override)
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
-    # Wave 46/47 proof: 0-NR (mode 3) wins -108.0us on D24 (1.0922ms!) & -41.8us on D32 (1.2328ms!) at 4.11e-15..5.00e-15!
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    # Wave 49 same-clock proof: with bm=64 (16KB/stage), num_stages=1 restores CTA occupancy and wins -25.8us on Depth32_D32 fp64 (1.0281 -> 1.0023ms)!
-    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 1} if N > 24 else {})
+    st64 = 1 if num_stages is None else int(num_stages)
     try:
         _hjacobi32_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
-            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **st64_kw,
+            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, num_stages=st64,
         )
         if is_default:
             _HJ32_OK[torch.float64] = True
@@ -3725,14 +3723,13 @@ def triton_hjacobi32_polar_fwd(
 
     nw = 2 if num_warps is None else int(num_warps)
     sw = 14 if max_sweeps is None else int(max_sweeps)
-    bm64 = 64 if N > 24 else 32
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 1} if N > 24 else {})
+    st64 = 1 if num_stages is None else int(num_stages)
     try:
         _hjacobi32_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
-            BLOCK_M=bm64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, **st64_kw,
+            BLOCK_M=64, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, USE_RUTI=uruti, USE_FAST_RSQRT=ufast, num_warps=nw, num_stages=st64,
         )
         if is_default:
             _HJ32_OK[torch.float64] = True
