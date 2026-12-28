@@ -676,6 +676,19 @@ def test_triton_samuon_exact_spectral_allocation_and_parity():
     opt.load_state_dict(sd)
     assert opt.param_groups[0]["_svd_step"] == 4
 
+    # 3b. Norm-preserved Triton-SAMuon (preserve_norm=True): exact ||D_SA||_F == ||D||_F & head/bulk ratio == 1/gamma
+    out_k8_pn = _apply_samuon_batched(
+        X, D, gamma=gamma, rank=k, warmup_steps=100, step_idx=100, power_iters=2, preserve_norm=True
+    )
+    norm_before = D.flatten(1).norm(dim=-1)
+    norm_after = out_k8_pn.flatten(1).norm(dim=-1)
+    assert torch.allclose(norm_after, norm_before, atol=1e-5, rtol=1e-5), (
+        f"Norm-preserved SAMuon norm drift: {norm_after} vs {norm_before}"
+    )
+    proj_pn = (U0.transpose(1, 2) @ out_k8_pn @ V0).diagonal(dim1=-2, dim2=-1)
+    ratio_hb = (proj_pn[:, 0] / proj_pn[:, k:].mean(dim=-1)).mean().item()
+    assert abs(ratio_hb - (1.0 / gamma)) < 1e-2, f"Norm-preserved head/bulk ratio {ratio_hb:.4f} != {1.0/gamma:.4f}"
+
     spec = ArmSpec(
         name="test_samuon",
         mode="muon_ns5",
@@ -683,9 +696,10 @@ def test_triton_samuon_exact_spectral_allocation_and_parity():
         samuon_gamma=2.0,
         samuon_rank=16,
         samuon_warmup_steps=400,
+        samuon_preserve_norm=True,
     )
     kw = spec.optim_kwargs()
-    assert kw["samuon_gamma"] == 2.0 and kw["samuon_rank"] == 16 and kw["samuon_warmup_steps"] == 400
+    assert kw["samuon_gamma"] == 2.0 and kw["samuon_rank"] == 16 and kw["samuon_warmup_steps"] == 400 and kw["samuon_preserve_norm"] is True
 
 
 def test_asm_exact_angular_step_and_schedule():

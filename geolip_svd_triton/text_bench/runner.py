@@ -53,6 +53,7 @@ class ArmSpec:
     samuon_rank: int = 16
     samuon_warmup_steps: int = 400
     samuon_power_iters: int = 2
+    samuon_preserve_norm: bool = False
     asm_theta_peak: float = 0.0
     momentum: float = 0.95
     nesterov: bool = True
@@ -95,6 +96,7 @@ class ArmSpec:
             samuon_rank=self.samuon_rank,
             samuon_warmup_steps=self.samuon_warmup_steps,
             samuon_power_iters=self.samuon_power_iters,
+            samuon_preserve_norm=self.samuon_preserve_norm,
             asm_theta_peak=self.asm_theta_peak,
             momentum=self.momentum,
             nesterov=self.nesterov,

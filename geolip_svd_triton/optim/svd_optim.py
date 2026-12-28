@@ -567,6 +567,7 @@ def _apply_samuon_batched(
     warmup_steps: int,
     step_idx: int,
     power_iters: int = 2,
+    preserve_norm: bool = False,
     compute_dtype: str = "fp32",
 ) -> Tensor:
     """Head-anchored Spectral Allocation (SAMuon / SAMuon-lite, Wu et al. arXiv:2608.25990).
@@ -576,6 +577,9 @@ def _apply_samuon_batched(
         D_SA = gamma_t * D - sum_{i=1..k} (gamma_t - s_i(t)) * (u_i^T D v_i) * u_i v_i^T
     Using exact measured projection amplitudes a_i = u_i^T D v_i makes the head anchor
     scale-invariant across rms_normalize, NS_5, NS_8, and Polar Express.
+    When `preserve_norm=True`, rescales each matrix back to exact `||D_SA||_F == ||D||_F`
+    so head-damping redistributes step energy off the volatile top-k directions into the
+    bulk without inflating bulk update norm past Edge-of-Stability.
     For k >= 2, computes the top-k randomized thin-SVD directly with our fused Triton
     `batched_polar` + `batched_svd` kernels (eliminating PyTorch's slow sequential svd_lowrank).
     """
@@ -651,6 +655,11 @@ def _apply_samuon_batched(
             coeff = diff * a  # (B, k)
             out = gamma_t * D_f - torch.bmm(U_top * coeff.unsqueeze(1), V_top.transpose(1, 2))
 
+        if preserve_norm:
+            d_norm = D_f.flatten(1).norm(dim=-1).view(B, 1, 1)
+            o_norm = out.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+            out = out * (d_norm / o_norm)
+
         out = torch.where(valid, out, D_f)
         return out.to(orig_dtype)
 
@@ -695,6 +704,7 @@ class SVDTextOptimizer(Optimizer):
         samuon_rank: int = 16,
         samuon_warmup_steps: int = 400,
         samuon_power_iters: int = 2,
+        samuon_preserve_norm: bool = False,
         asm_theta_peak: float = 0.0,
         ns_steps: int = 5,
         polar_lower_bound: float = 2e-3,
@@ -741,6 +751,7 @@ class SVDTextOptimizer(Optimizer):
             samuon_rank=max(1, int(samuon_rank)),
             samuon_warmup_steps=max(0, int(samuon_warmup_steps)),
             samuon_power_iters=max(0, int(samuon_power_iters)),
+            samuon_preserve_norm=bool(samuon_preserve_norm),
             asm_theta_peak=float(asm_theta_peak),
             asm_base_lr=float(lr),
             _svd_step=0,
@@ -842,6 +853,7 @@ class SVDTextOptimizer(Optimizer):
             samuon_rank = int(group.get("samuon_rank", 16))
             samuon_warmup_steps = int(group.get("samuon_warmup_steps", 400))
             samuon_power_iters = int(group.get("samuon_power_iters", 2))
+            samuon_preserve_norm = bool(group.get("samuon_preserve_norm", False))
             asm_theta_peak = float(group.get("asm_theta_peak", 0.0))
             asm_base_lr = max(float(group.get("asm_base_lr", lr)), 1e-12)
             use_svd = bool(group["use_svd"]) and group["mode"] != "adamw"
@@ -967,6 +979,7 @@ class SVDTextOptimizer(Optimizer):
                                 warmup_steps=samuon_warmup_steps,
                                 step_idx=group_step,
                                 power_iters=samuon_power_iters,
+                                preserve_norm=samuon_preserve_norm,
                                 compute_dtype=group["compute_dtype"],
                             )
                         if normuon_beta2 > 0.0:
@@ -1058,6 +1071,7 @@ class SVDTextOptimizer(Optimizer):
                                 warmup_steps=samuon_warmup_steps,
                                 step_idx=group_step,
                                 power_iters=samuon_power_iters,
+                                preserve_norm=samuon_preserve_norm,
                                 compute_dtype=group["compute_dtype"],
                             ).squeeze(0)
                         if normuon_beta2 > 0.0:
