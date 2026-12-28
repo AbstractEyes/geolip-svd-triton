@@ -49,6 +49,11 @@ class ArmSpec:
     readout_wd: float = 0.1
     cautious_wd: bool = False
     normuon_beta2: float = 0.0
+    samuon_gamma: float = 1.0
+    samuon_rank: int = 16
+    samuon_warmup_steps: int = 400
+    samuon_power_iters: int = 2
+    asm_theta_peak: float = 0.0
     momentum: float = 0.95
     nesterov: bool = True
     ns_steps: int = 5
@@ -86,6 +91,11 @@ class ArmSpec:
             readout_wd=self.readout_wd,
             cautious_wd=self.cautious_wd,
             normuon_beta2=self.normuon_beta2,
+            samuon_gamma=self.samuon_gamma,
+            samuon_rank=self.samuon_rank,
+            samuon_warmup_steps=self.samuon_warmup_steps,
+            samuon_power_iters=self.samuon_power_iters,
+            asm_theta_peak=self.asm_theta_peak,
             momentum=self.momentum,
             nesterov=self.nesterov,
             ns_steps=self.ns_steps,

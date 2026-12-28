@@ -596,5 +596,153 @@ def test_xl_320m_preset_config():
     assert 320_000_000 < n_2d < 325_000_000
 
 
+def test_triton_samuon_exact_spectral_allocation_and_parity():
+    """Verify Triton-SAMuon (k=16) & SAMuon-lite (k=1) hit exact head-anchored spectral profile and Law D parity."""
+    import math
+    from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer, _apply_samuon_batched
+    from geolip_svd_triton.text_bench.runner import ArmSpec
+
+    torch.manual_seed(202612)
+    B, M, N = 2, 32, 48
+    U0, _ = torch.linalg.qr(torch.randn(B, M, M))
+    V0, _ = torch.linalg.qr(torch.randn(B, N, M))
+    # Steep power-law momentum spectrum mimicking Transformer gradients
+    s_raw = torch.tensor([10.0 / (i + 1) ** 1.15 for i in range(M)], dtype=torch.float32)
+    X = torch.bmm(U0 * s_raw.view(1, 1, M), V0.transpose(1, 2))
+    # Exact RMS-scaled polar factor D = scale * U0 V0^T (scale = 0.2 * sqrt(N))
+    scale = 0.2 * math.sqrt(N)
+    D = scale * torch.bmm(U0, V0.transpose(1, 2))
+
+    # 1. Step-0 warmup (w_0 = 0) and gamma = 1.0 must be bit-exact no-ops (Law D step-1 parity!)
+    out_w0 = _apply_samuon_batched(X, D, gamma=2.5, rank=8, warmup_steps=400, step_idx=0)
+    out_g1 = _apply_samuon_batched(X, D, gamma=1.0, rank=8, warmup_steps=0, step_idx=50)
+    assert torch.equal(out_w0, D)
+    assert torch.equal(out_g1, D)
+
+    # 2. SAMuon-lite (k=1, full warmup): head singular value == 1.0 * scale, all bulk == gamma * scale
+    gamma = 2.5
+    out_k1 = _apply_samuon_batched(X, D, gamma=gamma, rank=1, warmup_steps=100, step_idx=100)
+    proj_k1 = (U0.transpose(1, 2) @ out_k1 @ V0).diagonal(dim1=-2, dim2=-1) / scale
+    assert (proj_k1[:, 0] - 1.0).abs().max().item() < 1e-3, f"SAMuon-lite head err: {proj_k1[:, 0]}"
+    assert (proj_k1[:, 1:] - gamma).abs().max().item() < 1e-3, f"SAMuon-lite bulk err: {proj_k1[:, 1:4]}"
+
+    # 3. Triton-SAMuon (k=8, full warmup): exact log-rank-linear head + uniform gamma bulk
+    k = 8
+    out_k8 = _apply_samuon_batched(X, D, gamma=gamma, rank=k, warmup_steps=100, step_idx=100, power_iters=2)
+    proj_k8 = (U0.transpose(1, 2) @ out_k8 @ V0).diagonal(dim1=-2, dim2=-1) / scale
+    expected = torch.tensor(
+        [1.0 + (gamma - 1.0) * math.log(i) / math.log(k) if i <= k else gamma for i in range(1, M + 1)],
+        dtype=torch.float32,
+    ).unsqueeze(0).expand(B, M)
+    max_err = (proj_k8 - expected).abs().max().item()
+    assert max_err < 2e-2, f"Triton-SAMuon k=8 spectral profile max_err={max_err:.4f}"
+    assert (proj_k8[:, 0] - 1.0).abs().max().item() < 2e-3
+    assert (proj_k8[:, k:] - gamma).abs().max().item() < 2e-2
+
+    # 4. Zero-matrix & rank-deficient matrix safety (zero NaNs)
+    X_zero = torch.zeros_like(X)
+    out_zero = _apply_samuon_batched(X_zero, D, gamma=2.5, rank=8, warmup_steps=0, step_idx=10)
+    assert torch.equal(out_zero, D)
+    X_low = X[:, :, :3] @ torch.randn(B, 3, N)
+    out_low = _apply_samuon_batched(X_low, D, gamma=2.5, rank=8, warmup_steps=0, step_idx=10)
+    assert torch.isfinite(out_low).all()
+
+    # 5. Multi-step end-to-end TextLM integration with NorMuon + state_dict persistence + ArmSpec
+    m = build_text_lm("tiny_cpu", seed=61, max_seq_len=32)
+    opt = SVDTextOptimizer.from_model(
+        m,
+        mode="muon_ns5",
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        ns_steps=8,
+        normuon_beta2=0.99,
+        samuon_gamma=2.0,
+        samuon_rank=8,
+        samuon_warmup_steps=2,
+        samuon_power_iters=2,
+        compute_dtype="fp32",
+    )
+    for _ in range(4):
+        x = torch.randint(0, 256, (2, 16))
+        y = torch.randint(0, 256, (2, 16))
+        opt.zero_grad(set_to_none=True)
+        _, loss = m(x, targets=y)
+        loss.backward()
+        opt.step()
+    assert all(torch.isfinite(p).all() for p in m.parameters())
+    assert opt.param_groups[0]["_svd_step"] == 4
+    sd = opt.state_dict()
+    opt.load_state_dict(sd)
+    assert opt.param_groups[0]["_svd_step"] == 4
+
+    spec = ArmSpec(
+        name="test_samuon",
+        mode="muon_ns5",
+        normuon_beta2=0.99,
+        samuon_gamma=2.0,
+        samuon_rank=16,
+        samuon_warmup_steps=400,
+    )
+    kw = spec.optim_kwargs()
+    assert kw["samuon_gamma"] == 2.0 and kw["samuon_rank"] == 16 and kw["samuon_warmup_steps"] == 400
 
 
+def test_asm_exact_angular_step_and_schedule():
+    """Verify Angle-Scheduled Muon (ASM) enforces exact ||Delta W||_F / ||W||_F == theta_t and LR schedule tracking."""
+    from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer
+    from geolip_svd_triton.text_bench.runner import ArmSpec
+
+    torch.manual_seed(202613)
+    # 1. Zero-overhead exact no-op when asm_theta_peak == 0.0
+    m0 = build_text_lm("tiny_cpu", seed=71, max_seq_len=32)
+    m1 = build_text_lm("tiny_cpu", seed=71, max_seq_len=32)
+    opt0 = SVDTextOptimizer.from_model(m0, mode="muon_ns5", lr=3e-3, matrix_wd=0.01, ns_steps=8, asm_theta_peak=0.0)
+    opt1 = SVDTextOptimizer.from_model(m1, mode="muon_ns5", lr=3e-3, matrix_wd=0.01, ns_steps=8)
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    for m, opt in ((m0, opt0), (m1, opt1)):
+        opt.zero_grad(set_to_none=True)
+        _, loss = m(x, targets=y)
+        loss.backward()
+        opt.step()
+    for p0, p1 in zip(m0.parameters(), m1.parameters()):
+        assert torch.equal(p0.detach(), p1.detach())
+
+    # 2. Exact angular step ||Delta W||_F / ||W||_F == theta_t across wildly different matrix norms
+    w_small = torch.nn.Parameter(torch.randn(16, 24) * 0.01)
+    w_big = torch.nn.Parameter(torch.randn(16, 24) * 3.5)
+    w_zero = torch.nn.Parameter(torch.zeros(16, 24))
+    theta_peak = 0.016
+    opt_asm = SVDTextOptimizer(
+        [dict(name="matrix_2d", params=[w_small, w_big, w_zero], lr=3e-3, asm_base_lr=3e-3, weight_decay=0.0, use_svd=True)],
+        mode="muon_ns5",
+        lr=3e-3,
+        ns_steps=8,
+        normuon_beta2=0.99,
+        asm_theta_peak=theta_peak,
+        compute_dtype="fp32",
+    )
+    w_small_pre = w_small.detach().clone()
+    w_big_pre = w_big.detach().clone()
+    for w in (w_small, w_big, w_zero):
+        w.grad = torch.randn_like(w)
+    opt_asm.step()
+
+    r_small = (w_small.detach() - w_small_pre).norm().item() / w_small_pre.norm().item()
+    r_big = (w_big.detach() - w_big_pre).norm().item() / w_big_pre.norm().item()
+    assert abs(r_small - theta_peak) < 1e-6, f"w_small angular ratio {r_small:.7f} != {theta_peak}"
+    assert abs(r_big - theta_peak) < 1e-6, f"w_big angular ratio {r_big:.7f} != {theta_peak}"
+    assert torch.equal(w_zero.detach(), torch.zeros_like(w_zero)), "Zero weight must receive zero ASM update"
+
+    # 3. Schedule tracking: halving LR halves theta_t cleanly
+    opt_asm.param_groups[0]["lr"] = 1.5e-3
+    w_big_pre2 = w_big.detach().clone()
+    for w in (w_small, w_big, w_zero):
+        w.grad = torch.randn_like(w)
+    opt_asm.step()
+    r_big2 = (w_big.detach() - w_big_pre2).norm().item() / w_big_pre2.norm().item()
+    assert abs(r_big2 - 0.5 * theta_peak) < 1e-6, f"Halved-LR angular ratio {r_big2:.7f} != {0.5 * theta_peak}"
+
+    spec = ArmSpec(name="test_asm", mode="muon_ns5", asm_theta_peak=0.016, normuon_beta2=0.99)
+    assert spec.optim_kwargs()["asm_theta_peak"] == 0.016

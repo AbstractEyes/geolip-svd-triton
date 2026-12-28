@@ -550,6 +550,123 @@ def _apply_normuon_batched_(
     return D_stack * scale.to(D_stack.dtype)
 
 
+def _samuon_warmup_weight(step_idx: int, warmup_steps: int) -> float:
+    """Cosine spectral warmup weight w_t in [0, 1]; w_0 = 0 preserves Law D step-1 parity."""
+    if warmup_steps <= 0:
+        return 1.0
+    p = min(max(float(step_idx) / float(warmup_steps), 0.0), 1.0)
+    return 0.5 * (1.0 - math.cos(math.pi * p))
+
+
+def _apply_samuon_batched(
+    X_stack: Tensor,
+    D_stack: Tensor,
+    *,
+    gamma: float,
+    rank: int,
+    warmup_steps: int,
+    step_idx: int,
+    power_iters: int = 2,
+    compute_dtype: str = "fp32",
+) -> Tensor:
+    """Head-anchored Spectral Allocation (SAMuon / SAMuon-lite, Wu et al. arXiv:2608.25990).
+
+    Anchors the volatile top-k singular directions at scale s_i(t) (with s_1 = 1.0) while
+    amplifying the tolerant spectral bulk to gamma_t:
+        D_SA = gamma_t * D - sum_{i=1..k} (gamma_t - s_i(t)) * (u_i^T D v_i) * u_i v_i^T
+    Using exact measured projection amplitudes a_i = u_i^T D v_i makes the head anchor
+    scale-invariant across rms_normalize, NS_5, NS_8, and Polar Express.
+    For k >= 2, computes the top-k randomized thin-SVD directly with our fused Triton
+    `batched_polar` + `batched_svd` kernels (eliminating PyTorch's slow sequential svd_lowrank).
+    """
+    from ..hardware import ieee_fp32_matmul
+
+    w_t = _samuon_warmup_weight(step_idx, warmup_steps)
+    gamma_t = 1.0 + (float(gamma) - 1.0) * w_t
+    if abs(gamma_t - 1.0) < 1e-12:
+        return D_stack
+
+    B, M, N = X_stack.shape
+    k = min(max(int(rank), 1), M, N)
+    orig_dtype = D_stack.dtype
+
+    with torch.amp.autocast("cuda", enabled=False), ieee_fp32_matmul(True):
+        X_f = X_stack.float()
+        D_f = D_stack.float()
+        x_norm = X_f.flatten(1).norm(dim=-1).view(B, 1, 1)
+        valid = x_norm > 1e-12
+        X_n = X_f / x_norm.clamp_min(1e-12)
+
+        if k == 1:
+            # SAMuon-lite: deterministic rank-1 power iteration (O(B*M*N), zero persistent state)
+            col_idx = X_n.square().sum(dim=1).argmax(dim=-1)  # (B,)
+            u = X_n.gather(2, col_idx.view(B, 1, 1).expand(B, M, 1))  # (B, M, 1)
+            u = u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            n_iters = max(4, int(power_iters) + 2)
+            v = X_n.new_zeros((B, N, 1))
+            for _ in range(n_iters):
+                v = torch.bmm(X_n.transpose(1, 2), u)
+                v = v / v.norm(dim=1, keepdim=True).clamp_min(1e-12)
+                u = torch.bmm(X_n, v)
+                u = u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            dv = torch.bmm(D_f, v)  # (B, M, 1)
+            a = (u * dv).sum(dim=1, keepdim=True)  # (B, 1, 1)
+            coeff = (gamma_t - 1.0) * a
+            out = gamma_t * D_f - torch.bmm(u * coeff, v.transpose(1, 2))
+        else:
+            # Triton-SAMuon: batched randomized subspace SVD via fused Triton thin-SVD/Polar
+            sketch_dt = _resolve_pe_dtype(compute_dtype, X_stack.is_cuda, torch.float32)
+            X_sk = X_n.to(sketch_dt)
+            gen = torch.Generator(device=X_stack.device)
+            gen.manual_seed(1337 + int(step_idx) * 1009 + B * 37 + M * 7 + N)
+            omega = torch.randn((B, N, k), generator=gen, device=X_stack.device, dtype=sketch_dt)
+
+            Y = torch.bmm(X_sk, omega).float()  # (B, M, k)
+            y_norm = Y.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+            Q = batched_polar(Y / y_norm, method="auto", compute_dtype=torch.float32, differentiable=False)
+
+            for _ in range(max(0, int(power_iters))):
+                Z = torch.bmm(X_sk.transpose(1, 2), Q.to(sketch_dt)).float()  # (B, N, k)
+                z_norm = Z.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+                Qz = batched_polar(Z / z_norm, method="auto", compute_dtype=torch.float32, differentiable=False)
+                Y = torch.bmm(X_sk, Qz.to(sketch_dt)).float()  # (B, M, k)
+                y_norm = Y.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+                Q = batched_polar(Y / y_norm, method="auto", compute_dtype=torch.float32, differentiable=False)
+
+            B_proj = torch.bmm(X_sk.transpose(1, 2), Q.to(sketch_dt)).float()  # (B, N, k)
+            b_norm = B_proj.flatten(1).norm(dim=-1).view(B, 1, 1).clamp_min(1e-12)
+            Ub, _, Vhb = batched_svd(
+                B_proj / b_norm, method="auto", compute_dtype=torch.float32, differentiable=False
+            )
+            V_top = Ub.float()  # (B, N, k)
+            U_top = torch.bmm(Q.float(), Vhb.float().transpose(1, 2))  # (B, M, k)
+
+            ranks = torch.arange(1, k + 1, device=X_stack.device, dtype=torch.float32)
+            s_target = 1.0 + (float(gamma) - 1.0) * (torch.log(ranks) / math.log(float(k)))
+            s_t = 1.0 + (s_target - 1.0) * w_t  # (k,)
+            diff = (gamma_t - s_t).view(1, k)
+
+            DV = torch.bmm(D_f, V_top)  # (B, M, k)
+            a = (U_top * DV).sum(dim=1)  # (B, k)
+            coeff = diff * a  # (B, k)
+            out = gamma_t * D_f - torch.bmm(U_top * coeff.unsqueeze(1), V_top.transpose(1, 2))
+
+        out = torch.where(valid, out, D_f)
+        return out.to(orig_dtype)
+
+
+def _scale_asm_direction_(p: Tensor, d: Tensor, theta_t: float) -> Tensor:
+    """Angle-Scheduled Muon (ASM, Huang et al. arXiv:2612.34357): ||Delta W||_F / ||W||_F = theta_t."""
+    w_norm = torch.linalg.vector_norm(p.reshape(-1), dtype=torch.float32)
+    d_norm = torch.linalg.vector_norm(d.reshape(-1), dtype=torch.float32)
+    scale = torch.where(
+        (w_norm > 0.0) & (d_norm > 0.0),
+        (float(theta_t) * w_norm) / d_norm.clamp_min(1e-12),
+        torch.zeros_like(w_norm),
+    )
+    return d * scale.to(d.dtype)
+
+
 class SVDTextOptimizer(Optimizer):
     """Unified SVD/Polar/Muon + AdamW hybrid optimizer for text models.
 
@@ -574,6 +691,11 @@ class SVDTextOptimizer(Optimizer):
         weight_decay: float = 0.01,
         cautious_wd: bool = False,
         normuon_beta2: float = 0.0,
+        samuon_gamma: float = 1.0,
+        samuon_rank: int = 16,
+        samuon_warmup_steps: int = 400,
+        samuon_power_iters: int = 2,
+        asm_theta_peak: float = 0.0,
         ns_steps: int = 5,
         polar_lower_bound: float = 2e-3,
         schatten8_norm: Optional[bool] = None,
@@ -600,6 +722,10 @@ class SVDTextOptimizer(Optimizer):
             raise ValueError(f"Unknown mode {mode!r}; valid modes: {VALID_MODES}")
         if not (0.0 <= float(normuon_beta2) < 1.0):
             raise ValueError(f"normuon_beta2 must be in [0.0, 1.0), got {normuon_beta2}")
+        if float(samuon_gamma) <= 0.0:
+            raise ValueError(f"samuon_gamma must be > 0.0, got {samuon_gamma}")
+        if float(asm_theta_peak) < 0.0:
+            raise ValueError(f"asm_theta_peak must be >= 0.0, got {asm_theta_peak}")
         defaults = dict(
             mode=mode,
             lr=lr,
@@ -611,6 +737,13 @@ class SVDTextOptimizer(Optimizer):
             weight_decay=weight_decay,
             cautious_wd=bool(cautious_wd),
             normuon_beta2=float(normuon_beta2),
+            samuon_gamma=float(samuon_gamma),
+            samuon_rank=max(1, int(samuon_rank)),
+            samuon_warmup_steps=max(0, int(samuon_warmup_steps)),
+            samuon_power_iters=max(0, int(samuon_power_iters)),
+            asm_theta_peak=float(asm_theta_peak),
+            asm_base_lr=float(lr),
+            _svd_step=0,
             use_svd=(mode != "adamw"),
             ns_steps=ns_steps,
             polar_lower_bound=polar_lower_bound,
@@ -661,6 +794,7 @@ class SVDTextOptimizer(Optimizer):
                     name="matrix_2d",
                     params=[p for _, p in parts["matrix_2d"]],
                     lr=lr if use_svd_for_matrices else adamw_lr,
+                    asm_base_lr=float(lr if use_svd_for_matrices else adamw_lr),
                     weight_decay=matrix_wd,
                     use_svd=use_svd_for_matrices,
                 )
@@ -704,10 +838,18 @@ class SVDTextOptimizer(Optimizer):
             wd = float(group["weight_decay"])
             cautious_wd = bool(group.get("cautious_wd", False))
             normuon_beta2 = float(group.get("normuon_beta2", 0.0))
+            samuon_gamma = float(group.get("samuon_gamma", 1.0))
+            samuon_rank = int(group.get("samuon_rank", 16))
+            samuon_warmup_steps = int(group.get("samuon_warmup_steps", 400))
+            samuon_power_iters = int(group.get("samuon_power_iters", 2))
+            asm_theta_peak = float(group.get("asm_theta_peak", 0.0))
+            asm_base_lr = max(float(group.get("asm_base_lr", lr)), 1e-12)
             use_svd = bool(group["use_svd"]) and group["mode"] != "adamw"
             track_stats = bool(group.get("track_stats", False))
 
             if use_svd:
+                group_step = int(group.get("_svd_step", cur_svd_step))
+                group["_svd_step"] = group_step + 1
                 mu = float(group["momentum"])
                 nesterov = bool(group["nesterov"])
                 mode = group["mode"]
@@ -816,6 +958,17 @@ class SVDTextOptimizer(Optimizer):
                                 cheb_dtype=group.get("cheb_dtype", None),
                                 rms_normalize=group["rms_normalize"],
                             )
+                        if abs(samuon_gamma - 1.0) > 1e-12:
+                            D_stack = _apply_samuon_batched(
+                                X_stack,
+                                D_stack,
+                                gamma=samuon_gamma,
+                                rank=samuon_rank,
+                                warmup_steps=samuon_warmup_steps,
+                                step_idx=group_step,
+                                power_iters=samuon_power_iters,
+                                compute_dtype=group["compute_dtype"],
+                            )
                         if normuon_beta2 > 0.0:
                             m_b, n_b = D_stack.shape[1], D_stack.shape[2]
                             red_dim = -1 if m_b >= n_b else -2
@@ -838,6 +991,16 @@ class SVDTextOptimizer(Optimizer):
                             all_update_params.append(p)
                             all_update_dirs.append(direction)
 
+                    if asm_theta_peak > 0.0:
+                        theta_t = asm_theta_peak * (lr / asm_base_lr)
+                        all_update_dirs = [
+                            _scale_asm_direction_(p, d, theta_t)
+                            for p, d in zip(all_update_params, all_update_dirs)
+                        ]
+                        step_alpha = 1.0
+                    else:
+                        step_alpha = lr
+
                     # Fused multi-tensor weight decay + update (ZERO .item() stalls!)
                     if wd > 0.0:
                         if cautious_wd:
@@ -846,11 +1009,11 @@ class SVDTextOptimizer(Optimizer):
                                 p.addcmul_(p, mask, value=-lr * wd)
                         else:
                             torch._foreach_mul_(all_update_params, 1.0 - lr * wd)
-                    torch._foreach_add_(all_update_params, all_update_dirs, alpha=-lr)
+                    torch._foreach_add_(all_update_params, all_update_dirs, alpha=-step_alpha)
                     if track_stats:
                         for d in all_update_dirs:
                             svd_rms_vals.append(
-                                float(lr * torch.linalg.vector_norm(d.reshape(-1), dtype=torch.float32).item() / math.sqrt(d.numel()))
+                                float(step_alpha * torch.linalg.vector_norm(d.reshape(-1), dtype=torch.float32).item() / math.sqrt(d.numel()))
                             )
                 else:
                     for p in group["params"]:
@@ -886,6 +1049,17 @@ class SVDTextOptimizer(Optimizer):
                             cheb_dtype=group.get("cheb_dtype", None),
                             rms_normalize=group["rms_normalize"],
                         )
+                        if abs(samuon_gamma - 1.0) > 1e-12:
+                            direction = _apply_samuon_batched(
+                                update_in.unsqueeze(0),
+                                direction.unsqueeze(0),
+                                gamma=samuon_gamma,
+                                rank=samuon_rank,
+                                warmup_steps=samuon_warmup_steps,
+                                step_idx=group_step,
+                                power_iters=samuon_power_iters,
+                                compute_dtype=group["compute_dtype"],
+                            ).squeeze(0)
                         if normuon_beta2 > 0.0:
                             M_p, N_p = p.shape
                             red_dim = -1 if M_p >= N_p else -2
@@ -895,16 +1069,22 @@ class SVDTextOptimizer(Optimizer):
                             direction = _apply_normuon_batched_(
                                 direction.unsqueeze(0), state["normuon_v"].unsqueeze(0), normuon_beta2, red_dim
                             ).squeeze(0)
+                        if asm_theta_peak > 0.0:
+                            theta_t = asm_theta_peak * (lr / asm_base_lr)
+                            direction = _scale_asm_direction_(p, direction, theta_t)
+                            step_alpha = 1.0
+                        else:
+                            step_alpha = lr
                         if wd > 0.0:
                             if cautious_wd:
                                 mask = (direction * p >= 0).to(p.dtype)
                                 p.addcmul_(p, mask, value=-lr * wd)
                             else:
                                 p.mul_(1.0 - lr * wd)
-                        p.add_(direction, alpha=-lr)
+                        p.add_(direction, alpha=-step_alpha)
                         if track_stats:
                             svd_rms_vals.append(
-                                float(lr * torch.linalg.vector_norm(direction.reshape(-1), dtype=torch.float32).item() / math.sqrt(direction.numel()))
+                                float(step_alpha * torch.linalg.vector_norm(direction.reshape(-1), dtype=torch.float32).item() / math.sqrt(direction.numel()))
                             )
             else:
                 beta1, beta2 = group["betas"]
