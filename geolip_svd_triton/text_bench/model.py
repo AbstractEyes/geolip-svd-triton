@@ -81,6 +81,14 @@ LM_PRESETS: Dict[str, TextLMConfig] = {
         d_ff=2816,
         max_seq_len=1024,
     ),
+    "xl_320m": TextLMConfig(
+        vocab_size=256,
+        d_model=1280,
+        n_layers=16,
+        n_heads=20,
+        d_ff=3520,
+        max_seq_len=1024,
+    ),
 }
 
 

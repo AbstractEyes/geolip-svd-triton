@@ -47,6 +47,8 @@ class ArmSpec:
     adamw_lr: float = 6e-4
     matrix_wd: float = 0.01
     readout_wd: float = 0.1
+    cautious_wd: bool = False
+    normuon_beta2: float = 0.0
     momentum: float = 0.95
     nesterov: bool = True
     ns_steps: int = 5
@@ -82,6 +84,8 @@ class ArmSpec:
         return dict(
             matrix_wd=self.matrix_wd,
             readout_wd=self.readout_wd,
+            cautious_wd=self.cautious_wd,
+            normuon_beta2=self.normuon_beta2,
             momentum=self.momentum,
             nesterov=self.nesterov,
             ns_steps=self.ns_steps,

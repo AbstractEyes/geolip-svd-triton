@@ -528,6 +528,28 @@ def compute_spectral_direction_batched(
     return delta
 
 
+def _apply_normuon_batched_(
+    D_stack: Tensor,
+    v_stack: Tensor,
+    beta2: float,
+    red_dim: int,
+    eps: float = 1e-10,
+) -> Tensor:
+    """Norm-preserving neuron-wise second-moment normalization (NorMuon, Li et al. 2025).
+
+    Updates `v_stack` in-place in FP32 and returns a direction tensor whose per-matrix
+    Frobenius norm matches `D_stack` identically (preserving Law D RMS update-norm parity).
+    """
+    red_dim_size = D_stack.size(red_dim)
+    v_mean = D_stack.float().square().mean(dim=red_dim, keepdim=True)
+    v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    v_stack.lerp_(v_mean, 1.0 - beta2)
+    step_size = v_stack.clamp_min(eps).rsqrt()
+    v_norm_new = ((v_mean * step_size.square()).sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    scale = step_size * (v_norm / v_norm_new.clamp_min(eps))
+    return D_stack * scale.to(D_stack.dtype)
+
+
 class SVDTextOptimizer(Optimizer):
     """Unified SVD/Polar/Muon + AdamW hybrid optimizer for text models.
 
@@ -550,6 +572,8 @@ class SVDTextOptimizer(Optimizer):
         betas: Tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        cautious_wd: bool = False,
+        normuon_beta2: float = 0.0,
         ns_steps: int = 5,
         polar_lower_bound: float = 2e-3,
         schatten8_norm: Optional[bool] = None,
@@ -574,6 +598,8 @@ class SVDTextOptimizer(Optimizer):
     ):
         if mode not in VALID_MODES:
             raise ValueError(f"Unknown mode {mode!r}; valid modes: {VALID_MODES}")
+        if not (0.0 <= float(normuon_beta2) < 1.0):
+            raise ValueError(f"normuon_beta2 must be in [0.0, 1.0), got {normuon_beta2}")
         defaults = dict(
             mode=mode,
             lr=lr,
@@ -583,6 +609,8 @@ class SVDTextOptimizer(Optimizer):
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
+            cautious_wd=bool(cautious_wd),
+            normuon_beta2=float(normuon_beta2),
             use_svd=(mode != "adamw"),
             ns_steps=ns_steps,
             polar_lower_bound=polar_lower_bound,
@@ -674,6 +702,8 @@ class SVDTextOptimizer(Optimizer):
         for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
+            cautious_wd = bool(group.get("cautious_wd", False))
+            normuon_beta2 = float(group.get("normuon_beta2", 0.0))
             use_svd = bool(group["use_svd"]) and group["mode"] != "adamw"
             track_stats = bool(group.get("track_stats", False))
 
@@ -786,14 +816,36 @@ class SVDTextOptimizer(Optimizer):
                                 cheb_dtype=group.get("cheb_dtype", None),
                                 rms_normalize=group["rms_normalize"],
                             )
+                        if normuon_beta2 > 0.0:
+                            m_b, n_b = D_stack.shape[1], D_stack.shape[2]
+                            red_dim = -1 if m_b >= n_b else -2
+                            v_oriented_list: List[Tensor] = []
+                            for p, _, trans in items:
+                                st = self.state[p]
+                                if "normuon_v" not in st:
+                                    M_p, N_p = p.shape
+                                    v_shape = (M_p, 1) if M_p >= N_p else (1, N_p)
+                                    st["normuon_v"] = torch.zeros(v_shape, device=p.device, dtype=torch.float32)
+                                v_buf = st["normuon_v"]
+                                v_oriented_list.append(v_buf.transpose(0, 1) if trans else v_buf)
+                            v_stack = torch.stack(v_oriented_list, dim=0)
+                            D_stack = _apply_normuon_batched_(D_stack, v_stack, normuon_beta2, red_dim)
+                            for idx, (p, _, trans) in enumerate(items):
+                                v_new = v_stack[idx].transpose(0, 1) if trans else v_stack[idx]
+                                self.state[p]["normuon_v"].copy_(v_new)
                         for idx, (p, _, trans) in enumerate(items):
                             direction = D_stack[idx].transpose(0, 1) if trans else D_stack[idx]
                             all_update_params.append(p)
                             all_update_dirs.append(direction)
 
-                    # Fused multi-tensor weight decay + update (2 kernels instead of 126, ZERO .item() stalls!)
+                    # Fused multi-tensor weight decay + update (ZERO .item() stalls!)
                     if wd > 0.0:
-                        torch._foreach_mul_(all_update_params, 1.0 - lr * wd)
+                        if cautious_wd:
+                            for p, d in zip(all_update_params, all_update_dirs):
+                                mask = (d * p >= 0).to(p.dtype)
+                                p.addcmul_(p, mask, value=-lr * wd)
+                        else:
+                            torch._foreach_mul_(all_update_params, 1.0 - lr * wd)
                     torch._foreach_add_(all_update_params, all_update_dirs, alpha=-lr)
                     if track_stats:
                         for d in all_update_dirs:
@@ -834,8 +886,21 @@ class SVDTextOptimizer(Optimizer):
                             cheb_dtype=group.get("cheb_dtype", None),
                             rms_normalize=group["rms_normalize"],
                         )
+                        if normuon_beta2 > 0.0:
+                            M_p, N_p = p.shape
+                            red_dim = -1 if M_p >= N_p else -2
+                            if "normuon_v" not in state:
+                                v_shape = (M_p, 1) if M_p >= N_p else (1, N_p)
+                                state["normuon_v"] = torch.zeros(v_shape, device=p.device, dtype=torch.float32)
+                            direction = _apply_normuon_batched_(
+                                direction.unsqueeze(0), state["normuon_v"].unsqueeze(0), normuon_beta2, red_dim
+                            ).squeeze(0)
                         if wd > 0.0:
-                            p.mul_(1.0 - lr * wd)
+                            if cautious_wd:
+                                mask = (direction * p >= 0).to(p.dtype)
+                                p.addcmul_(p, mask, value=-lr * wd)
+                            else:
+                                p.mul_(1.0 - lr * wd)
                         p.add_(direction, alpha=-lr)
                         if track_stats:
                             svd_rms_vals.append(
@@ -881,7 +946,12 @@ class SVDTextOptimizer(Optimizer):
                 torch._foreach_div_(denom, math.sqrt(bc2))
                 torch._foreach_add_(denom, eps)
                 if wd > 0.0:
-                    torch._foreach_mul_(a_params, 1.0 - lr * wd)
+                    if cautious_wd:
+                        for p, ea in zip(a_params, a_exp_avg):
+                            mask = (ea * p >= 0).to(p.dtype)
+                            p.addcmul_(p, mask, value=-lr * wd)
+                    else:
+                        torch._foreach_mul_(a_params, 1.0 - lr * wd)
                 torch._foreach_addcdiv_(a_params, a_exp_avg, denom, value=step_size)
 
                 if track_stats:

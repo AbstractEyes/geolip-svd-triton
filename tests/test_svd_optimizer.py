@@ -419,4 +419,182 @@ def test_polar_express_top_notch_parity():
     assert all(torch.isfinite(p).all() for p in model.parameters())
 
 
+def test_cautious_weight_decay_exact_mask():
+    """CWD applies decay strictly where (update * param >= 0) and matches batched vs unbatched."""
+    from geolip_svd_triton.optim.svd_optim import compute_spectral_direction
+
+    torch.manual_seed(77)
+    W0 = torch.randn(16, 12, dtype=torch.float32)
+    G = torch.randn(16, 12, dtype=torch.float32)
+    lr = 0.05
+    wd = 0.2
+
+    # Compute exact expected step-1 direction (momentum=0 -> update_in = G)
+    d_ref = compute_spectral_direction(G, mode="muon_ns5", ns_steps=5, compute_dtype="fp32", rms_normalize=True)
+    mask_ref = (d_ref * W0 >= 0).to(W0.dtype)
+    expected_cwd = W0 - lr * wd * (W0 * mask_ref) - lr * d_ref
+    expected_std = W0 * (1.0 - lr * wd) - lr * d_ref
+
+    for batch_shapes in (True, False):
+        p_cwd = torch.nn.Parameter(W0.clone())
+        opt_cwd = SVDTextOptimizer(
+            [dict(params=[p_cwd], lr=lr, weight_decay=wd, use_svd=True)],
+            mode="muon_ns5",
+            lr=lr,
+            weight_decay=wd,
+            momentum=0.0,
+            nesterov=False,
+            ns_steps=5,
+            compute_dtype="fp32",
+            cautious_wd=True,
+            batch_shapes=batch_shapes,
+        )
+        p_cwd.grad = G.clone()
+        opt_cwd.step()
+        assert torch.allclose(p_cwd.detach(), expected_cwd, atol=1e-6), f"CWD mismatch (batch_shapes={batch_shapes})"
+
+        p_std = torch.nn.Parameter(W0.clone())
+        opt_std = SVDTextOptimizer(
+            [dict(params=[p_std], lr=lr, weight_decay=wd, use_svd=True)],
+            mode="muon_ns5",
+            lr=lr,
+            weight_decay=wd,
+            momentum=0.0,
+            nesterov=False,
+            ns_steps=5,
+            compute_dtype="fp32",
+            cautious_wd=False,
+            batch_shapes=batch_shapes,
+        )
+        p_std.grad = G.clone()
+        opt_std.step()
+        assert torch.allclose(p_std.detach(), expected_std, atol=1e-6), f"Std WD mismatch (batch_shapes={batch_shapes})"
+        # Confirm CWD strictly differs from standard WD wherever d * W < 0
+        assert (p_cwd.detach() - p_std.detach()).abs().max().item() > 1e-4
+
+    # Verify AdamW CWD branch too
+    p_aw = torch.nn.Parameter(W0.clone())
+    opt_aw = SVDTextOptimizer(
+        [dict(params=[p_aw], lr=lr, weight_decay=wd, use_svd=False)],
+        mode="adamw",
+        lr=lr,
+        adamw_lr=lr,
+        weight_decay=wd,
+        cautious_wd=True,
+    )
+    p_aw.grad = G.clone()
+    opt_aw.step()
+    assert torch.isfinite(p_aw).all()
+
+
+def test_normuon_exact_norm_preservation_and_parity():
+    """NorMuon preserves exact Frobenius norm on every step, handles zeros, and matches batched/unbatched."""
+    from geolip_svd_triton.optim.svd_optim import _apply_normuon_batched_
+    from geolip_svd_triton.text_bench.runner import ArmSpec
+
+    torch.manual_seed(91)
+    for (B, M, N) in [(3, 16, 16), (3, 48, 16), (3, 16, 48)]:
+        red_dim = -1 if M >= N else -2
+        v_shape = (B, M, 1) if M >= N else (B, 1, N)
+        v_buf = torch.zeros(v_shape, dtype=torch.float32)
+        for step in range(4):
+            D = torch.randn((B, M, N), dtype=torch.float32)
+            if step == 0:
+                D[0].zero_()  # zero-matrix safety check
+            norm_before = D.flatten(1).norm(dim=1)
+            D_out = _apply_normuon_batched_(D, v_buf, beta2=0.95, red_dim=red_dim)
+            assert torch.isfinite(D_out).all()
+            norm_after = D_out.flatten(1).norm(dim=1)
+            assert torch.allclose(norm_after, norm_before, atol=1e-5, rtol=1e-5), (
+                f"NorMuon norm drift shape={(B,M,N)} step={step}: {norm_before} vs {norm_after}"
+            )
+
+    # Full TextLM parity: NorMuon batched vs unbatched over 3 steps (exact axis & transpose parity)
+    m_batched = build_text_lm("tiny_cpu", seed=55, max_seq_len=32)
+    m_single = build_text_lm("tiny_cpu", seed=55, max_seq_len=32)
+    opt_b = SVDTextOptimizer.from_model(
+        m_batched,
+        mode="muon_ns5",
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.08,
+        ns_steps=8,
+        cautious_wd=False,
+        normuon_beta2=0.95,
+        compute_dtype="fp32",
+        batch_shapes=True,
+    )
+    opt_s = SVDTextOptimizer.from_model(
+        m_single,
+        mode="muon_ns5",
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.08,
+        ns_steps=8,
+        cautious_wd=False,
+        normuon_beta2=0.95,
+        compute_dtype="fp32",
+        batch_shapes=False,
+    )
+    torch.manual_seed(1234)
+    for _ in range(3):
+        x = torch.randint(0, 256, (2, 16))
+        y = torch.randint(0, 256, (2, 16))
+        for m, opt in ((m_batched, opt_b), (m_single, opt_s)):
+            opt.zero_grad(set_to_none=True)
+            _, loss = m(x, targets=y)
+            loss.backward()
+            opt.step()
+
+    for (n1, p1), (n2, p2) in zip(m_batched.named_parameters(), m_single.named_parameters()):
+        assert n1 == n2
+        assert torch.allclose(p1.detach(), p2.detach(), atol=1e-5, rtol=1e-5), (
+            f"NorMuon batched vs unbatched mismatch on {n1}: max_diff={(p1 - p2).abs().max().item():.3e}"
+        )
+
+    # Checkpoint state_dict round-trip
+    sd = opt_b.state_dict()
+    assert any("normuon_v" in st for st in sd["state"].values())
+    opt_b.load_state_dict(sd)
+
+    # Combined NorMuon + CWD multi-step stability + ArmSpec plumbing check
+    m_combo = build_text_lm("tiny_cpu", seed=56, max_seq_len=32)
+    opt_combo = SVDTextOptimizer.from_model(
+        m_combo,
+        mode="muon_ns5",
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.08,
+        ns_steps=8,
+        cautious_wd=True,
+        normuon_beta2=0.95,
+        compute_dtype="fp32",
+    )
+    for _ in range(3):
+        x = torch.randint(0, 256, (2, 16))
+        y = torch.randint(0, 256, (2, 16))
+        opt_combo.zero_grad(set_to_none=True)
+        _, loss = m_combo(x, targets=y)
+        loss.backward()
+        opt_combo.step()
+    assert all(torch.isfinite(p).all() for p in m_combo.parameters())
+
+    spec = ArmSpec(name="test_normuon_cwd", mode="muon_ns5", matrix_wd=0.08, ns_steps=8, cautious_wd=True, normuon_beta2=0.95)
+    kw = spec.optim_kwargs()
+    assert kw["cautious_wd"] is True and kw["normuon_beta2"] == 0.95
+
+
+def test_xl_320m_preset_config():
+    """Verify xl_320m preset parameter count without allocating huge tensors."""
+    from geolip_svd_triton.text_bench.model import get_lm_config
+
+    cfg = get_lm_config("xl_320m")
+    assert cfg.d_model == 1280 and cfg.n_layers == 16 and cfg.n_heads == 20 and cfg.d_ff == 3520
+    # Exact analytical param count: 16 * (4*d^2 + 3*d*d_ff) + norms + emb + lm_head
+    d, l, f = cfg.d_model, cfg.n_layers, cfg.d_ff
+    n_2d = l * (4 * d * d + 3 * d * f)
+    assert 320_000_000 < n_2d < 325_000_000
+
+
+
 
