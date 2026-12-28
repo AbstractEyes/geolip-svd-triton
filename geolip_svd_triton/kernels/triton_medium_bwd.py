@@ -148,6 +148,7 @@ try:
         GAP_EPS: tl.constexpr,
         RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         """Single-kernel IEEE-FP32 factored sum-difference thin-SVD backward for tall (B, M, N), N in 2..64."""
         bid = tl.program_id(0).to(tl.int64)
@@ -181,14 +182,22 @@ try:
 
         # Pass 1 runs with S/Vt/dS/dVt HBM loads overlapped, BEFORE materializing 2x (BLOCK_N x BLOCK_N) r_diff/r_sum tiles!
         if HAS_DU:
-            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
+            if SINGLE_PASS:
+                sp_m = tl.arange(0, BLOCK_M)
+                sp_mask = (sp_m[:, None] < M) & n_mask[None, :]
+                sp_idx = base_mn + sp_m[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_sp = tl.load(U_ptr + sp_idx, mask=sp_mask, other=0.0).to(tl.float32)
+                dU_sp = tl.load(dU_ptr + sp_idx, mask=sp_mask, other=0.0).to(tl.float32)
+                C_U = tl.dot(tl.trans(U_sp), dU_sp, input_precision="ieee")
+            else:
+                C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float32)
+                for m0 in range(0, M, BLOCK_M):
+                    m_offs = m0 + tl.arange(0, BLOCK_M)
+                    mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                    mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                    U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                    dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                    C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U, input_precision="ieee")
             A_skew = C_U - tl.trans(C_U)
         else:
             A_skew = zero_2d
@@ -243,15 +252,20 @@ try:
             M_eff = K - C_U * inv_s[None, :]
             W = tl.dot(M_eff, Vt, input_precision="ieee")
             Z = inv_s[:, None] * Vt
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
-                dA_t = tl.dot(U_t, W, input_precision="ieee")
-                dA_t = tl.dot(dU_t, Z, acc=dA_t, input_precision="ieee")
-                tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
+            if SINGLE_PASS:
+                dA_sp = tl.dot(U_sp, W, input_precision="ieee")
+                dA_sp = tl.dot(dU_sp, Z, acc=dA_sp, input_precision="ieee")
+                tl.store(dA_ptr + sp_idx, dA_sp.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            else:
+                for m0 in range(0, M, BLOCK_M):
+                    m_offs = m0 + tl.arange(0, BLOCK_M)
+                    mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                    mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                    U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                    dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float32)
+                    dA_t = tl.dot(U_t, W, input_precision="ieee")
+                    dA_t = tl.dot(dU_t, Z, acc=dA_t, input_precision="ieee")
+                    tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt, input_precision="ieee")
             for m0 in range(0, M, BLOCK_M):
@@ -505,6 +519,7 @@ try:
         RTOL: tl.constexpr,
         S_MIN: tl.constexpr,
         USE_FAST_RCP: tl.constexpr = True,
+        SINGLE_PASS: tl.constexpr = False,
     ):
         """Single-kernel IEEE-FP64 DMMA factored sum-difference thin-SVD backward for tall (B, M, N), N in 2..32."""
         bid = tl.program_id(0).to(tl.int64)
@@ -538,14 +553,22 @@ try:
 
         # Pass 1 runs with S/Vt/dS/dVt HBM loads overlapped, BEFORE materializing 2x (BLOCK_N x BLOCK_N) r_diff/r_sum tiles!
         if HAS_DU:
-            C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
+            if SINGLE_PASS:
+                sp_m = tl.arange(0, BLOCK_M)
+                sp_mask = (sp_m[:, None] < M) & n_mask[None, :]
+                sp_idx = base_mn + sp_m[:, None].to(tl.int64) * N + n_offs[None, :]
+                U_sp = tl.load(U_ptr + sp_idx, mask=sp_mask, other=0.0).to(tl.float64)
+                dU_sp = tl.load(dU_ptr + sp_idx, mask=sp_mask, other=0.0).to(tl.float64)
+                C_U = tl.dot(tl.trans(U_sp), dU_sp)
+            else:
+                C_U = tl.zeros([BLOCK_N, BLOCK_N], dtype=tl.float64)
+                for m0 in range(0, M, BLOCK_M):
+                    m_offs = m0 + tl.arange(0, BLOCK_M)
+                    mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                    mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                    U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                    dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                    C_U = tl.dot(tl.trans(U_t), dU_t, acc=C_U)
             A_skew = C_U - tl.trans(C_U)
         else:
             A_skew = zero_2d
@@ -614,15 +637,20 @@ try:
             M_eff = K - C_U * inv_s[None, :]
             W = tl.dot(M_eff, Vt)
             Z = inv_s[:, None] * Vt
-            for m0 in range(0, M, BLOCK_M):
-                m_offs = m0 + tl.arange(0, BLOCK_M)
-                mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
-                mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
-                U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
-                dA_t = tl.dot(U_t, W)
-                dA_t = tl.dot(dU_t, Z, acc=dA_t)
-                tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
+            if SINGLE_PASS:
+                dA_sp = tl.dot(U_sp, W)
+                dA_sp = tl.dot(dU_sp, Z, acc=dA_sp)
+                tl.store(dA_ptr + sp_idx, dA_sp.to(dA_ptr.dtype.element_ty), mask=sp_mask)
+            else:
+                for m0 in range(0, M, BLOCK_M):
+                    m_offs = m0 + tl.arange(0, BLOCK_M)
+                    mn_mask = (m_offs[:, None] < M) & n_mask[None, :]
+                    mn_idx = base_mn + m_offs[:, None].to(tl.int64) * N + n_offs[None, :]
+                    U_t = tl.load(U_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                    dU_t = tl.load(dU_ptr + mn_idx, mask=mn_mask, other=0.0).to(tl.float64)
+                    dA_t = tl.dot(U_t, W)
+                    dA_t = tl.dot(dU_t, Z, acc=dA_t)
+                    tl.store(dA_ptr + mn_idx, dA_t.to(dA_ptr.dtype.element_ty), mask=mn_mask)
         else:
             W = tl.dot(K, Vt)
             for m0 in range(0, M, BLOCK_M):
@@ -777,6 +805,7 @@ def triton_medium_svd_bwd(
     block_m_override: Optional[int] = None,
     num_stages: Optional[int] = None,
     use_fast_rcp: Optional[bool] = None,
+    single_pass: Optional[bool] = None,
 ) -> Tensor:
     """Fused Triton thin-SVD backward for tall (B, M, N), N in 2..64 (factored sum-difference VJP)."""
     global _FP64_TILED_DOT_OK
@@ -791,7 +820,8 @@ def triton_medium_svd_bwd(
     has_du = dU is not None
     has_ds = dS is not None
     has_dvh = dVh is not None
-    stage_kw = {"num_stages": int(num_stages)} if num_stages is not None else {}
+    is_sp = bool(single_pass) and has_du and (M <= 256)
+    stage_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 1} if is_sp else {})
 
     # Path 1A: Single-kernel 2D-tiled IEEE-FP32 SVD backward (N <= 64, 0 intermediate allocations!)
     if compute_dtype == torch.float32 and N <= 64:
@@ -803,7 +833,11 @@ def triton_medium_svd_bwd(
         dVh_c = dVh.contiguous() if has_dvh else Vh_c
         dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
         block_n = max(16, triton.next_power_of_2(N))
-        eff_block_m = (32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override)
+        eff_block_m = (
+            max(16, triton.next_power_of_2(M))
+            if is_sp
+            else ((32 if block_n >= 64 else (64 if block_m >= 64 else 32)) if block_m_override is None else int(block_m_override))
+        )
         n_warps = (8 if block_n >= 64 else (4 if block_n >= 32 else 2)) if num_warps is None else int(num_warps)
         _tiled_svd_bwd_fp32_kernel[(B,)](
             U_c,
@@ -823,6 +857,7 @@ def triton_medium_svd_bwd(
             GAP_EPS=eff_gap,
             RTOL=default_rtol,
             S_MIN=s_abs_min,
+            SINGLE_PASS=is_sp,
             num_warps=n_warps,
             **stage_kw,
         )
@@ -839,7 +874,11 @@ def triton_medium_svd_bwd(
             dVh_c = dVh.contiguous() if has_dvh else Vh_c
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
-            eff_block_m = (64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override)
+            eff_block_m = (
+                max(16, triton.next_power_of_2(M))
+                if is_sp
+                else ((64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override))
+            )
             n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
             fast_rcp = True if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_svd_bwd_fp64_kernel[(B,)](
@@ -861,12 +900,15 @@ def triton_medium_svd_bwd(
                 RTOL=default_rtol,
                 S_MIN=s_abs_min,
                 USE_FAST_RCP=fast_rcp,
+                SINGLE_PASS=is_sp,
                 num_warps=n_warps,
                 **stage_kw,
             )
             _FP64_TILED_DOT_OK = True
             return dA
         except Exception:
+            if is_sp:
+                raise
             _FP64_TILED_DOT_OK = False
 
     # Path 2: Fused N x N coupling kernel + cuBLAS GEMMs + baddbmm (fp64 N=33..64 or fallback)

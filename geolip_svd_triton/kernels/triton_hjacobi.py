@@ -3341,8 +3341,8 @@ def triton_hjacobi8_svd_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
-        # Wave 47 same-clock proof: num_stages=3 wins -9.9us (-8.9%, 0.1011 vs 0.1110ms) on Depth8_D8 fp32!
-        st32 = 3 if num_stages is None else int(num_stages)
+        # Wave 48 boost-locked CUDAGraph proof: num_stages=2 (96.5us) beats num_stages=3 (98.6us) by -2.1us on Depth8_D8 fp32!
+        st32 = 2 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_svd_fp32_kernel[(B,)](
                 A, U, S, Vh, M, N, sab, sam, san,
@@ -3407,7 +3407,7 @@ def triton_hjacobi8_polar_fwd(
     if compute_dtype == torch.float32:
         sw = 9 if max_sweeps is None else int(max_sweeps)
         bm = 32 if M >= 32 else 16
-        st32 = 3 if num_stages is None else int(num_stages)
+        st32 = 2 if num_stages is None else int(num_stages)
         try:
             _hjacobi8_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,

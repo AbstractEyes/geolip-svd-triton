@@ -875,21 +875,21 @@ def run_svae_integration_benchmark(
                     nw_def = 2 if B <= 1024 else 1
                     if dt_name == "fp64":
                         try:
-                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=2)
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, use_ruti=True)
                             if res_p1 is not None:
                                 Up1, Sp1, Vhp1 = res_p1
                                 p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=2),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, use_ruti=True),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                         except Exception:
                             t_probe1 = -1.0
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=1) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=2) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=1),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=nw_def, num_stages=2),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -1130,6 +1130,31 @@ def run_svae_integration_benchmark(
                         )
                     except Exception:
                         row_t["bm32_nw4_exactdiv_ms"] = -1.0
+                # Wave 49 structural probe: SINGLE_PASS (load U & dU once for M<=256, zero Pass-2 HBM read!)
+                dA_ref_sp = triton_medium_svd_bwd(U_t, S_t, Vh_t, dU_t, dS_t, dVh_t, compute_dtype=torch_dt)
+                ref_sp_denom = max(float(dA_ref_sp.double().abs().max().item()), 1e-30)
+                sp_w_list = (2, 4, 8) if (dt_name == "fp32" and D_t <= 16) else (4, 8)
+                for sp_nw in sp_w_list:
+                    sp_key = f"sp_nw{sp_nw}_ms"
+                    try:
+                        dA_sp = triton_medium_svd_bwd(
+                            U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                            compute_dtype=torch_dt, num_warps=sp_nw, single_pass=True,
+                        )
+                        if "sp_err" not in row_t:
+                            row_t["sp_err"] = float(
+                                (dA_sp.double() - dA_ref_sp.double()).abs().max().item() / ref_sp_denom
+                            )
+                        row_t[sp_key] = _sync_time(
+                            lambda nwv=sp_nw: triton_medium_svd_bwd(
+                                U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
+                                compute_dtype=torch_dt, num_warps=nwv, single_pass=True,
+                            ),
+                            warmup=warmup,
+                            iters=iters,
+                        )
+                    except Exception:
+                        row_t[sp_key] = -1.0
                 bwd_tune_rows.append(row_t)
                 cleanup_gpu(synchronize=True)
 
