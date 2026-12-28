@@ -534,6 +534,43 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "151_wikitext103_large150m_2000s_v25_canonical_baselines_adamw_and_muon_ns5",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 2000,
+        "warmup_steps": 100,
+        "eval_interval": 250,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "adamw_lr0006_2000s_s42",
+            "mode": "adamw",
+            "lr": 0.0006,
+            "adamw_lr": 0.0006,
+            "seed": 42
+          },
+          {
+            "name": "muon_ns5_bf16_lr0030_2000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "ns_steps": 5,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
