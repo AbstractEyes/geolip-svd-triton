@@ -796,6 +796,13 @@ def run_svae_integration_benchmark(
                     U, S, Vh = batched_svd(x, method=h_meth, compute_dtype=dt_name, bwd_method="auto")
                     ((U * dU_mask).sum() + (S * dS_mask).sum()).backward()
 
+                # Boost-lock GPU SM clocks before per-regime timing so nw1/nw2/p1/p2 probes compare strictly same-clock
+                _bw = torch.ones((1024, 1024), device=device, dtype=torch.float32)
+                for _ in range(4):
+                    _bw = torch.mm(_bw, _bw)
+                torch.cuda.synchronize()
+                del _bw
+
                 t_auto_fb = _sync_time(_auto_fb, warmup=warmup, iters=iters)
                 t_hj_fb = _sync_time(_hj_fb, warmup=warmup, iters=iters)
                 t_nw1 = _sync_time(lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=1), warmup=warmup, iters=iters) if D <= 16 else 0.0

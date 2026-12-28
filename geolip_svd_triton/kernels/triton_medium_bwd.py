@@ -730,8 +730,8 @@ def triton_medium_polar_bwd(
             dA = torch.empty((B, M, N), dtype=U.dtype, device=U.device)
             block_n = max(16, triton.next_power_of_2(N))
             eff_block_m = (64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override)
-            # Wave 48/49 2-for-2 proof: nw=4 beats nw=1 on Depth8_D8 fp64 (-1.2..-2.1us); exactdiv beats fast_rcp at N>16 (-1.1..-13.6us on D32)!
-            n_warps = (1 if N < 8 else 4) if num_warps is None else int(num_warps)
+            # Wave 50 CUDAGraph proof: nw=1 wins on Depth8_D8 fp64 (191.9 vs 194.1us); exactdiv (fast_rcp=N<=16) wins on Depth32_D32 fp64 (1.2248ms 601.8x)!
+            n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
             fast_rcp = (N <= 16) if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_polar_bwd_fp64_kernel[(B,)](
                 U_c,
@@ -879,7 +879,7 @@ def triton_medium_svd_bwd(
                 if is_sp
                 else ((64 if (B > 1024 and N <= 16) else 32) if block_m_override is None else int(block_m_override))
             )
-            n_warps = (1 if N < 8 else 4) if num_warps is None else int(num_warps)
+            n_warps = (1 if N <= 8 else 4) if num_warps is None else int(num_warps)
             fast_rcp = (N <= 16) if use_fast_rcp is None else bool(use_fast_rcp)
             _tiled_svd_bwd_fp64_kernel[(B,)](
                 U_c,

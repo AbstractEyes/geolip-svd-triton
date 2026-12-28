@@ -3212,8 +3212,8 @@ def triton_hjacobi4_svd_fwd(
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
 
     nw = 1 if num_warps is None else int(num_warps)
-    # Wave 48/49 2-for-2 proof: bm=64 (SINGLE_PASS=True for M=48<=64) wins -4.7..-6.1us on Freckles_D4 fp32!
-    default_bm = 16 if M <= 16 else (64 if (compute_dtype == torch.float32 and M <= 64) else 32)
+    # Wave 50 boost-locked CUDAGraph proof: bm=32 beats bm=64 SINGLE_PASS by -2.9us on Freckles_D4 fp32 (58.2 vs 61.1us)!
+    default_bm = 16 if M <= 16 else 32
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
     if compute_dtype == torch.float32:
@@ -3272,7 +3272,7 @@ def triton_hjacobi4_polar_fwd(
     Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
     nw = 1 if num_warps is None else int(num_warps)
-    default_bm = 16 if M <= 16 else (64 if (compute_dtype == torch.float32 and M <= 64) else 32)
+    default_bm = 16 if M <= 16 else 32
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
 
@@ -3635,9 +3635,9 @@ def triton_hjacobi32_svd_fwd(
     if compute_dtype == torch.float32:
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
-        bm32 = 32 if block_m_override is None else int(block_m_override)
-        # Wave 47 same-clock proof: num_stages=1 wins -15.0us (-2.6%, 0.5623 vs 0.5773ms) on Depth32_D32 fp32 while N<=24 prefers s=2!
-        st32 = (1 if N > 24 else 2) if num_stages is None else int(num_stages)
+        # Wave 50 proof: N<=24 (CV_cliff_D24 fp32) wins -7.6us with bm=64, s=1 (0.4392 vs 0.4468ms); N>24 (D32) prefers bm=32, s=1!
+        bm32 = (64 if N <= 24 else 32) if block_m_override is None else int(block_m_override)
+        st32 = 1 if num_stages is None else int(num_stages)
         ufast32 = False if use_fast_rsqrt is None else bool(use_fast_rsqrt)
         try:
             _hjacobi32_svd_fp32_kernel[(B,)](
@@ -3707,11 +3707,12 @@ def triton_hjacobi32_polar_fwd(
     if compute_dtype == torch.float32:
         nw = 2 if num_warps is None else int(num_warps)
         sw = 12 if max_sweeps is None else int(max_sweeps)
-        st32 = (1 if N > 24 else 2) if num_stages is None else int(num_stages)
+        bm32 = 64 if N <= 24 else 32
+        st32 = 1 if num_stages is None else int(num_stages)
         try:
             _hjacobi32_polar_fp32_kernel[(B,)](
                 A, Q, M, N, sab, sam, san,
-                BLOCK_M=32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
+                BLOCK_M=bm32, MAX_SWEEPS=sw, S_MIN=s_min, USE_GF=ugf, SPEC_1PASS=sp1, num_warps=nw, num_stages=st32,
             )
             if is_default:
                 _HJ32_OK[torch.float32] = True
