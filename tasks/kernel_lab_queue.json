@@ -1114,6 +1114,52 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "165_wikitext103_xl320m_2000s_65Mtok_normuon_ns8_wd008_vs_normuon_ns5",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 140000000,
+        "max_val_bytes": 2000000,
+        "preset": "xl_320m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 2000,
+        "warmup_steps": 100,
+        "eval_interval": 250,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "xl320m_normuon_ns8_bf16_lr0030_wd008_b295_2000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.08,
+            "cautious_wd": false,
+            "normuon_beta2": 0.95,
+            "ns_steps": 8,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 42
+          },
+          {
+            "name": "xl320m_normuon_ns5_bf16_lr0030_wd001_b295_2000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.01,
+            "cautious_wd": false,
+            "normuon_beta2": 0.95,
+            "ns_steps": 5,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
