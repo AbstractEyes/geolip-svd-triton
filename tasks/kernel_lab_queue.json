@@ -862,6 +862,48 @@
         "bench_batch_size": 32,
         "parity_speed_only": true
       }
+    },
+    {
+      "task_id": "159_wikitext103_large150m_2000s_v29_lawe_wd008_s43_and_wd015_s42",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 64000000,
+        "max_val_bytes": 2000000,
+        "preset": "large_150m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 2000,
+        "warmup_steps": 100,
+        "eval_interval": 250,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "muon_ns8_bf16_lr0030_wd008_2000s_s43",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.08,
+            "ns_steps": 8,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 43
+          },
+          {
+            "name": "muon_ns8_bf16_lr0030_wd015_2000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.15,
+            "ns_steps": 8,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
