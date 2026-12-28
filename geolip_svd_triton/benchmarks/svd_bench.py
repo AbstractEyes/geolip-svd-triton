@@ -808,21 +808,21 @@ def run_svae_integration_benchmark(
                 if D == 4:
                     if dt_name == "fp64":
                         try:
-                            res_p1 = h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=3)
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, block_m_override=64)
                             if res_p1 is not None:
                                 Up1, Sp1, Vhp1 = res_p1
                                 p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=3),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                         except Exception:
                             t_probe1 = -1.0
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=1) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, block_m_override=64, use_fast_rsqrt=3) is not None:
                                 t_probe2 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, use_fast_rsqrt=1),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64, use_fast_rsqrt=3),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -830,9 +830,9 @@ def run_svae_integration_benchmark(
                             t_probe2 = -1.0
                     else:
                         try:
-                            if h_fn(A0, compute_dtype=torch_dt, block_m_override=64) is not None:
+                            if h_fn(A0, compute_dtype=torch_dt, block_m_override=32) is not None:
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=64),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, block_m_override=32),
                                     warmup=warmup,
                                     iters=iters,
                                 )
@@ -927,32 +927,42 @@ def run_svae_integration_benchmark(
                 elif D >= 24:
                     try:
                         if dt_name == "fp64":
-                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64)
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=1)
                             if res_p1 is not None:
                                 Up1, Sp1, Vhp1 = res_p1
                                 p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=1),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                         else:
-                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=1) is not None:
+                            res_p1 = h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=1)
+                            if res_p1 is not None:
+                                Up1, Sp1, Vhp1 = res_p1
+                                p1_rec_err = float((torch.bmm(Up1.double() * Sp1.double().unsqueeze(1), Vhp1.double()) - A0.double()).abs().max().item())
                                 t_probe1 = _sync_time(
-                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=1),
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=1),
                                     warmup=warmup,
                                     iters=iters,
                                 )
                     except Exception:
                         t_probe1 = -1.0
                     try:
-                        st_alt = 2 if D == 24 else 1
-                        if dt_name == "fp64" and h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=st_alt) is not None:
-                            t_probe2 = _sync_time(
-                                lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, num_stages=st_alt),
-                                warmup=warmup,
-                                iters=iters,
-                            )
+                        if dt_name == "fp64":
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=32, num_stages=2) is not None:
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=32, num_stages=2),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
+                        else:
+                            if h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=2) is not None:
+                                t_probe2 = _sync_time(
+                                    lambda: h_fn(A0, compute_dtype=torch_dt, num_warps=2, block_m_override=64, num_stages=2),
+                                    warmup=warmup,
+                                    iters=iters,
+                                )
                     except Exception:
                         t_probe2 = -1.0
                 hjacobi_rows.append({
@@ -1130,31 +1140,20 @@ def run_svae_integration_benchmark(
                         )
                     except Exception:
                         row_t["bm32_nw4_exactdiv_ms"] = -1.0
-                # Wave 49 structural probe: SINGLE_PASS (load U & dU once for M<=256, zero Pass-2 HBM read!)
-                dA_ref_sp = triton_medium_svd_bwd(U_t, S_t, Vh_t, dU_t, dS_t, dVh_t, compute_dtype=torch_dt)
-                ref_sp_denom = max(float(dA_ref_sp.double().abs().max().item()), 1e-30)
-                sp_w_list = (2, 4, 8) if (dt_name == "fp32" and D_t <= 16) else (4, 8)
-                for sp_nw in sp_w_list:
-                    sp_key = f"sp_nw{sp_nw}_ms"
-                    try:
-                        dA_sp = triton_medium_svd_bwd(
+                # Wave 50 probe: num_stages=1 on tiled medium_bwd (tests reduced SMEM staging for higher CTA occupancy)
+                try:
+                    bm_s1 = 64 if (dt_name == "fp32" or (B_t > 1024 and D_t <= 16)) else 32
+                    nw_s1 = (4 if D_t >= 32 else 2) if dt_name == "fp32" else 4
+                    row_t["def_s1_ms"] = _sync_time(
+                        lambda bmv=bm_s1, nwv=nw_s1: triton_medium_svd_bwd(
                             U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
-                            compute_dtype=torch_dt, num_warps=sp_nw, single_pass=True,
-                        )
-                        if "sp_err" not in row_t:
-                            row_t["sp_err"] = float(
-                                (dA_sp.double() - dA_ref_sp.double()).abs().max().item() / ref_sp_denom
-                            )
-                        row_t[sp_key] = _sync_time(
-                            lambda nwv=sp_nw: triton_medium_svd_bwd(
-                                U_t, S_t, Vh_t, dU_t, dS_t, dVh_t,
-                                compute_dtype=torch_dt, num_warps=nwv, single_pass=True,
-                            ),
-                            warmup=warmup,
-                            iters=iters,
-                        )
-                    except Exception:
-                        row_t[sp_key] = -1.0
+                            compute_dtype=torch_dt, num_warps=nwv, block_m_override=bmv, num_stages=1,
+                        ),
+                        warmup=warmup,
+                        iters=iters,
+                    )
+                except Exception:
+                    row_t["def_s1_ms"] = -1.0
                 bwd_tune_rows.append(row_t)
                 cleanup_gpu(synchronize=True)
 

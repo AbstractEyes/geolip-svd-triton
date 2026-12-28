@@ -3212,7 +3212,8 @@ def triton_hjacobi4_svd_fwd(
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
 
     nw = 1 if num_warps is None else int(num_warps)
-    default_bm = 16 if M <= 16 else 32
+    # Wave 48/49 2-for-2 proof: bm=64 (SINGLE_PASS=True for M=48<=64) wins -4.7..-6.1us on Freckles_D4 fp32!
+    default_bm = 16 if M <= 16 else (64 if (compute_dtype == torch.float32 and M <= 64) else 32)
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
     if compute_dtype == torch.float32:
@@ -3271,7 +3272,7 @@ def triton_hjacobi4_polar_fwd(
     Q = torch.empty((B, M, N), device=A.device, dtype=A.dtype)
     sab, sam, san = A.stride(0), A.stride(1), A.stride(2)
     nw = 1 if num_warps is None else int(num_warps)
-    default_bm = 16 if M <= 16 else 32
+    default_bm = 16 if M <= 16 else (64 if (compute_dtype == torch.float32 and M <= 64) else 32)
     bm = default_bm if block_m_override is None else int(block_m_override)
     sp = bool(M <= bm)
 
@@ -3659,8 +3660,8 @@ def triton_hjacobi32_svd_fwd(
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
     # Wave 46/47 proof: 0-NR (mode 3) wins -108.0us on D24 (1.0922ms!) & -41.8us on D32 (1.2328ms!) at 4.11e-15..5.00e-15!
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    # Wave 44 same-clock proof: num_stages=2 wins -22.7us on Depth32_D32 fp64 (N=32) while N<=24 prefers default!
-    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
+    # Wave 49 same-clock proof: with bm=64 (16KB/stage), num_stages=1 restores CTA occupancy and wins -25.8us on Depth32_D32 fp64 (1.0281 -> 1.0023ms)!
+    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 1} if N > 24 else {})
     try:
         _hjacobi32_svd_fp64_kernel[(B,)](
             A, U, S, Vh, M, N, sab, sam, san,
@@ -3726,7 +3727,7 @@ def triton_hjacobi32_polar_fwd(
     bm64 = 64 if N > 24 else 32
     uruti = (nw >= 2) if use_ruti is None else bool(use_ruti)
     ufast = 3 if use_fast_rsqrt is None else int(use_fast_rsqrt)
-    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 2} if N > 24 else {})
+    st64_kw = {"num_stages": int(num_stages)} if num_stages is not None else ({"num_stages": 1} if N > 24 else {})
     try:
         _hjacobi32_polar_fp64_kernel[(B,)](
             A, Q, M, N, sab, sam, san,
