@@ -71,6 +71,8 @@ def prepare_byte_dataset(
       - Path to any local UTF-8 `.txt` file (95% train / 5% val split)
     """
     safe_tag = os.path.basename(dataset_name).replace(".", "_").replace("/", "_")
+    if max_train_bytes is not None and max_train_bytes > 64_000_000:
+        safe_tag = f"{safe_tag}_{max_train_bytes // 1_000_000}mb"
     ds_dir = os.path.join(cache_dir, f"bytes_{safe_tag}")
     os.makedirs(ds_dir, exist_ok=True)
     train_bin = os.path.join(ds_dir, "train.bin")
