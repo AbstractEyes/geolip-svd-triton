@@ -93,7 +93,8 @@ class OrthogonalConv2d(nn.Module):
 
     Auto-dispatches by flattened width K = min(C_out, (C_in // groups) * kH * kW):
       - K <= 32 (grouped 3x3, 1x1 bottlenecks, spectral stems): fused singularity-free Triton polar F+B
-      - K > 32  (wide dense 3x3 convs): differentiable Newton-Schulz NS_8 polar factor (Tensor-Core speed)
+      - K > 32  (wide dense convs): exact differentiable polar (pass svd_method="ns" for polynomial NS;
+        for wide dense 3x3 convs in training, optimizing standard nn.Conv2d with NorMuonNS8 is faster)
     Caches orthogonalized weights during eval() and clears cache on train().
     """
 
@@ -142,11 +143,10 @@ class OrthogonalConv2d(nn.Module):
         if not self.training and self._eval_cache is not None and self._eval_cache.device == self.weight.device:
             return self._eval_cache
         w2 = self.weight.reshape(self.out_channels, -1)
-        k_min = min(w2.shape[0], w2.shape[1])
-        if k_min <= 32 or self.svd_method != "auto":
-            q2 = polar(w2, method=self.svd_method, compute_dtype=self.compute_dtype)
-        else:
+        if self.svd_method == "ns":
             q2 = _ns_polar_differentiable(w2, steps=self.ns_steps)
+        else:
+            q2 = polar(w2, method=self.svd_method, compute_dtype=self.compute_dtype)
         w_orth = q2.reshape_as(self.weight)
         if not self.training:
             self._eval_cache = w_orth.detach()

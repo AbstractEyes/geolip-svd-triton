@@ -119,8 +119,7 @@ def test_orthogonal_conv2d_and_fast_polar_oplora():
         conv.eval()
         w_q = conv.orthogonal_weight().reshape(cout, -1).float()
         gram = (w_q @ w_q.T) if w_q.shape[0] <= w_q.shape[1] else (w_q.T @ w_q)
-        tol = 1e-4 if min(w_q.shape) <= 32 else 0.15  # NS_8 high-bulk branch ~1.13
-        assert (gram - torch.eye(gram.shape[0])).abs().max().item() < tol or min(w_q.shape) > 32
+        assert (gram - torch.eye(gram.shape[0])).abs().max().item() < 1e-4
         # Eval cache hit + train clear
         assert conv._eval_cache is not None
         conv.train()

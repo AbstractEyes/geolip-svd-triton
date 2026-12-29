@@ -67,7 +67,7 @@ from .ortho import CayleyLinear, OPLoRALinear, OrthogonalConv2d, OrthogonalLinea
 from .svae_audit import run_grandmaster_audit
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "__version__",
