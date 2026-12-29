@@ -231,6 +231,54 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "176_wikitext103_xl320m_4000s_131Mtok_ultimate_triple_stack_b299_and_adamw",
+      "type": "text_sweep",
+      "params": {
+        "dataset_name": "wikitext103",
+        "max_train_bytes": 140000000,
+        "max_val_bytes": 2000000,
+        "preset": "xl_320m",
+        "seq_len": 512,
+        "micro_batch_size": 8,
+        "grad_accum_steps": 8,
+        "steps": 4000,
+        "warmup_steps": 200,
+        "eval_interval": 500,
+        "eval_batches": 16,
+        "calibrate_parity": false,
+        "arms": [
+          {
+            "name": "xl320m_triton_samuon16_nm_normuon_ns8_bf16_lr0030_wd008_b299_g20_4000s_s42",
+            "mode": "muon_ns5",
+            "lr": 0.003,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.08,
+            "cautious_wd": false,
+            "normuon_beta2": 0.99,
+            "samuon_gamma": 2.0,
+            "samuon_rank": 16,
+            "samuon_warmup_steps": 400,
+            "samuon_power_iters": 2,
+            "samuon_preserve_norm": true,
+            "ns_steps": 8,
+            "schatten8_norm": false,
+            "compute_dtype": "bf16",
+            "seed": 42
+          },
+          {
+            "name": "xl320m_adamw_bf16_lr0006_wd010_4000s_s42",
+            "mode": "adamw",
+            "lr": 0.0006,
+            "adamw_lr": 0.0006,
+            "matrix_wd": 0.1,
+            "readout_wd": 0.1,
+            "compute_dtype": "bf16",
+            "seed": 42
+          }
+        ]
+      }
     }
   ]
 }
