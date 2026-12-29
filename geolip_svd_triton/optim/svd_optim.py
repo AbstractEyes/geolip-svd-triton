@@ -53,45 +53,75 @@ VALID_MODES = (
 )
 
 
-def partition_text_model_params(
+def partition_model_params(
     model: torch.nn.Module,
+    *,
+    include_convs: bool = True,
+    min_conv_dim: int = 16,
     exclude_residual_readout: bool = False,
     extra_adamw_substrings: Tuple[str, ...] = (),
 ) -> Dict[str, List[Tuple[str, torch.nn.Parameter]]]:
-    """Split model parameters into orthogonalizable interior 2D matrices vs AdamW readout/1D groups.
+    """Universal parameter partitioner for Transformers, ViTs, DiTs, UNets, ResNets, ConvNeXt, and LoRA.
 
-    Routing rule (per audited final_layer_direction.md + F12):
-      - `matrix_2d`:     interior 2D weight matrices (Q/K/V, attention/MLP transport)
-      - `adamw_decay`:   output readout heads (`lm_head`, `head`, `classifier`, optional `out_proj`/`c_proj`)
-      - `adamw_nodecay`: embeddings (`embed`, `wte`, `wpe`), norms, biases, 1D/scalar gates, codebooks
+    Routing rules:
+      - `matrix_2d`:     Interior 2D weight matrices (Q/K/V/O, MLP/SwiGLU, `lora_A`) AND, when
+                         `include_convs=True`, interior dense Conv1d/2d/3d kernels (`C_in > 1`,
+                         not RGB/image input stems with `C_in <= 4` and kernel > 1, and
+                         `min(C_out, C_in * prod(k)) >= min_conv_dim`), which flatten cleanly to
+                         `(C_out, C_in * prod(k))` during orthogonalization.
+      - `adamw_decay`:   Output heads (`lm_head`, `head`, `classifier`, `readout`, `score`,
+                         `final_layer`, `conv_out`, `patch_out`), input stems (`patch_embed`,
+                         `patch_in`, `conv_in`, `stem`), depthwise/tiny convs, and optional
+                         residual write-backs.
+      - `adamw_nodecay`: 1D params, embeddings (`embed`, `wte`, `wpe`, `cls_token`, `time_embed`,
+                         `label_emb`), norms (`norm`, `ln`, `bn`, `gn`), biases, zero-born LoRA
+                         write-backs (`lora_b`), codebooks, anchors, and rotary tables (`wd = 0.0`).
     """
     matrix_2d: List[Tuple[str, torch.nn.Parameter]] = []
     adamw_decay: List[Tuple[str, torch.nn.Parameter]] = []
     adamw_nodecay: List[Tuple[str, torch.nn.Parameter]] = []
 
-    # 1D params (all norms, biases, scalar/vector gates, alpha_logits) automatically hit p.ndim < 2.
-    # For 2D+ tensors, keep embeddings/codebooks/anchors/rotary tables out of orthogonalized transport,
-    # while allowing 2D MLP projections like `w_gate` / `gate_proj` to stay in `matrix_2d`.
-    nodecay_2d_keys = (
-        "embed", "wte", "wpe", "tok_emb", "pos_emb",
-        "norm", "layernorm", "rmsnorm", ".ln", "ln_",
-        "bias", "codebook", "anchor", "rotary", "rope",
+    nodecay_keys = (
+        "embed", "wte", "wpe", "tok_emb", "pos_emb", "cls_token", "mask_token",
+        "time_embed", "label_emb",
+        "norm", "layernorm", "rmsnorm", "groupnorm", "batchnorm",
+        ".ln", "ln_", ".bn", "bn_", ".gn", "gn_",
+        "bias", "gamma", "layerscale", "codebook", "anchor", "rotary", "rope", "lora_b",
     )
-    readout_keys = ("lm_head", "head.", "classifier", "readout")
+    readout_or_stem_keys = (
+        "lm_head", "head.", ".head", "classifier", "readout", "score",
+        "final_layer", "final_ada", "patch_in", "patch_out",
+        "conv_in", "conv_out", "out_conv", "proj_out", "fc_out", "stem.",
+    )
     residual_out_keys = ("out_proj", "o_proj", "c_proj", "down_proj", "w_down", "w_out", "lora_b")
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         lname = name.lower()
-        if p.ndim < 2 or any(k in lname for k in nodecay_2d_keys):
+        if p.ndim < 2 or any(k in lname for k in nodecay_keys):
             adamw_nodecay.append((name, p))
-        elif any(k in lname for k in readout_keys) or any(k in lname for k in extra_adamw_substrings):
+        elif (
+            any(k in lname for k in readout_or_stem_keys)
+            or lname.endswith("head.weight")
+            or any(k in lname for k in extra_adamw_substrings)
+        ):
             adamw_decay.append((name, p))
         elif exclude_residual_readout and any(k in lname for k in residual_out_keys):
             adamw_decay.append((name, p))
         elif p.ndim == 2:
             matrix_2d.append((name, p))
+        elif include_convs and p.ndim in (3, 4, 5):
+            c_out = int(p.shape[0])
+            c_in = int(p.shape[1])
+            kernel_elems = int(p.numel() // max(1, c_out * c_in))
+            fan_in = c_in * kernel_elems
+            is_depthwise = (c_in == 1)
+            is_rgb_stem = (c_in <= 4 and kernel_elems > 1)
+            if (not is_depthwise) and (not is_rgb_stem) and c_out >= min_conv_dim and fan_in >= min_conv_dim:
+                matrix_2d.append((name, p))
+            else:
+                adamw_decay.append((name, p))
         else:
             adamw_decay.append((name, p))
 
@@ -100,6 +130,20 @@ def partition_text_model_params(
         "adamw_decay": adamw_decay,
         "adamw_nodecay": adamw_nodecay,
     }
+
+
+def partition_text_model_params(
+    model: torch.nn.Module,
+    exclude_residual_readout: bool = False,
+    extra_adamw_substrings: Tuple[str, ...] = (),
+) -> Dict[str, List[Tuple[str, torch.nn.Parameter]]]:
+    """Split text/transformer model parameters into orthogonalizable 2D matrices vs AdamW groups."""
+    return partition_model_params(
+        model,
+        include_convs=False,
+        exclude_residual_readout=exclude_residual_readout,
+        extra_adamw_substrings=extra_adamw_substrings,
+    )
 
 
 def _block_svd_polar_2d(
@@ -819,10 +863,19 @@ class SVDTextOptimizer(Optimizer):
         adamw_lr: float = 3e-4,
         matrix_wd: float = 0.01,
         readout_wd: float = 0.1,
+        include_convs: bool = False,
+        min_conv_dim: int = 16,
         exclude_residual_readout: bool = False,
+        extra_adamw_substrings: Tuple[str, ...] = (),
         **kwargs: Any,
     ) -> "SVDTextOptimizer":
-        parts = partition_text_model_params(model, exclude_residual_readout=exclude_residual_readout)
+        parts = partition_model_params(
+            model,
+            include_convs=include_convs,
+            min_conv_dim=min_conv_dim,
+            exclude_residual_readout=exclude_residual_readout,
+            extra_adamw_substrings=extra_adamw_substrings,
+        )
         use_svd_for_matrices = mode != "adamw"
         groups: List[Dict[str, Any]] = []
         if parts["matrix_2d"]:
@@ -934,9 +987,10 @@ class SVDTextOptimizer(Optimizer):
                     prefer_wide = mode in ("muon_ns5", "polar_express", "spectral_express")
                     buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[torch.nn.Parameter, Tensor, bool]]] = {}
                     for p, u_in in zip(active_params, update_ins):
-                        M, N = u_in.shape
+                        u_2d = u_in.reshape(u_in.shape[0], -1) if u_in.ndim > 2 else u_in
+                        M, N = u_2d.shape
                         trans = (M > N) if prefer_wide else (M < N)
-                        u_oriented = u_in.transpose(0, 1) if trans else u_in
+                        u_oriented = u_2d.transpose(0, 1) if trans else u_2d
                         key = (u_oriented.shape[0], u_oriented.shape[1], u_oriented.dtype, u_oriented.device)
                         buckets.setdefault(key, []).append((p, u_oriented, trans))
 
@@ -1015,7 +1069,8 @@ class SVDTextOptimizer(Optimizer):
                             for p, _, trans in items:
                                 st = self.state[p]
                                 if "normuon_v" not in st:
-                                    M_p, N_p = p.shape
+                                    M_p = int(p.shape[0])
+                                    N_p = int(p.numel() // M_p)
                                     v_shape = (M_p, 1) if M_p >= N_p else (1, N_p)
                                     st["normuon_v"] = torch.zeros(v_shape, device=p.device, dtype=torch.float32)
                                 v_buf = st["normuon_v"]
@@ -1027,6 +1082,8 @@ class SVDTextOptimizer(Optimizer):
                                 self.state[p]["normuon_v"].copy_(v_new)
                         for idx, (p, _, trans) in enumerate(items):
                             direction = D_stack[idx].transpose(0, 1) if trans else D_stack[idx]
+                            if p.ndim > 2:
+                                direction = direction.reshape_as(p)
                             all_update_params.append(p)
                             all_update_dirs.append(direction)
 
@@ -1065,9 +1122,10 @@ class SVDTextOptimizer(Optimizer):
                         buf = state["momentum_buffer"]
                         buf.mul_(mu).add_(g)
                         update_in = g.add(buf, alpha=mu) if nesterov else buf
+                        update_2d = update_in.reshape(update_in.shape[0], -1) if update_in.ndim > 2 else update_in
 
                         direction = compute_spectral_direction(
-                            update_in,
+                            update_2d,
                             mode=mode,
                             ns_steps=group["ns_steps"],
                             polar_lower_bound=group.get("polar_lower_bound", 2e-3),
@@ -1090,7 +1148,7 @@ class SVDTextOptimizer(Optimizer):
                         )
                         if abs(samuon_gamma - 1.0) > 1e-12:
                             direction = _apply_samuon_batched(
-                                update_in.unsqueeze(0),
+                                update_2d.unsqueeze(0),
                                 direction.unsqueeze(0),
                                 gamma=samuon_gamma,
                                 rank=samuon_rank,
@@ -1101,7 +1159,8 @@ class SVDTextOptimizer(Optimizer):
                                 compute_dtype=group["compute_dtype"],
                             ).squeeze(0)
                         if normuon_beta2 > 0.0:
-                            M_p, N_p = p.shape
+                            M_p = int(p.shape[0])
+                            N_p = int(p.numel() // M_p)
                             red_dim = -1 if M_p >= N_p else -2
                             if "normuon_v" not in state:
                                 v_shape = (M_p, 1) if M_p >= N_p else (1, N_p)
@@ -1109,6 +1168,8 @@ class SVDTextOptimizer(Optimizer):
                             direction = _apply_normuon_batched_(
                                 direction.unsqueeze(0), state["normuon_v"].unsqueeze(0), normuon_beta2, red_dim
                             ).squeeze(0)
+                        if p.ndim > 2:
+                            direction = direction.reshape_as(p)
                         if asm_theta_peak > 0.0:
                             theta_t = asm_theta_peak * (lr / asm_base_lr)
                             direction = _scale_asm_direction_(p, direction, theta_t)
@@ -1252,7 +1313,10 @@ class NorMuonNS8(SVDTextOptimizer):
         adamw_lr: float = 6e-4,
         matrix_wd: float = 0.08,
         readout_wd: float = 0.1,
+        include_convs: bool = True,
+        min_conv_dim: int = 16,
         exclude_residual_readout: bool = False,
+        extra_adamw_substrings: Tuple[str, ...] = (),
         **kwargs: Any,
     ) -> "NorMuonNS8":
         kwargs.setdefault("mode", "muon_ns5")
@@ -1262,7 +1326,10 @@ class NorMuonNS8(SVDTextOptimizer):
             adamw_lr=adamw_lr,
             matrix_wd=matrix_wd,
             readout_wd=readout_wd,
+            include_convs=include_convs,
+            min_conv_dim=min_conv_dim,
             exclude_residual_readout=exclude_residual_readout,
+            extra_adamw_substrings=extra_adamw_substrings,
             **kwargs,
         )
 

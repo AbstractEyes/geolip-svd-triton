@@ -9,6 +9,7 @@ from .svd_optim import (
     SVDTextOptimizer,
     VALID_MODES,
     compute_spectral_direction,
+    partition_model_params,
     partition_text_model_params,
 )
 
@@ -17,6 +18,7 @@ __all__ = [
     "SVDTextOptimizer",
     "VALID_MODES",
     "compute_spectral_direction",
+    "partition_model_params",
     "partition_text_model_params",
     "effective_rank",
     "measure_step1_update_rms",

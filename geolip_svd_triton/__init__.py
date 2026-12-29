@@ -47,6 +47,7 @@ from .optim import (
     effective_rank,
     measure_readout_and_last_block_health,
     measure_step1_update_rms,
+    partition_model_params,
     partition_text_model_params,
 )
 from .hf_sync import (
@@ -58,7 +59,11 @@ from .hf_sync import (
     poll_latest_results,
     resolve_hf_token,
 )
-from .ortho import CayleyLinear, OPLoRALinear, OrthogonalLinear, SpectralSVDBottleneck
+from .bench_architectures import (
+    run_architecture_convergence_benchmark,
+    run_architecture_speed_benchmark,
+)
+from .ortho import CayleyLinear, OPLoRALinear, OrthogonalConv2d, OrthogonalLinear, SpectralSVDBottleneck
 from .svae_audit import run_grandmaster_audit
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
@@ -90,6 +95,7 @@ __all__ = [
     "torch_svd_safe",
     # Orthogonal / Spectral modules
     "OrthogonalLinear",
+    "OrthogonalConv2d",
     "CayleyLinear",
     "OPLoRALinear",
     "SpectralSVDBottleneck",
@@ -97,6 +103,7 @@ __all__ = [
     "NorMuonNS8",
     "SVDTextOptimizer",
     "VALID_MODES",
+    "partition_model_params",
     "partition_text_model_params",
     "compute_spectral_direction",
     "effective_rank",
@@ -123,4 +130,6 @@ __all__ = [
     "fetch_hf_text",
     "poll_latest_results",
     "run_grandmaster_audit",
+    "run_architecture_speed_benchmark",
+    "run_architecture_convergence_benchmark",
 ]

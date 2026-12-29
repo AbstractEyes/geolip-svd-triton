@@ -279,6 +279,28 @@
           }
         ]
       }
+    },
+    {
+      "task_id": "177_arch_speed_parity_standard_and_geometric_shapes",
+      "type": "arch_speed_bench",
+      "params": {
+        "warmup": 3,
+        "iters": 10,
+        "smoke": false
+      }
+    },
+    {
+      "task_id": "178_arch_convergence_cifar10_resnet_vit_unet_and_oplora",
+      "type": "arch_train_bench",
+      "params": {
+        "cls_steps": 1200,
+        "unet_steps": 1000,
+        "oplora_steps": 500,
+        "batch_size": 128,
+        "eval_interval": 300,
+        "seed": 42,
+        "smoke": false
+      }
     }
   ]
 }

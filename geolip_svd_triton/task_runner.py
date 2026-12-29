@@ -443,12 +443,24 @@ def run_task(
                 profile=profile,
                 verbose=verbose,
             )
+        elif task_type == "arch_speed_bench":
+            from .bench_architectures import run_architecture_speed_benchmark
+
+            output = run_architecture_speed_benchmark(params=params, profile=profile)
+        elif task_type == "arch_train_bench":
+            from .bench_architectures import run_architecture_convergence_benchmark
+
+            output = run_architecture_convergence_benchmark(
+                params=params,
+                profile=profile,
+                cache_dir=cache_dir,
+            )
         else:
             raise ValueError(
                 f"Unknown task type {task_type!r}. Supported: "
                 "parity_gate, extreme_scale_gate, bench_fwd_bwd, bench_deep_methods, bench_medium_bwd, "
                 "bench_svae_integration, bench_fast_whitening, bench_conditioning, bench_polar_vs_ns5, "
-                "ortho_smoke, grandmaster_audit, text_parity, text_sweep"
+                "ortho_smoke, grandmaster_audit, arch_speed_bench, arch_train_bench, text_parity, text_sweep"
             )
 
         dt_s = time.perf_counter() - t0
