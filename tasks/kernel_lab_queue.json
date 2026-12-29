@@ -301,6 +301,28 @@
         "seed": 42,
         "smoke": false
       }
+    },
+    {
+      "task_id": "179_procrustes_e1_kernel_timings_and_shrinkage_sweep",
+      "type": "procrustes_e1_timing_sweep",
+      "params": {
+        "warmup": 3,
+        "iters": 12,
+        "teacher_steps": 600,
+        "smoke": false
+      }
+    },
+    {
+      "task_id": "180_procrustes_e2_e3_e4_relational_svd_distillation",
+      "type": "procrustes_e2_e3_e4_distill",
+      "params": {
+        "teacher_steps": 1000,
+        "e2_steps": 1000,
+        "e3_steps": 1000,
+        "e4_steps": 500,
+        "batch_size": 128,
+        "smoke": false
+      }
     }
   ]
 }

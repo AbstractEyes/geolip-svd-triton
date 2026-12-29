@@ -63,7 +63,33 @@ from .bench_architectures import (
     run_architecture_convergence_benchmark,
     run_architecture_speed_benchmark,
 )
+from .bench_procrustes_distill import (
+    run_procrustes_e1_timing_and_sweep,
+    run_procrustes_e2_e3_e4_distillation,
+)
 from .ortho import CayleyLinear, OPLoRALinear, OrthogonalConv2d, OrthogonalLinear, SpectralSVDBottleneck
+from .procrustes_distill import (
+    EMAWhitener,
+    NaiveEuclideanSVAELoss,
+    OnlineWhitenedBlockProcrustesLoss,
+    OrientationTensorRelationalLoss,
+    WhitenedRelationalSVDLoss,
+    affinity_kl_distill_loss,
+    apply_whitened_procrustes,
+    build_gpa_consensus,
+    build_reference_pinned_consensus,
+    build_relational_svd_spectrum_consensus,
+    eval_heldout_frame_gap,
+    feature_mse_distill_loss,
+    fit_whitened_procrustes,
+    infonce_distill_loss,
+    legacy_fp64_procrustes_sq,
+    mean_self_cosine,
+    orientation_tensor_fp64,
+    retrieval_r_at_k,
+    score_whitened_procrustes,
+    shrinkage_fractional_whitener,
+)
 from .svae_audit import run_grandmaster_audit
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
@@ -99,6 +125,27 @@ __all__ = [
     "CayleyLinear",
     "OPLoRALinear",
     "SpectralSVDBottleneck",
+    # Procrustes Whitening & Relational SVD Distillation
+    "shrinkage_fractional_whitener",
+    "fit_whitened_procrustes",
+    "apply_whitened_procrustes",
+    "score_whitened_procrustes",
+    "eval_heldout_frame_gap",
+    "mean_self_cosine",
+    "retrieval_r_at_k",
+    "EMAWhitener",
+    "infonce_distill_loss",
+    "feature_mse_distill_loss",
+    "affinity_kl_distill_loss",
+    "legacy_fp64_procrustes_sq",
+    "OnlineWhitenedBlockProcrustesLoss",
+    "WhitenedRelationalSVDLoss",
+    "build_reference_pinned_consensus",
+    "build_gpa_consensus",
+    "build_relational_svd_spectrum_consensus",
+    "orientation_tensor_fp64",
+    "OrientationTensorRelationalLoss",
+    "NaiveEuclideanSVAELoss",
     # SVD Text Optimizer & Diagnostics
     "NorMuonNS8",
     "SVDTextOptimizer",
@@ -132,4 +179,6 @@ __all__ = [
     "run_grandmaster_audit",
     "run_architecture_speed_benchmark",
     "run_architecture_convergence_benchmark",
+    "run_procrustes_e1_timing_and_sweep",
+    "run_procrustes_e2_e3_e4_distillation",
 ]
