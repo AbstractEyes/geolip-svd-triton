@@ -582,7 +582,7 @@ def _apply_normuon_batched_(
     """Norm-preserving neuron-wise second-moment normalization (NorMuon, Li et al. 2025).
 
     Updates `v_stack` in-place in FP32 and returns a direction tensor whose per-matrix
-    Frobenius norm matches `D_stack` identically (preserving Law D RMS update-norm parity).
+    Frobenius norm matches `D_stack` identically (preserving step-1 RMS update-norm parity).
     """
     red_dim_size = D_stack.size(red_dim)
     v_mean = D_stack.float().square().mean(dim=red_dim, keepdim=True)
@@ -595,7 +595,7 @@ def _apply_normuon_batched_(
 
 
 def _samuon_warmup_weight(step_idx: int, warmup_steps: int) -> float:
-    """Cosine spectral warmup weight w_t in [0, 1]; w_0 = 0 preserves Law D step-1 parity."""
+    """Cosine spectral warmup weight w_t in [0, 1]; w_0 = 0 preserves step-1 update-norm parity."""
     if warmup_steps <= 0:
         return 1.0
     p = min(max(float(step_idx) / float(warmup_steps), 0.0), 1.0)

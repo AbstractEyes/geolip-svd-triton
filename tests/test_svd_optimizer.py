@@ -1,4 +1,4 @@
-"""Tests for SVDTextOptimizer, parameter routing, Law D parity calibration, TextLM, byte memmap, and sweep runner."""
+"""Tests for SVDTextOptimizer, parameter routing, step-1 parity calibration, TextLM, byte memmap, and sweep runner."""
 
 import os
 
@@ -597,7 +597,7 @@ def test_xl_320m_preset_config():
 
 
 def test_triton_samuon_exact_spectral_allocation_and_parity():
-    """Verify Triton-SAMuon (k=16) & SAMuon-lite (k=1) hit exact head-anchored spectral profile and Law D parity."""
+    """Verify Triton-SAMuon (k=16) & SAMuon-lite (k=1) hit exact head-anchored spectral profile and step-1 parity."""
     import math
     from geolip_svd_triton.optim.svd_optim import SVDTextOptimizer, _apply_samuon_batched
     from geolip_svd_triton.text_bench.runner import ArmSpec
@@ -613,7 +613,7 @@ def test_triton_samuon_exact_spectral_allocation_and_parity():
     scale = 0.2 * math.sqrt(N)
     D = scale * torch.bmm(U0, V0.transpose(1, 2))
 
-    # 1. Step-0 warmup (w_0 = 0) and gamma = 1.0 must be bit-exact no-ops (Law D step-1 parity!)
+    # 1. Step-0 warmup (w_0 = 0) and gamma = 1.0 must be bit-exact no-ops (step-1 update-norm parity)
     out_w0 = _apply_samuon_batched(X, D, gamma=2.5, rank=8, warmup_steps=400, step_idx=0)
     out_g1 = _apply_samuon_batched(X, D, gamma=1.0, rank=8, warmup_steps=0, step_idx=50)
     assert torch.equal(out_w0, D)

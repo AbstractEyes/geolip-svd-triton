@@ -3,7 +3,7 @@ runner.py — GPU-preserving, resumable multi-arm SVD text optimizer sweep runne
 
 Built specifically for Colab A100-40GB, A100-80GB, and G4 (RTX PRO 6000 Blackwell):
   - Auto-configures micro-batch x grad-accum to hold effective token batch matched (32,768 tok/step)
-  - Optional Law D step-1 RMS update-norm parity calibration across all arms
+  - Optional step-1 RMS update-norm parity calibration across all arms
   - Per-arm atomic checkpointing (`latest.pt`) and receipt persistence (`receipt.json`)
   - Strict VRAM teardown (`cleanup_gpu()`) in `finally:` between arms so one live Colab GPU
     runs an entire multi-arm / multi-seed sweep without restarting runtime
@@ -249,7 +249,7 @@ def run_parity_probe(
     dataset: ByteMemmapDataset,
     profile: Optional[GPUProfile] = None,
 ) -> Dict[str, Any]:
-    """Measure Law D step-1 RMS update norm for every unique arm mode on one identical batch."""
+    """Measure step-1 RMS update norm for every unique arm mode on one identical batch."""
     profile = profile or detect_gpu_profile()
     res = cfg.resolve(profile)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -605,7 +605,7 @@ def run_optimizer_sweep(
         parity_info = run_parity_probe(arms, cfg, dataset, profile=profile)
         calibrated_lrs = parity_info["calibrated_lrs"]
         if verbose:
-            print("\nLaw D Step-1 RMS Parity Probe:")
+            print("\nStep-1 RMS Parity Probe:")
             print(format_markdown_table(parity_info["rows"]))
 
     summary_json_path = os.path.join(cfg.output_dir, "sweep_summary.json")

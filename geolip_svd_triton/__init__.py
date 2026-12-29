@@ -93,7 +93,7 @@ from .procrustes_distill import (
 from .svae_audit import run_grandmaster_audit
 from .task_runner import load_task_queue, pull_and_reload, run_task, run_task_queue
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "__version__",

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use geolip-svd-triton or its benchmark suite in research or software, please cite it as below."
+type: software
+title: "geolip-svd-triton: Fused Triton Thin-SVD & Polar Kernels, Fast OPLoRA, Procrustes Whitening Distillation, and NorMuonNS8"
+version: "0.2.2"
+date-released: "2026-12-29"
+license: Apache-2.0
+repository-code: "https://github.com/AbstractEyes/geolip-svd-triton"
+url: "https://huggingface.co/datasets/AbstractPowered/geolip-svd-triton-benchmarks"
+authors:
+  - name: "AbstractPhil"
+    affiliation: "Abstract Powered Research"
+  - name: "Gemini (Google)"
+  - name: "Claude (Anthropic)"
+  - name: "GPT (OpenAI)"
+keywords:
+  - triton
+  - svd
+  - polar-decomposition
+  - muon
+  - normuon
+  - oplora
+  - procrustes
+  - whitening
+  - knowledge-distillation
+  - singular-value-autoencoder

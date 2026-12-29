@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geolip-svd-triton"
-version = "0.2.1"
-description = "Fused Triton forward/backward thin-SVD & Polar kernels (N=2..32), SV-AE acceleration, fast Triton OPLoRA & orthogonal conv/linear layers, and universal Conv/Transformer/ViT/UNet NorMuonNS8 + Triton-SAMuon optimizers."
+version = "0.2.2"
+description = "Fused Triton forward/backward thin-SVD & Polar kernels (N=2..32), SV-AE acceleration, fast Triton OPLoRA, Procrustes whitening & relational SVD distillation, orthogonal conv/linear layers, and universal NorMuonNS8 + Triton-SAMuon optimizers."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"

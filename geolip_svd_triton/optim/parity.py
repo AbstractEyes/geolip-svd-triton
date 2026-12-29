@@ -1,5 +1,5 @@
 """
-parity.py — Law D Step-1 Effective-LR Parity & Representation Telemetry.
+parity.py — Step-1 Effective-LR Parity & Representation Telemetry.
 
 Prevents hidden effective-LR confounds (such as a 21x step-size mismatch) by measuring
 the exact step-1 RMS update norm ||Delta W||_RMS across optimizer modes on identical
