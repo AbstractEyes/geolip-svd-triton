@@ -323,6 +323,16 @@
         "batch_size": 128,
         "smoke": false
       }
+    },
+    {
+      "task_id": "181_procrustes_topk_fixed_fit_timings",
+      "type": "procrustes_e1_timing_sweep",
+      "params": {
+        "warmup": 3,
+        "iters": 12,
+        "fit_timing_only": true,
+        "smoke": false
+      }
     }
   ]
 }

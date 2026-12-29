@@ -232,15 +232,15 @@ def fit_whitened_procrustes(
                     U[:, -1] = -U[:, -1]
             R = U @ Vh
 
-    # Check orthogonality on active rank
+    # Check orthogonality on active rank without triggering an O(D^3) full SVD on rank-k maps!
     if R.shape[0] == R.shape[1] and mode != "triton_topk_subspace":
         I_r = torch.eye(R.shape[0], device=R.device, dtype=torch.float64)
         ortho_err = float((R.transpose(0, 1) @ R - I_r).abs().amax().item())
     elif mode == "triton_topk_subspace":
-        # Partial isometry check: singular values of R are 1 (k times) and 0
-        sv_r = torch.linalg.svdvals(R)
-        k_act = int(rank)
-        ortho_err = float((sv_r[:k_act] - 1.0).abs().amax().item())
+        I_k = torch.eye(int(rank), device=R.device, dtype=torch.float64)
+        err_u = float((U64.transpose(0, 1) @ U64 - I_k).abs().amax().item())
+        err_v = float((V64.transpose(0, 1) @ V64 - I_k).abs().amax().item())
+        ortho_err = max(err_u, err_v)
     else:
         k_min = min(R.shape)
         gram = (R.transpose(0, 1) @ R) if R.shape[0] >= R.shape[1] else (R @ R.transpose(0, 1))
@@ -303,11 +303,12 @@ def score_whitened_procrustes(
     mapped_w = F.normalize(sw @ align_map["rotation"].to(dev), dim=-1)
     whitened_cos = float(F.cosine_similarity(mapped_w, tw, dim=-1).mean().item())
 
-    # Also score unwhitened transport into target's raw frame (Artetxe de-whitening check!)
-    mapped_raw = apply_whitened_procrustes(Sf, align_map, unwhiten=True, add_target_mean=True)
-    raw_cos = float(F.cosine_similarity(F.normalize(mapped_raw, dim=-1), F.normalize(Tf, dim=-1), dim=-1).mean().item())
+    # Centered de-whitened transport into target frame (matches captionbert_8192_v2.apply_map: no unscaled target_mean offset!)
+    mapped_raw = apply_whitened_procrustes(Sf, align_map, unwhiten=True, add_target_mean=False)
+    t_centered = Tf - align_map["target_mean"].to(dev)
+    raw_cos = float(F.cosine_similarity(F.normalize(mapped_raw, dim=-1), F.normalize(t_centered, dim=-1), dim=-1).mean().item())
     ret_w = retrieval_r_at_k(mapped_w, tw, ks=(1, 5), max_gallery=max_gallery)
-    ret_raw = retrieval_r_at_k(mapped_raw, Tf, ks=(1, 5), max_gallery=max_gallery)
+    ret_raw = retrieval_r_at_k(mapped_raw, t_centered, ks=(1, 5), max_gallery=max_gallery)
     return {
         "whitened_cos": round(whitened_cos, 5),
         "raw_cos": round(raw_cos, 5),

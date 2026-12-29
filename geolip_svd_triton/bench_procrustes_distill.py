@@ -259,6 +259,8 @@ def run_procrustes_e1_timing_and_sweep(
     iters = int(params.get("iters", 2 if smoke else 12))
 
     # --- Part 1A-1: Fit-time Procrustes Alignment Speed across D ---
+    from .procrustes_distill import _triton_topk_cross_cov
+
     fit_timing_rows: List[Dict[str, Any]] = []
     fit_dims = (16, 64) if smoke else (16, 32, 256, 512, 768, 1024, 2048)
     n_fit_bench = 64 if smoke else 4096
@@ -270,15 +272,33 @@ def run_procrustes_e1_timing_and_sweep(
         T = S @ Q_true + 0.15 * torch.randn(n_fit_bench, D, device=device)
 
         t_full = _time_fn_ms(lambda: fit_whitened_procrustes(S, T, lam=0.05, alpha=0.5, fast_topk=False), warmup=warmup, iters=iters)
-        row: Dict[str, Any] = {"dim": D, "n_samples": n_fit_bench, "full_fp64_or_triton_ms": round(t_full, 3)}
+        C_d = (F.normalize(S, dim=-1).double().transpose(0, 1) @ F.normalize(T, dim=-1).double())
+        t_svd_full = _time_fn_ms(lambda: torch.linalg.svd(C_d, full_matrices=False), warmup=warmup, iters=iters)
+        row: Dict[str, Any] = {
+            "dim": D,
+            "n_samples": n_fit_bench,
+            "full_fit_ms": round(t_full, 3),
+            "svd_only_full_fp64_ms": round(t_svd_full, 3),
+        }
         if D > 32:
             for k in (16,) if smoke else (16, 32):
                 t_tk = _time_fn_ms(lambda k=k: fit_whitened_procrustes(S, T, lam=0.05, alpha=0.5, rank=k, fast_topk=True), warmup=warmup, iters=iters)
-                row[f"triton_topk{k}_ms"] = round(t_tk, 3)
-                row[f"topk{k}_speedup_x"] = round(t_full / max(t_tk, 1e-6), 2)
+                t_svd_tk = _time_fn_ms(lambda k=k: _triton_topk_cross_cov(C_d, k=k, power_iters=3), warmup=warmup, iters=iters)
+                row[f"triton_topk{k}_fit_ms"] = round(t_tk, 3)
+                row[f"topk{k}_fit_speedup_x"] = round(t_full / max(t_tk, 1e-6), 2)
+                row[f"svd_only_topk{k}_ms"] = round(t_svd_tk, 3)
+                row[f"svd_only_topk{k}_speedup_x"] = round(t_svd_full / max(t_svd_tk, 1e-6), 2)
             t_rp = _time_fn_ms(lambda: fit_whitened_procrustes(S, T, lam=0.05, alpha=0.5, rank=min(24, D - 1), legacy_random_p=True), warmup=warmup, iters=iters)
-            row["legacy_random_p_ms"] = round(t_rp, 3)
+            row["legacy_random_p_fit_ms"] = round(t_rp, 3)
         fit_timing_rows.append(row)
+
+    if bool(params.get("fit_timing_only", False)):
+        return {
+            "passed": True,
+            "gpu_tier": profile.tier,
+            "device_name": profile.device_name,
+            "fit_timing_rows": fit_timing_rows,
+        }
 
     # --- Part 1A-2: Online Distillation Loss Forward+Backward Timings (B=256) ---
     loss_timing_rows: List[Dict[str, Any]] = []
