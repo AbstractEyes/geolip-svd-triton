@@ -5,6 +5,7 @@ from .parity import (
     measure_step1_update_rms,
 )
 from .svd_optim import (
+    NorMuonNS8,
     SVDTextOptimizer,
     VALID_MODES,
     compute_spectral_direction,
@@ -12,6 +13,7 @@ from .svd_optim import (
 )
 
 __all__ = [
+    "NorMuonNS8",
     "SVDTextOptimizer",
     "VALID_MODES",
     "compute_spectral_direction",

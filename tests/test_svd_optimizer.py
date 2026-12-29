@@ -760,3 +760,56 @@ def test_asm_exact_angular_step_and_schedule():
 
     spec = ArmSpec(name="test_asm", mode="muon_ns5", asm_theta_peak=0.016, normuon_beta2=0.99)
     assert spec.optim_kwargs()["asm_theta_peak"] == 0.016
+
+
+def test_normuon_ns8_dropin_and_muon_param_groups():
+    """Verify NorMuonNS8 certified defaults, geofractal-style {'muon': bool} param groups, and samuon=True toggle."""
+    from geolip_svd_triton import NorMuonNS8
+
+    torch.manual_seed(202614)
+    m = build_text_lm("tiny_cpu", seed=77, max_seq_len=32)
+    opt = NorMuonNS8.from_model(m, compute_dtype="fp32")
+    assert opt.param_groups[0]["mode"] == "muon_ns5"
+    assert opt.param_groups[0]["ns_steps"] == 8
+    assert opt.param_groups[0]["normuon_beta2"] == 0.95
+    assert opt.param_groups[0]["weight_decay"] == 0.08
+    assert opt.param_groups[0]["samuon_gamma"] == 1.0
+    assert opt.param_groups[0]["use_svd"] is True
+
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    opt.zero_grad(set_to_none=True)
+    _, loss = m(x, targets=y)
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in m.parameters())
+
+    # External trainer param_groups using {"muon": True/False} (exact geofractal schema)
+    w_muon = torch.nn.Parameter(torch.randn(16, 24))
+    w_readout = torch.nn.Parameter(torch.zeros(16, 24))  # zero-born readout with wd=0.0
+    b_aux = torch.nn.Parameter(torch.zeros(16))
+    groups = [
+        {"name": "imprint3d_muon", "params": [w_muon], "lr": 1.2e-3, "weight_decay": 0.0, "muon": True},
+        {"name": "imprint3d_adam", "params": [w_readout, b_aux], "lr": 4e-4, "weight_decay": 0.0, "muon": False},
+    ]
+    opt_ext = NorMuonNS8(groups, samuon=True, samuon_rank=8, samuon_warmup_steps=1, compute_dtype="fp32")
+    assert opt_ext.param_groups[0]["use_svd"] is True
+    assert opt_ext.param_groups[0]["muon"] is True
+    assert opt_ext.param_groups[0]["lr"] == 1.2e-3
+    assert opt_ext.param_groups[0]["samuon_gamma"] == 2.0
+    assert opt_ext.param_groups[0]["samuon_preserve_norm"] is True
+    assert opt_ext.param_groups[1]["use_svd"] is False
+    assert opt_ext.param_groups[1]["muon"] is False
+    assert opt_ext.param_groups[1]["lr"] == 4e-4
+    assert opt_ext.param_groups[1]["weight_decay"] == 0.0
+
+    w_muon.grad = torch.randn_like(w_muon)
+    w_readout.grad = torch.randn_like(w_readout)
+    b_aux.grad = torch.randn_like(b_aux)
+    opt_ext.step()
+    assert "momentum_buffer" in opt_ext.state[w_muon]
+    assert "normuon_v" in opt_ext.state[w_muon]
+    assert "exp_avg" in opt_ext.state[w_readout]
+    assert "momentum_buffer" not in opt_ext.state[w_readout]
+    assert torch.isfinite(w_muon).all() and torch.isfinite(w_readout).all() and torch.isfinite(b_aux).all()
+

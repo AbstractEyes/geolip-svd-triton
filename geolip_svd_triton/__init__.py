@@ -39,6 +39,7 @@ from .hardware import (
     ieee_fp32_matmul,
 )
 from .optim import (
+    NorMuonNS8,
     SVDTextOptimizer,
     VALID_MODES,
     calibrate_lr_for_parity,
@@ -93,6 +94,7 @@ __all__ = [
     "OPLoRALinear",
     "SpectralSVDBottleneck",
     # SVD Text Optimizer & Diagnostics
+    "NorMuonNS8",
     "SVDTextOptimizer",
     "VALID_MODES",
     "partition_text_model_params",

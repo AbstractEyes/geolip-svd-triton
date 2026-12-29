@@ -778,7 +778,33 @@ class SVDTextOptimizer(Optimizer):
             batch_shapes=batch_shapes,
             track_stats=track_stats,
         )
-        super().__init__(param_groups, defaults)
+        # Normalize incoming param_groups so external trainers passing PyTorch-style
+        # `{"params": ..., "muon": True/False, "lr": ..., "weight_decay": ...}`
+        # (such as `geofractal.model.unified_flow_dit.build_core_imprint3d_param_groups`)
+        # work out-of-the-box without rewriting their group builders.
+        raw_groups = list(param_groups)
+        if raw_groups and isinstance(raw_groups[0], torch.Tensor):
+            p2d = [p for p in raw_groups if p.ndim == 2]
+            pother = [p for p in raw_groups if p.ndim != 2]
+            norm_groups: List[Dict[str, Any]] = []
+            if p2d:
+                norm_groups.append(dict(name="matrix_2d", params=p2d, lr=lr if mode != "adamw" else adamw_lr, weight_decay=weight_decay, use_svd=(mode != "adamw")))
+            if pother:
+                norm_groups.append(dict(name="adamw_aux", params=pother, lr=adamw_lr, weight_decay=0.0, use_svd=False))
+        else:
+            norm_groups = []
+            for g in raw_groups:
+                gd = dict(g)
+                if "use_svd" not in gd:
+                    if "muon" in gd:
+                        gd["use_svd"] = bool(gd["muon"]) and (mode != "adamw")
+                    elif "use_muon" in gd:
+                        gd["use_svd"] = bool(gd["use_muon"]) and (mode != "adamw")
+                if "asm_base_lr" not in gd and "lr" in gd:
+                    gd["asm_base_lr"] = float(gd["lr"])
+                norm_groups.append(gd)
+
+        super().__init__(norm_groups, defaults)
         self.last_step_stats: Dict[str, float] = {}
         self._bucket_v_cache: Dict[Tuple[int, Tuple[int, int, torch.dtype, torch.device]], Tensor] = {}
         self._svd_step_count: int = 0
@@ -1160,3 +1186,83 @@ class SVDTextOptimizer(Optimizer):
             "adamw_update_rms": float(sum(adam_rms_vals) / len(adam_rms_vals)) if adam_rms_vals else 0.0,
         }
         return loss
+
+
+class NorMuonNS8(SVDTextOptimizer):
+    """Drop-in certified NorMuon NS_8 (+ optional Norm-Matched Triton-SAMuon-16) optimizer.
+
+    Pre-configured with the multi-scale, 2-seed certified production recipe:
+      - Interior 2D weight matrices: 8-step Newton-Schulz (`ns_steps=8`, `bf16`) +
+        per-neuron variance normalization (`normuon_beta2=0.95`) + decoupled weight decay
+        (`matrix_wd=0.08` for full runs with T/N >= 0.4; use `0.01` for short under-trained runs).
+      - Embeddings, norms, biases, gates, and output readouts: decoupled AdamW.
+      - Optional `samuon=True`: activates Norm-Matched Triton-SAMuon-16 (`gamma=2.0`,
+        `rank=16`, `preserve_norm=True`, `warmup_steps=400`) powered by our fused Triton
+        thin-SVD/Polar kernels.
+
+    Accepts either:
+      - `NorMuonNS8.from_model(model, lr=3e-3, adamw_lr=6e-4, matrix_wd=0.08)`
+      - `NorMuonNS8(param_groups)` where groups may use `"use_svd"` OR `"muon"` booleans
+        (directly compatible with `geofractal`'s `build_core_imprint3d_param_groups`).
+    """
+
+    def __init__(
+        self,
+        param_groups: Iterable[Any],
+        *,
+        lr: float = 3e-3,
+        adamw_lr: float = 6e-4,
+        weight_decay: float = 0.08,
+        normuon_beta2: float = 0.95,
+        ns_steps: int = 8,
+        compute_dtype: str = "bf16",
+        samuon: bool = False,
+        samuon_gamma: float = 2.0,
+        samuon_rank: int = 16,
+        samuon_warmup_steps: int = 400,
+        samuon_power_iters: int = 2,
+        samuon_preserve_norm: bool = True,
+        mode: str = "muon_ns5",
+        **kwargs: Any,
+    ):
+        eff_gamma = float(samuon_gamma) if samuon else 1.0
+        super().__init__(
+            param_groups,
+            mode=mode,
+            lr=lr,
+            adamw_lr=adamw_lr,
+            weight_decay=weight_decay,
+            normuon_beta2=normuon_beta2,
+            ns_steps=ns_steps,
+            compute_dtype=compute_dtype,
+            samuon_gamma=eff_gamma,
+            samuon_rank=samuon_rank,
+            samuon_warmup_steps=samuon_warmup_steps,
+            samuon_power_iters=samuon_power_iters,
+            samuon_preserve_norm=samuon_preserve_norm,
+            **kwargs,
+        )
+
+    @classmethod
+    def from_model(
+        cls,
+        model: torch.nn.Module,
+        *,
+        lr: float = 3e-3,
+        adamw_lr: float = 6e-4,
+        matrix_wd: float = 0.08,
+        readout_wd: float = 0.1,
+        exclude_residual_readout: bool = False,
+        **kwargs: Any,
+    ) -> "NorMuonNS8":
+        kwargs.setdefault("mode", "muon_ns5")
+        return super().from_model(
+            model,
+            lr=lr,
+            adamw_lr=adamw_lr,
+            matrix_wd=matrix_wd,
+            readout_wd=readout_wd,
+            exclude_residual_readout=exclude_residual_readout,
+            **kwargs,
+        )
+
