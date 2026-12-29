@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geolip-svd-triton"
-version = "0.1.0"
-description = "Experimental Triton forward/backward thin-SVD & Polar kernels (N=2..32+), orthogonalization layers, SVD text-model optimizers, and reusable Colab notebooks for GeoLIP."
+version = "0.2.0"
+description = "Fused Triton forward/backward thin-SVD & Polar kernels (N=2..32), SV-AE acceleration, orthogonal layers, and certified NorMuon NS_8 + Triton-SAMuon optimizers."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
