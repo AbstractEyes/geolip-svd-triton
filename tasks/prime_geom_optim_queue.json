@@ -1,6 +1,6 @@
 {
-  "wave": "wave_03_law_e_2seed_and_cooldown_taper_45m",
-  "description": "Wave 1-2 (P01-P07, auto-skipped) + Wave 3: P08 Law E 2-seed confirmation of anti-overwhitening (-0.60, -0.90) on nano_15m; P09 45M cooldown-tapered multi-scale NorMuon (fixing P07's late-stage slow-EMA staleness!) + pure anti-Hadamard on 45M.",
+  "wave": "wave_04_fast_to_slow_polar_snr_45m",
+  "description": "Waves 1-3 (P01-P09, auto-skipped) + Wave 4: P10 45M Fast-to-Slow Polar-SNR Annealing Crucible (testing reverse taper & zero-overhead cosine beta annealing 0.88->0.975 against constant beta={0.90, 0.95, 0.975}).",
   "tasks": [
     {
       "task_id": "P01_behrend_and_hadamard_gates",
@@ -113,6 +113,21 @@
     {
       "task_id": "P09_cooldown_taper_multiscale_45m",
       "type": "cooldown_taper_multiscale_45m",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "small_45m",
+        "steps": 800,
+        "warmup_steps": 80,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "max_train_bytes": 32000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
+      }
+    },
+    {
+      "task_id": "P10_fast_to_slow_polar_snr_45m",
+      "type": "fast_to_slow_polar_snr_45m",
       "params": {
         "dataset": "wikitext103",
         "preset": "small_45m",

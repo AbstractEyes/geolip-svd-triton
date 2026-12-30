@@ -1670,6 +1670,117 @@ def run_cooldown_taper_multiscale_45m(
     return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
 
 
+def run_fast_to_slow_polar_snr_45m(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Wave 4 Causal Test (P10): Fast-to-Slow Polar-SNR annealing vs constant beta={0.90, 0.95, 0.975} & fast-tapered dyadic_4ema."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 32_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "small_45m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 800 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seed = int(params.get("seed", 42))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+    )
+    arms_cfg: List[Tuple[str, Dict[str, Any]]] = [
+        ("normuon_const_b95", dict(**base_kw, schedule="single_beta", target_mean_tau=19.5)),
+        ("normuon_const_b90_CTRL", dict(**base_kw, schedule="single_beta", target_mean_tau=9.5)),
+        ("normuon_const_b975_CTRL", dict(**base_kw, schedule="single_beta", target_mean_tau=39.5)),
+        (
+            "normuon_anneal_b88_to_b975",
+            dict(
+                **base_kw,
+                schedule="single_beta",
+                target_mean_tau=19.5,
+                beta_anneal_start=0.88,
+                beta_anneal_end=0.975,
+                beta_anneal_start_frac=0.25,
+                beta_anneal_end_frac=0.95,
+                total_steps=steps,
+            ),
+        ),
+        (
+            "dyadic_4ema_fast_taper50",
+            dict(
+                **base_kw,
+                schedule="dyadic_4ema",
+                target_mean_tau=19.5,
+                taper_mode="fast",
+                slow_taper_start_frac=0.50,
+                slow_taper_end_frac=0.85,
+                cooldown_min_tau=19.0,
+                total_steps=steps,
+            ),
+        ),
+    ]
+
+    print(f"[P10] 45M Fast-to-Slow Polar-SNR Annealing Crucible | preset={preset} steps={steps}")
+    results: List[Dict[str, Any]] = []
+    for name, okw in arms_cfg:
+        r = _train_single_lm_arm(
+            arm_name=name,
+            dataset=dataset,
+            profile=profile,
+            preset=preset,
+            steps=steps,
+            warmup_steps=warmup,
+            seq_len=seq_len,
+            mbs=mbs,
+            gacc=gacc,
+            amp_dtype=amp_dt,
+            seed=seed,
+            optim_kwargs=okw,
+            track_weight_emas=True,
+            single_phema_only=True,
+            eval_batches=eval_batches,
+            eval_interval=eval_interval,
+            log_interval=eval_interval,
+        )
+        results.append(r)
+
+    rows = []
+    for r in results:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        q1_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == steps // 4), float("nan"))
+        mid_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == steps // 2), float("nan"))
+        q3_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == (3 * steps) // 4), float("nan"))
+        rows.append(
+            {
+                "arm": r["arm"],
+                "step_25pct": round(float(q1_bpb), 4) if not math.isnan(q1_bpb) else None,
+                "step_50pct": round(float(mid_bpb), 4) if not math.isnan(mid_bpb) else None,
+                "step_75pct": round(float(q3_bpb), 4) if not math.isnan(q3_bpb) else None,
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "tok_per_s": r["tok_per_s"],
+            }
+        )
+    md = f"### P10 — {preset} ({steps} steps) Fast-to-Slow Polar-SNR Annealing Crucible\n\n" + format_markdown_table(rows)
+    print(md)
+    return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Queue Dispatch, HF Resume & CLI Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1786,6 +1897,8 @@ def run_queue(
                 payload = run_law_e_anti_hadamard_2seed(params, profile, cache_dir=cache_dir)
             elif kind == "cooldown_taper_multiscale_45m":
                 payload = run_cooldown_taper_multiscale_45m(params, profile, cache_dir=cache_dir)
+            elif kind == "fast_to_slow_polar_snr_45m":
+                payload = run_fast_to_slow_polar_snr_45m(params, profile, cache_dir=cache_dir)
             else:
                 raise ValueError(f"Unknown task type {kind!r}")
             if not payload.get("passed", True):

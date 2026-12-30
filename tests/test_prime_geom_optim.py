@@ -277,3 +277,39 @@ def test_multiscale_normuon_cooldown_taper() -> None:
             assert wi == 0.0
     assert opt.active_ema_weights(800) == w_end
 
+    # Fast-taper mode (Polar-SNR cooldown: drop noisy fast tau < 19.0)
+    opt_fast = MultiScaleNorMuon(
+        model,
+        schedule="dyadic_4ema",
+        target_mean_tau=19.5,
+        taper_mode="fast",
+        slow_taper_start_frac=0.50,
+        slow_taper_end_frac=0.85,
+        cooldown_min_tau=19.0,
+        total_steps=800,
+    )
+    assert opt_fast.active_ema_weights(400) == list(opt_fast.ema_weights)
+    wf_end = opt_fast.active_ema_weights(680)
+    assert abs(sum(wf_end) - 1.0) < 1e-12
+    for tau, wi in zip(opt_fast.taus, wf_end):
+        if tau < 19.0:
+            assert wi == 0.0
+
+    # Single-buffer cosine fast->slow beta annealing
+    opt_ann = MultiScaleNorMuon(
+        model,
+        schedule="single_beta",
+        target_mean_tau=19.5,
+        beta_anneal_start=0.88,
+        beta_anneal_end=0.975,
+        beta_anneal_start_frac=0.25,
+        beta_anneal_end_frac=0.95,
+        total_steps=800,
+    )
+    assert abs(opt_ann.active_single_beta(1) - 0.88) < 1e-12
+    assert abs(opt_ann.active_single_beta(200) - 0.88) < 1e-12
+    assert 0.92 < opt_ann.active_single_beta(480) < 0.935
+    assert abs(opt_ann.active_single_beta(760) - 0.975) < 1e-12
+    assert abs(opt_ann.active_single_beta(800) - 0.975) < 1e-12
+
+

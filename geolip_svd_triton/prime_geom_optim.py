@@ -713,6 +713,12 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         slow_taper_start_frac: float = 1.0,
         slow_taper_end_frac: float = 0.85,
         cooldown_max_tau: float = 22.0,
+        cooldown_min_tau: float = 19.0,
+        taper_mode: str = "slow",
+        beta_anneal_start: Optional[float] = None,
+        beta_anneal_end: Optional[float] = None,
+        beta_anneal_start_frac: float = 0.25,
+        beta_anneal_end_frac: float = 0.95,
         total_steps: int = 0,
         betas: Tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
@@ -740,6 +746,12 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         self.slow_taper_start_frac = float(slow_taper_start_frac)
         self.slow_taper_end_frac = float(slow_taper_end_frac)
         self.cooldown_max_tau = float(cooldown_max_tau)
+        self.cooldown_min_tau = float(cooldown_min_tau)
+        self.taper_mode = str(taper_mode)
+        self.beta_anneal_start = None if beta_anneal_start is None else float(beta_anneal_start)
+        self.beta_anneal_end = None if beta_anneal_end is None else float(beta_anneal_end)
+        self.beta_anneal_start_frac = float(beta_anneal_start_frac)
+        self.beta_anneal_end_frac = float(beta_anneal_end_frac)
         self.total_steps = int(total_steps)
         self._step_count = 0
 
@@ -784,8 +796,24 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         super().__init__(groups, defaults=dict(lr=lr, weight_decay=matrix_wd, betas=betas, eps=eps))
         self.last_step_stats: Dict[str, float] = {}
 
+    def active_single_beta(self, step_idx: int) -> float:
+        """Compute current momentum beta for single-buffer annealing (fast -> slow for Polar SNR)."""
+        if (
+            self.beta_anneal_start is None
+            or self.beta_anneal_end is None
+            or self.total_steps <= 0
+        ):
+            return float(self.ema_betas[0])
+        prog = float(step_idx) / float(max(self.total_steps, 1))
+        if prog <= self.beta_anneal_start_frac:
+            return self.beta_anneal_start
+        span = max(self.beta_anneal_end_frac - self.beta_anneal_start_frac, 1e-6)
+        u = min(max((prog - self.beta_anneal_start_frac) / span, 0.0), 1.0)
+        c = 0.5 * (1.0 - math.cos(math.pi * u))
+        return float(self.beta_anneal_start + c * (self.beta_anneal_end - self.beta_anneal_start))
+
     def active_ema_weights(self, step_idx: int) -> List[float]:
-        """Compute current normalized EMA bank weights, smoothly tapering slow scales during cooldown."""
+        """Compute current normalized EMA bank weights, smoothly tapering slow or fast scales during cooldown."""
         if (
             len(self.ema_weights) <= 1
             or self.total_steps <= 0
@@ -797,12 +825,20 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
             return list(self.ema_weights)
         span = max(self.slow_taper_end_frac - self.slow_taper_start_frac, 1e-6)
         u = min(max((prog - self.slow_taper_start_frac) / span, 0.0), 1.0)
-        # Smooth cosine taper 1.0 -> 0.0 on any slow scale with tau > cooldown_max_tau
-        slow_mult = 0.5 * (1.0 + math.cos(math.pi * u))
-        raw = [
-            w * slow_mult if (k > 0 and tau > self.cooldown_max_tau) else w
-            for k, (w, tau) in enumerate(zip(self.ema_weights, self.taus))
-        ]
+        taper_mult = 0.5 * (1.0 + math.cos(math.pi * u))
+        last_idx = len(self.ema_weights) - 1
+        if self.taper_mode == "fast":
+            # Drop noisy fast scales (tau < cooldown_min_tau) during cooldown to maximize Polar SNR
+            raw = [
+                w * taper_mult if (k < last_idx and tau < self.cooldown_min_tau) else w
+                for k, (w, tau) in enumerate(zip(self.ema_weights, self.taus))
+            ]
+        else:
+            # Drop slow scales (tau > cooldown_max_tau)
+            raw = [
+                w * taper_mult if (k > 0 and tau > self.cooldown_max_tau) else w
+                for k, (w, tau) in enumerate(zip(self.ema_weights, self.taus))
+            ]
         s = sum(raw)
         return [w / max(s, 1e-12) for w in raw]
 
@@ -817,6 +853,13 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         t = self._step_count
         K = len(self.ema_betas)
         cur_weights = self.active_ema_weights(t)
+        anneal_single = (
+            K == 1
+            and self.beta_anneal_start is not None
+            and self.beta_anneal_end is not None
+            and self.total_steps > 0
+        )
+        cur_single_mu = self.active_single_beta(t) if anneal_single else float(self.ema_betas[0])
 
         for group in self.param_groups:
             lr = float(group["lr"])
@@ -832,13 +875,24 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
                         continue
                     g = p.grad
                     st = self.state[p]
-                    if K == 1:
-                        mu = self.ema_betas[0]
+                    if K == 1 and not anneal_single:
+                        mu = cur_single_mu
                         if "ema_0" not in st:
                             st["ema_0"] = torch.zeros_like(g)
                         buf = st["ema_0"]
                         buf.mul_(mu).add_(g)
                         u_in = g.add(buf, alpha=mu) if self.nesterov else buf
+                    elif K == 1 and anneal_single:
+                        mu = cur_single_mu
+                        g_f = g.float()
+                        if "ema_0" not in st:
+                            st["ema_0"] = torch.zeros_like(g, dtype=torch.float32)
+                            st["w_sum"] = 0.0
+                        buf = st["ema_0"]
+                        buf.mul_(mu).add_(g_f, alpha=1.0 - mu)
+                        st["w_sum"] = mu * float(st["w_sum"]) + (1.0 - mu)
+                        m_hat = buf / max(float(st["w_sum"]), 1e-12)
+                        u_in = ((1.0 - mu) * g_f + mu * m_hat).to(g.dtype) if self.nesterov else m_hat.to(g.dtype)
                     else:
                         # Bias-corrected multi-scale EMA bank (exact step-1 magnitude = 1.0!)
                         comb = torch.zeros_like(g, dtype=torch.float32)
