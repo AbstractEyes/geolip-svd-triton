@@ -1781,6 +1781,154 @@ def run_fast_to_slow_polar_snr_45m(
     return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
 
 
+def run_law_e_polar_snr_anneal_45m(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Wave 5 Law E 2-Seed Certification (P11): Same-codepath control (0.95->0.95) vs 0.88->0.975 (seeds 42, 43) + 0.90->0.98 ceiling."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 32_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "small_45m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 800 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seeds = tuple(int(s) for s in params.get("seeds", (42, 43)))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        schedule="single_beta",
+        target_mean_tau=19.5,
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+        beta_anneal_start_frac=0.25,
+        beta_anneal_end_frac=0.95,
+        total_steps=steps,
+    )
+
+    run_plan: List[Tuple[str, str, int, Dict[str, Any]]] = []
+    for seed in seeds:
+        run_plan.append(
+            (
+                f"const_b95_biascorr_s{seed}",
+                "const_b95_biascorr",
+                seed,
+                dict(**base_kw, beta_anneal_start=0.95, beta_anneal_end=0.95),
+            )
+        )
+        run_plan.append(
+            (
+                f"anneal_b88_to_b975_s{seed}",
+                "anneal_b88_to_b975",
+                seed,
+                dict(**base_kw, beta_anneal_start=0.88, beta_anneal_end=0.975),
+            )
+        )
+    # Plus ceiling probe on primary seed
+    run_plan.append(
+        (
+            f"anneal_b90_to_b98_s{seeds[0]}",
+            "anneal_b90_to_b98",
+            seeds[0],
+            dict(**base_kw, beta_anneal_start=0.90, beta_anneal_end=0.98),
+        )
+    )
+
+    print(f"[P11] Law E 2-Seed 45M Polar-SNR Annealing Cert | preset={preset} steps={steps} seeds={seeds}")
+    all_arms: List[Dict[str, Any]] = []
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+
+    for arm_name, cfg_name, seed, okw in run_plan:
+        r = _train_single_lm_arm(
+            arm_name=arm_name,
+            dataset=dataset,
+            profile=profile,
+            preset=preset,
+            steps=steps,
+            warmup_steps=warmup,
+            seq_len=seq_len,
+            mbs=mbs,
+            gacc=gacc,
+            amp_dtype=amp_dt,
+            seed=seed,
+            optim_kwargs=okw,
+            track_weight_emas=True,
+            single_phema_only=True,
+            eval_batches=eval_batches,
+            eval_interval=eval_interval,
+            log_interval=eval_interval,
+        )
+        r["config"] = cfg_name
+        r["seed"] = seed
+        all_arms.append(r)
+        grouped.setdefault(cfg_name, []).append(r)
+
+    per_seed_rows = []
+    for r in all_arms:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        mid_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == steps // 2), float("nan"))
+        q3_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == (3 * steps) // 4), float("nan"))
+        per_seed_rows.append(
+            {
+                "arm": r["arm"],
+                "step_50pct": round(float(mid_bpb), 4) if not math.isnan(mid_bpb) else None,
+                "step_75pct": round(float(q3_bpb), 4) if not math.isnan(q3_bpb) else None,
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "tok_per_s": r["tok_per_s"],
+            }
+        )
+
+    agg_rows = []
+    base_rs = grouped["const_b95_biascorr"]
+    base_raw_m = float(np.mean([r["val_bpb"] for r in base_rs]))
+    base_ema_m = float(np.mean([r["ema_evals"]["dyadic_phema"]["val_bpb"] for r in base_rs]))
+    for cfg_name in ("const_b95_biascorr", "anneal_b88_to_b975", "anneal_b90_to_b98"):
+        rs = grouped[cfg_name]
+        raws = [r["val_bpb"] for r in rs]
+        emas = [r["ema_evals"]["dyadic_phema"]["val_bpb"] for r in rs]
+        rm, rstd = float(np.mean(raws)), float(np.std(raws))
+        em, estd = float(np.mean(emas)), float(np.std(emas))
+        agg_rows.append(
+            {
+                "config": cfg_name,
+                "n_seeds": len(rs),
+                "raw_mean": round(rm, 5),
+                "raw_std": round(rstd, 5),
+                "delta_raw": round(rm - base_raw_m, 5),
+                "phema_mean": round(em, 5),
+                "phema_std": round(estd, 5),
+                "delta_phema": round(em - base_ema_m, 5),
+                "mean_erank": round(float(np.mean([r["last_block_erank"] for r in rs])), 2),
+            }
+        )
+
+    md = "\n\n".join(
+        [
+            f"### P11A — Law E {len(seeds)}-Seed 45M Aggregated Polar-SNR Verdict ({preset}, {steps} steps)",
+            format_markdown_table(agg_rows),
+            "### P11B — Per-Seed Breakdown",
+            format_markdown_table(per_seed_rows),
+        ]
+    )
+    print(md)
+    return {"passed": True, "agg_rows": agg_rows, "per_seed_rows": per_seed_rows, "arms": all_arms, "markdown_table": md}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Queue Dispatch, HF Resume & CLI Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1899,6 +2047,8 @@ def run_queue(
                 payload = run_cooldown_taper_multiscale_45m(params, profile, cache_dir=cache_dir)
             elif kind == "fast_to_slow_polar_snr_45m":
                 payload = run_fast_to_slow_polar_snr_45m(params, profile, cache_dir=cache_dir)
+            elif kind == "law_e_polar_snr_anneal_45m":
+                payload = run_law_e_polar_snr_anneal_45m(params, profile, cache_dir=cache_dir)
             else:
                 raise ValueError(f"Unknown task type {kind!r}")
             if not payload.get("passed", True):
