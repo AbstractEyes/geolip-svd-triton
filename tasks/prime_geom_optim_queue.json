@@ -1,0 +1,59 @@
+{
+  "wave": "wave_01_prime_geom_optim_crucible",
+  "description": "Wave 1 — Prime-Geometry & 2026-Proof-Inspired ML Optimization Crucible (Behrend anti-collision, Hadamard-covolume spectral guard, Log-Prime multi-scale momentum & weight EMA, Seesaw orthogonal twisting, and matched-bandwidth RoPE showdown — all with non-prime and failing controls).",
+  "tasks": [
+    {
+      "task_id": "P01_behrend_and_hadamard_gates",
+      "type": "behrend_and_hadamard_gates",
+      "params": {
+        "coherence_n_freqs": [32, 64],
+        "coherence_seq_lens": [256, 512]
+      }
+    },
+    {
+      "task_id": "P02_hadamard_covolume_lm_sweep",
+      "type": "hadamard_covolume_lm_sweep",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "nano_15m",
+        "steps": 600,
+        "warmup_steps": 60,
+        "eval_interval": 150,
+        "eval_batches": 16,
+        "max_train_bytes": 16000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
+      }
+    },
+    {
+      "task_id": "P03_logprime_multiscale_lm_sweep",
+      "type": "logprime_multiscale_lm_sweep",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "nano_15m",
+        "steps": 600,
+        "warmup_steps": 60,
+        "eval_interval": 150,
+        "eval_batches": 16,
+        "max_train_bytes": 16000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
+      }
+    },
+    {
+      "task_id": "P04_seesaw_and_rope_crucible",
+      "type": "seesaw_and_rope_crucible",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "nano_15m",
+        "ar_steps": 300,
+        "ar_n_pairs": 64,
+        "ar_n_queries": 8,
+        "ar_batch_size": 64,
+        "lm_steps": 400,
+        "max_train_bytes": 16000000,
+        "max_val_bytes": 1000000
+      }
+    }
+  ]
+}

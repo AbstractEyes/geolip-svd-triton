@@ -9,7 +9,7 @@ import os
 def test_colab_notebooks_valid_json_and_python_syntax():
     nb_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "notebooks")
     nb_paths = sorted(glob.glob(os.path.join(nb_dir, "*.ipynb")))
-    assert len(nb_paths) == 3, f"Expected 3 notebooks, found {nb_paths}"
+    assert len(nb_paths) >= 4, f"Expected >= 4 notebooks, found {nb_paths}"
 
     for path in nb_paths:
         with open(path, "r", encoding="utf-8") as f:
@@ -39,8 +39,12 @@ def test_colab_notebooks_valid_json_and_python_syntax():
         assert "drive.mount" not in joined, f"Unexpected Google Drive mount found in {path}"
         assert "git" in joined and "pip" in joined, f"Missing setup cell in {path}"
         assert "triton_small" not in joined, f"Stale invalid method name found in {path}"
-        if os.path.basename(path) == "00_colab_worker.ipynb":
+        bname = os.path.basename(path)
+        if bname == "00_colab_worker.ipynb":
             assert "geolip_svd_triton.task_runner" in joined
+            assert "torch" not in imported_roots, "Parent worker notebook must not import torch!"
+        elif bname == "03_prime_geom_optim_lab.ipynb":
+            assert "geolip_svd_triton.prime_geom_bench" in joined
             assert "torch" not in imported_roots, "Parent worker notebook must not import torch!"
         else:
             assert "detect_gpu_profile" in joined, f"Missing GPU profile detection in {path}"
