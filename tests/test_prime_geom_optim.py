@@ -252,3 +252,28 @@ def test_end_to_end_queue_runner_cpu_smoke() -> None:
         # Re-run without force: all 4 tasks MUST skip cleanly
         out2 = run_queue([q_path], results_dir=res_dir, cache_dir=cache_dir, hf_repo="")
         assert all(t["status"] == "skipped" for t in out2["summary"])
+
+
+def test_multiscale_normuon_cooldown_taper() -> None:
+    """Verify slow-EMA cosine cooldown taper preserves sum=1 and zeroes tau > cooldown_max_tau."""
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False))
+    opt = MultiScaleNorMuon(
+        model,
+        schedule="wide_zeta_half_4ema",
+        target_mean_tau=40.0,
+        slow_taper_start_frac=0.50,
+        slow_taper_end_frac=0.85,
+        cooldown_max_tau=22.0,
+        total_steps=800,
+    )
+    assert opt.active_ema_weights(1) == list(opt.ema_weights)
+    assert opt.active_ema_weights(400) == list(opt.ema_weights)
+    w_mid = opt.active_ema_weights(540)
+    assert abs(sum(w_mid) - 1.0) < 1e-12
+    w_end = opt.active_ema_weights(680)
+    assert abs(sum(w_end) - 1.0) < 1e-12
+    for tau, wi in zip(opt.taus, w_end):
+        if tau > 22.0:
+            assert wi == 0.0
+    assert opt.active_ema_weights(800) == w_end
+

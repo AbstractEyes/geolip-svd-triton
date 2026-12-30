@@ -1,6 +1,6 @@
 {
-  "wave": "wave_02_signal_exploitation_and_45m_scale",
-  "description": "Wave 1 (P01-P04, auto-skipped when status=ok) + Wave 2 (P05 Polar vs QR & Hadamard sleep admission gate; P06 anti-overwhitening Hadamard dose-response + ablation + collapse cliff; P07 45M wide multi-scale EMA, critical-line zeta(-1/2) weighting & anti-Hadamard stack).",
+  "wave": "wave_03_law_e_2seed_and_cooldown_taper_45m",
+  "description": "Wave 1-2 (P01-P07, auto-skipped) + Wave 3: P08 Law E 2-seed confirmation of anti-overwhitening (-0.60, -0.90) on nano_15m; P09 45M cooldown-tapered multi-scale NorMuon (fixing P07's late-stage slow-EMA staleness!) + pure anti-Hadamard on 45M.",
   "tasks": [
     {
       "task_id": "P01_behrend_and_hadamard_gates",
@@ -83,6 +83,36 @@
     {
       "task_id": "P07_multiscale_wide_stack_45m",
       "type": "multiscale_wide_stack_sweep",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "small_45m",
+        "steps": 800,
+        "warmup_steps": 80,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "max_train_bytes": 32000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
+      }
+    },
+    {
+      "task_id": "P08_law_e_2seed_anti_hadamard_15m",
+      "type": "law_e_anti_hadamard_2seed",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "nano_15m",
+        "steps": 600,
+        "warmup_steps": 60,
+        "eval_interval": 150,
+        "eval_batches": 16,
+        "max_train_bytes": 16000000,
+        "max_val_bytes": 1000000,
+        "seeds": [42, 43]
+      }
+    },
+    {
+      "task_id": "P09_cooldown_taper_multiscale_45m",
+      "type": "cooldown_taper_multiscale_45m",
       "params": {
         "dataset": "wikitext103",
         "preset": "small_45m",

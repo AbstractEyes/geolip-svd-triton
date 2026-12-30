@@ -354,6 +354,7 @@ def _train_single_lm_arm(
     rope_schedule: str = "standard",
     optim_kwargs: Optional[Dict[str, Any]] = None,
     track_weight_emas: bool = False,
+    single_phema_only: bool = False,
     eval_batches: int = 16,
     eval_interval: int = 100,
     log_interval: int = 100,
@@ -376,9 +377,10 @@ def _train_single_lm_arm(
     ema_trackers: Dict[str, MultiScaleWeightEMA] = {}
     if track_weight_emas:
         ema_trackers["dyadic_phema"] = MultiScaleWeightEMA(model, schedule="dyadic_4ema", target_mean_tau=40.0)
-        ema_trackers["golden_ema"] = MultiScaleWeightEMA(model, schedule="golden_4ema", target_mean_tau=40.0)
-        ema_trackers["logprime_ema"] = MultiScaleWeightEMA(model, schedule="logprime_4ema", target_mean_tau=40.0)
-        ema_trackers["logprime_riesz_ema"] = MultiScaleWeightEMA(model, schedule="logprime_riesz", target_mean_tau=40.0)
+        if not single_phema_only:
+            ema_trackers["golden_ema"] = MultiScaleWeightEMA(model, schedule="golden_4ema", target_mean_tau=40.0)
+            ema_trackers["logprime_ema"] = MultiScaleWeightEMA(model, schedule="logprime_4ema", target_mean_tau=40.0)
+            ema_trackers["logprime_riesz_ema"] = MultiScaleWeightEMA(model, schedule="logprime_riesz", target_mean_tau=40.0)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -1414,6 +1416,261 @@ def run_multiscale_wide_stack_sweep(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Wave 3 Tasks: P08 (Law E 2-Seed Anti-Hadamard 15M) & P09 (45M Cooldown-Tapered Multi-Scale)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_law_e_anti_hadamard_2seed(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Law E multi-seed verification of P06's anti-overwhitening sweet spot (0.0 vs -0.60 vs -0.90)."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 16_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "nano_15m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 600 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seeds = tuple(int(s) for s in params.get("seeds", (42, 43)))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        schedule="single_beta",
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+        hadamard_interval=2,
+    )
+    configs = [
+        ("normuon_base_0", 0.0),
+        ("anti_had_m060", -0.60),
+        ("anti_had_m090", -0.90),
+    ]
+
+    print(f"[P08] Law E Multi-Seed Anti-Overwhitening | preset={preset} steps={steps} seeds={seeds}")
+    all_arms: List[Dict[str, Any]] = []
+    grouped: Dict[str, List[Dict[str, Any]]] = {c[0]: [] for c in configs}
+
+    for seed in seeds:
+        for label, strength in configs:
+            okw = dict(**base_kw, hadamard_interior_strength=strength, hadamard_readout_strength=strength)
+            r = _train_single_lm_arm(
+                arm_name=f"{label}_s{seed}",
+                dataset=dataset,
+                profile=profile,
+                preset=preset,
+                steps=steps,
+                warmup_steps=warmup,
+                seq_len=seq_len,
+                mbs=mbs,
+                gacc=gacc,
+                amp_dtype=amp_dt,
+                seed=seed,
+                optim_kwargs=okw,
+                track_weight_emas=True,
+                single_phema_only=True,
+                eval_batches=eval_batches,
+                eval_interval=eval_interval,
+                log_interval=eval_interval,
+            )
+            all_arms.append(r)
+            grouped[label].append(r)
+
+    per_seed_rows = []
+    for r in all_arms:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        per_seed_rows.append(
+            {
+                "arm": r["arm"],
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "int_had_defect": r["int_had_defect"],
+                "read_had_defect": r["read_had_defect"],
+            }
+        )
+
+    agg_rows = []
+    base_raw_mean = float(np.mean([r["val_bpb"] for r in grouped["normuon_base_0"]]))
+    base_ema_mean = float(
+        np.mean([r["ema_evals"]["dyadic_phema"]["val_bpb"] for r in grouped["normuon_base_0"]])
+    )
+    for label, _ in configs:
+        rs = grouped[label]
+        raws = [r["val_bpb"] for r in rs]
+        emas = [r["ema_evals"]["dyadic_phema"]["val_bpb"] for r in rs]
+        rm, rs_std = float(np.mean(raws)), float(np.std(raws))
+        em, es_std = float(np.mean(emas)), float(np.std(emas))
+        agg_rows.append(
+            {
+                "config": label,
+                "raw_mean": round(rm, 5),
+                "raw_std": round(rs_std, 5),
+                "delta_raw": round(rm - base_raw_mean, 5),
+                "phema_mean": round(em, 5),
+                "phema_std": round(es_std, 5),
+                "delta_phema": round(em - base_ema_mean, 5),
+                "mean_erank": round(float(np.mean([r["last_block_erank"] for r in rs])), 2),
+            }
+        )
+
+    md = "\n\n".join(
+        [
+            f"### P08A — Law E {len(seeds)}-Seed Aggregated Verdict ({preset}, {steps} steps)",
+            format_markdown_table(agg_rows),
+            "### P08B — Per-Seed Breakdown",
+            format_markdown_table(per_seed_rows),
+        ]
+    )
+    print(md)
+    return {"passed": True, "agg_rows": agg_rows, "per_seed_rows": per_seed_rows, "arms": all_arms, "markdown_table": md}
+
+
+def run_cooldown_taper_multiscale_45m(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Test P07 crossover cure: smoothly taper slow EMA buffers (tau > 22) during cosine cooldown + pure anti-Hadamard on 45M."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 32_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "small_45m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 800 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seed = int(params.get("seed", 42))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+    )
+    arms_cfg: List[Tuple[str, Dict[str, Any]]] = [
+        ("normuon_ns8_baseline", dict(**base_kw, schedule="single_beta", target_mean_tau=19.5)),
+        (
+            "anti_had_m060_45m",
+            dict(
+                **base_kw,
+                schedule="single_beta",
+                target_mean_tau=19.5,
+                hadamard_interior_strength=-0.60,
+                hadamard_readout_strength=-0.60,
+                hadamard_interval=2,
+            ),
+        ),
+        (
+            "dyadic_4ema_taper50",
+            dict(
+                **base_kw,
+                schedule="dyadic_4ema",
+                target_mean_tau=19.5,
+                slow_taper_start_frac=0.50,
+                slow_taper_end_frac=0.85,
+                cooldown_max_tau=22.0,
+                total_steps=steps,
+            ),
+        ),
+        (
+            "wide_zeta_taper50",
+            dict(
+                **base_kw,
+                schedule="wide_zeta_half_4ema",
+                target_mean_tau=40.0,
+                slow_taper_start_frac=0.50,
+                slow_taper_end_frac=0.85,
+                cooldown_max_tau=22.0,
+                total_steps=steps,
+            ),
+        ),
+        (
+            "wide_zeta_taper50_had060",
+            dict(
+                **base_kw,
+                schedule="wide_zeta_half_4ema",
+                target_mean_tau=40.0,
+                slow_taper_start_frac=0.50,
+                slow_taper_end_frac=0.85,
+                cooldown_max_tau=22.0,
+                total_steps=steps,
+                hadamard_interior_strength=-0.60,
+                hadamard_readout_strength=-0.60,
+                hadamard_interval=2,
+            ),
+        ),
+    ]
+
+    print(f"[P09] 45M Cooldown-Tapered Multi-Scale & Pure Anti-Hadamard | preset={preset} steps={steps}")
+    results: List[Dict[str, Any]] = []
+    for name, okw in arms_cfg:
+        r = _train_single_lm_arm(
+            arm_name=name,
+            dataset=dataset,
+            profile=profile,
+            preset=preset,
+            steps=steps,
+            warmup_steps=warmup,
+            seq_len=seq_len,
+            mbs=mbs,
+            gacc=gacc,
+            amp_dtype=amp_dt,
+            seed=seed,
+            optim_kwargs=okw,
+            track_weight_emas=True,
+            single_phema_only=True,
+            eval_batches=eval_batches,
+            eval_interval=eval_interval,
+            log_interval=eval_interval,
+        )
+        results.append(r)
+
+    rows = []
+    for r in results:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        mid_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == steps // 2), float("nan"))
+        q3_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == (3 * steps) // 4), float("nan"))
+        rows.append(
+            {
+                "arm": r["arm"],
+                "step_50pct": round(float(mid_bpb), 4) if not math.isnan(mid_bpb) else None,
+                "step_75pct": round(float(q3_bpb), 4) if not math.isnan(q3_bpb) else None,
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "int_had_defect": r["int_had_defect"],
+                "tok_per_s": r["tok_per_s"],
+            }
+        )
+    md = f"### P09 — {preset} ({steps} steps) Cooldown-Tapered Multi-Scale & Pure Anti-Hadamard\n\n" + format_markdown_table(rows)
+    print(md)
+    return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Queue Dispatch, HF Resume & CLI Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1525,6 +1782,10 @@ def run_queue(
                 payload = run_hadamard_anti_overwhitening_dose(params, profile, cache_dir=cache_dir)
             elif kind == "multiscale_wide_stack_sweep":
                 payload = run_multiscale_wide_stack_sweep(params, profile, cache_dir=cache_dir)
+            elif kind == "law_e_anti_hadamard_2seed":
+                payload = run_law_e_anti_hadamard_2seed(params, profile, cache_dir=cache_dir)
+            elif kind == "cooldown_taper_multiscale_45m":
+                payload = run_cooldown_taper_multiscale_45m(params, profile, cache_dir=cache_dir)
             else:
                 raise ValueError(f"Unknown task type {kind!r}")
             if not payload.get("passed", True):

@@ -710,6 +710,10 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         hadamard_block_n: int = 16,
         hadamard_interval: int = 1,
         seesaw_twist: bool = False,
+        slow_taper_start_frac: float = 1.0,
+        slow_taper_end_frac: float = 0.85,
+        cooldown_max_tau: float = 22.0,
+        total_steps: int = 0,
         betas: Tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
     ):
@@ -733,6 +737,10 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         self.hadamard_block_n = int(hadamard_block_n)
         self.hadamard_interval = max(1, int(hadamard_interval))
         self.seesaw_twist = bool(seesaw_twist)
+        self.slow_taper_start_frac = float(slow_taper_start_frac)
+        self.slow_taper_end_frac = float(slow_taper_end_frac)
+        self.cooldown_max_tau = float(cooldown_max_tau)
+        self.total_steps = int(total_steps)
         self._step_count = 0
 
         groups: List[Dict[str, Any]] = []
@@ -776,6 +784,28 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         super().__init__(groups, defaults=dict(lr=lr, weight_decay=matrix_wd, betas=betas, eps=eps))
         self.last_step_stats: Dict[str, float] = {}
 
+    def active_ema_weights(self, step_idx: int) -> List[float]:
+        """Compute current normalized EMA bank weights, smoothly tapering slow scales during cooldown."""
+        if (
+            len(self.ema_weights) <= 1
+            or self.total_steps <= 0
+            or self.slow_taper_start_frac >= 1.0
+        ):
+            return list(self.ema_weights)
+        prog = float(step_idx) / float(max(self.total_steps, 1))
+        if prog <= self.slow_taper_start_frac:
+            return list(self.ema_weights)
+        span = max(self.slow_taper_end_frac - self.slow_taper_start_frac, 1e-6)
+        u = min(max((prog - self.slow_taper_start_frac) / span, 0.0), 1.0)
+        # Smooth cosine taper 1.0 -> 0.0 on any slow scale with tau > cooldown_max_tau
+        slow_mult = 0.5 * (1.0 + math.cos(math.pi * u))
+        raw = [
+            w * slow_mult if (k > 0 and tau > self.cooldown_max_tau) else w
+            for k, (w, tau) in enumerate(zip(self.ema_weights, self.taus))
+        ]
+        s = sum(raw)
+        return [w / max(s, 1e-12) for w in raw]
+
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], Tensor]] = None) -> Optional[Tensor]:
         loss = None
@@ -786,6 +816,7 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
         self._step_count += 1
         t = self._step_count
         K = len(self.ema_betas)
+        cur_weights = self.active_ema_weights(t)
 
         for group in self.param_groups:
             lr = float(group["lr"])
@@ -812,17 +843,17 @@ class MultiScaleNorMuon(torch.optim.Optimizer):
                         # Bias-corrected multi-scale EMA bank (exact step-1 magnitude = 1.0!)
                         comb = torch.zeros_like(g, dtype=torch.float32)
                         g_f = g.float()
-                        for k_idx, (bk, wk) in enumerate(zip(self.ema_betas, self.ema_weights)):
+                        for k_idx, (bk, wk) in enumerate(zip(self.ema_betas, cur_weights)):
                             key = f"ema_{k_idx}"
                             if key not in st:
                                 st[key] = torch.zeros_like(g, dtype=torch.float32)
                             bk_buf = st[key]
                             bk_buf.mul_(bk).add_(g_f, alpha=1.0 - bk)
-                            bc = 1.0 - (bk ** t)
-                            comb.add_(bk_buf, alpha=wk / max(bc, 1e-12))
+                            if wk > 0.0:
+                                bc = 1.0 - (bk ** t)
+                                comb.add_(bk_buf, alpha=wk / max(bc, 1e-12))
                         if self.nesterov:
-                            # Effective Nesterov lookahead matched to single-beta mu_eff
-                            mu_eff = sum(w * b for w, b in zip(self.ema_weights, self.ema_betas))
+                            mu_eff = sum(w * b for w, b in zip(cur_weights, self.ema_betas))
                             u_in = ((1.0 - mu_eff) * g_f + mu_eff * comb).to(g.dtype)
                         else:
                             u_in = comb.to(g.dtype)
