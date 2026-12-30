@@ -52,7 +52,7 @@ from .hardware import (
     get_amp_dtype,
     ieee_fp32_matmul,
 )
-from .hf_sync import HFResultsSync, list_hf_tree
+from .hf_sync import HFResultsSync, fetch_hf_text, list_hf_tree
 from .optim.parity import measure_readout_and_last_block_health
 from .prime_geom_optim import (
     CustomRotaryEmbedding,
@@ -125,6 +125,22 @@ def _build_lm_with_rope(
     return model
 
 
+def _parse_amp_dtype(amp_str: str) -> torch.dtype:
+    key = str(amp_str).strip().lower()
+    mapping = {
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "half": torch.float16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+    }
+    if key not in mapping:
+        raise ValueError(f"Unsupported amp_dtype={amp_str!r}")
+    return mapping[key]
+
+
 def _resolve_batch_geometry(
     profile: GPUProfile,
     params: Dict[str, Any],
@@ -148,7 +164,7 @@ def _resolve_batch_geometry(
         gacc = int(params.get("grad_accum_steps", 2))
 
     amp_str = str(params.get("amp_dtype", profile.amp_dtype))
-    amp_dt = get_amp_dtype(amp_str) if torch.cuda.is_available() else torch.float32
+    amp_dt = _parse_amp_dtype(amp_str) if torch.cuda.is_available() else torch.float32
     return seq_len, mbs, gacc, amp_dt
 
 
@@ -946,7 +962,7 @@ def run_seesaw_and_rope_crucible(
     cache_dir: str,
 ) -> Dict[str, Any]:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dt = get_amp_dtype(profile.amp_dtype) if device.type == "cuda" else torch.float32
+    amp_dt = _parse_amp_dtype(profile.amp_dtype) if device.type == "cuda" else torch.float32
     use_amp = device.type == "cuda" and amp_dt != torch.float32
     muon_dtype = "bf16" if (profile.supports_bf16 and device.type == "cuda") else "fp32"
 
@@ -1111,8 +1127,19 @@ def run_seesaw_and_rope_crucible(
 # Queue Dispatch, HF Resume & CLI Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _local_task_succeeded(receipt_json: str) -> bool:
+    if not os.path.isfile(receipt_json):
+        return False
+    try:
+        with open(receipt_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return str(data.get("status", "")) == "ok"
+    except Exception:
+        return False
+
+
 def _remote_completed_task_ids(hf_repo: str, tier: str) -> set[str]:
-    """Query HF Hub `tier/latest/tasks/` so a fresh Colab card skips already-finished tasks."""
+    """Query HF Hub `tier/latest/tasks/*.json` and only skip tasks with `status == 'ok'`."""
     done: set[str] = set()
     if not hf_repo:
         return done
@@ -1121,8 +1148,15 @@ def _remote_completed_task_ids(hf_repo: str, tier: str) -> set[str]:
         for item in entries:
             p = str(item.get("path", ""))
             base = os.path.basename(p)
-            if base.endswith(".json"):
-                done.add(base[:-5])
+            if not base.endswith(".json"):
+                continue
+            try:
+                raw = fetch_hf_text(hf_repo, p)
+                data = json.loads(raw)
+                if str(data.get("status", "")) == "ok":
+                    done.add(base[:-5])
+            except Exception:
+                continue
     except Exception:
         pass
     return done
@@ -1175,8 +1209,8 @@ def run_queue(
         receipt_json = os.path.join(tasks_out_dir, f"{task_id}.json")
         receipt_md = os.path.join(tasks_out_dir, f"{task_id}.md")
 
-        if not force and (os.path.isfile(receipt_json) or task_id in remote_done):
-            print(f"\n[{idx}/{len(tasks)}] SKIP `{task_id}` (already completed for tier `{profile.tier}`).")
+        if not force and (_local_task_succeeded(receipt_json) or task_id in remote_done):
+            print(f"\n[{idx}/{len(tasks)}] SKIP `{task_id}` (status=ok already archived for tier `{profile.tier}`).")
             summary.append({"task_id": task_id, "type": kind, "status": "skipped"})
             continue
 
