@@ -1124,6 +1124,296 @@ def run_seesaw_and_rope_crucible(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Wave 2 Tasks: P05 (Sleep Polar vs QR + Hadamard Gate), P06 (Anti-Overwhitening Dose), P07 (45M Stack)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_sleep_polar_vs_qr_audit(params: Dict[str, Any], profile: GPUProfile) -> Dict[str, Any]:
+    """Settle P04A2 Polar vs QR anchor retention AND test Hadamard-defect gating against bad sleep batches."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    low_dt = torch.bfloat16 if (device.type == "cuda" and profile.supports_bf16) else torch.float32
+    sleep_cycles = int(params.get("sleep_cycles", 100 if device.type == "cuda" else 30))
+    D_emb = int(params.get("d_emb", 128 if device.type == "cuda" else 48))
+    K_anc = int(params.get("k_anc", 16 if device.type == "cuda" else 8))
+    corrupt_frac = float(params.get("corrupt_frac", 0.20))
+
+    def _anchor_cos(A: Tensor, B: Tensor) -> float:
+        a = F.normalize(A.double(), dim=0)
+        b = F.normalize(B.double(), dim=0)
+        return float((a * b).sum(dim=0).mean().item())
+
+    def _exact_polar(M: Tensor) -> Tensor:
+        U, _, Vh = torch.linalg.svd(M, full_matrices=False)
+        return U @ Vh
+
+    def _triton_polar(M: Tensor) -> Tensor:
+        return batched_polar(M.float().unsqueeze(0), method="auto", compute_dtype="fp32", differentiable=False).squeeze(0)
+
+    rows: List[Dict[str, Any]] = []
+    for scenario in ("clean_stream", "corrupt_20pct_stream"):
+        _seed_everything(2026 if scenario == "clean_stream" else 3037)
+        A_true = torch.linalg.qr(torch.randn((D_emb, K_anc), device=device, dtype=torch.float64)).Q
+
+        states: Dict[str, Tensor] = {
+            "fp64_exact_polar": A_true.clone(),
+            "triton_fp32_polar": A_true.float().clone(),
+            "bf16_ns5_polar": A_true.to(low_dt).clone(),
+            "fp64_qr_FAIL_CTRL": A_true.clone(),
+            "triton_polar_had_gate": A_true.float().clone(),
+        }
+        accepted_counts = {k: 0 for k in states}
+        rejected_corrupt = 0
+        total_corrupt = 0
+
+        for cyc in range(1, sleep_cycles + 1):
+            R_true = torch.linalg.qr(torch.randn((D_emb, D_emb), device=device, dtype=torch.float64)).Q
+            is_corrupt = (scenario == "corrupt_20pct_stream") and ((cyc % max(1, int(round(1.0 / corrupt_frac)))) == 0)
+            if is_corrupt:
+                total_corrupt += 1
+                # Rank-collapsed / strongly collinear corrupted short-term memory batch!
+                rank2 = torch.randn((D_emb, 2), device=device, dtype=torch.float64)
+                mix = torch.randn((2, K_anc), device=device, dtype=torch.float64)
+                S_obs = (rank2 @ mix) / math.sqrt(2.0) + 0.02 * torch.randn((D_emb, K_anc), device=device, dtype=torch.float64)
+            else:
+                S_obs = R_true @ A_true + 0.08 * torch.randn((D_emb, K_anc), device=device, dtype=torch.float64)
+
+            batch_had_defect = float(hadamard_covolume_defect(S_obs.float(), delta=1e-3).item())
+            gate_accept = batch_had_defect < 0.35
+            if is_corrupt and not gate_accept:
+                rejected_corrupt += 1
+
+            # 1) fp64 exact Polar
+            Q64 = _exact_polar(states["fp64_exact_polar"] @ S_obs.T)
+            A_mix = 0.85 * states["fp64_exact_polar"] + 0.15 * (Q64 @ S_obs)
+            states["fp64_exact_polar"] = _exact_polar(A_mix)
+            accepted_counts["fp64_exact_polar"] += 1
+
+            # 2) Triton fp32 Polar
+            S32 = S_obs.float()
+            Q32 = _exact_polar(states["triton_fp32_polar"] @ S32.T)
+            A_mix32 = 0.85 * states["triton_fp32_polar"] + 0.15 * (Q32 @ S32)
+            states["triton_fp32_polar"] = _triton_polar(A_mix32)
+            accepted_counts["triton_fp32_polar"] += 1
+
+            # 3) bf16 NS-5 Polar
+            Sl = S_obs.to(low_dt)
+            Ql = newton_schulz_polar(states["bf16_ns5_polar"] @ Sl.T, steps=5, compute_dtype=low_dt)
+            A_mixl = (0.85 * states["bf16_ns5_polar"].float() + 0.15 * (Ql @ Sl).float()).to(low_dt)
+            states["bf16_ns5_polar"] = newton_schulz_polar(A_mixl, steps=5, compute_dtype=low_dt).to(low_dt)
+            accepted_counts["bf16_ns5_polar"] += 1
+
+            # 4) fp64 QR failing control (order-dependent sign flipping!)
+            Qqr = _exact_polar(states["fp64_qr_FAIL_CTRL"] @ S_obs.T)
+            A_mixqr = 0.85 * states["fp64_qr_FAIL_CTRL"] + 0.15 * (Qqr @ S_obs)
+            states["fp64_qr_FAIL_CTRL"] = torch.linalg.qr(A_mixqr).Q
+            accepted_counts["fp64_qr_FAIL_CTRL"] += 1
+
+            # 5) Triton fp32 Polar + Hadamard-defect admission gate
+            if gate_accept:
+                Qg = _exact_polar(states["triton_polar_had_gate"] @ S32.T)
+                A_mixg = 0.85 * states["triton_polar_had_gate"] + 0.15 * (Qg @ S32)
+                states["triton_polar_had_gate"] = _triton_polar(A_mixg)
+                accepted_counts["triton_polar_had_gate"] += 1
+
+        for method_name, A_fin in states.items():
+            rows.append(
+                {
+                    "scenario": scenario,
+                    "method": method_name,
+                    "cycles": sleep_cycles,
+                    "accepted": accepted_counts[method_name],
+                    "anchor_cos": round(_anchor_cos(A_fin, A_true), 5),
+                    "hadamard_defect": round(float(hadamard_covolume_defect(A_fin.float(), delta=1e-4).item()), 6),
+                    "corrupt_rejected": f"{rejected_corrupt}/{total_corrupt}" if method_name == "triton_polar_had_gate" else "-",
+                }
+            )
+
+    md = "### P05 — Sleep Procrustes Consolidation: Polar vs QR & Hadamard Admission Gate\n\n" + format_markdown_table(rows)
+    print(md)
+    return {"passed": True, "rows": rows, "markdown_table": md}
+
+
+def run_hadamard_anti_overwhitening_dose(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Controlled dose-response & interior-vs-readout ablation of the P02 anti-overwhitening discovery."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 16_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "nano_15m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 600 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seed = int(params.get("seed", 42))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        schedule="single_beta",
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+        hadamard_interval=2,
+    )
+    arms_cfg: List[Tuple[str, Dict[str, Any]]] = [
+        ("normuon_base_0", dict(**base_kw, hadamard_interior_strength=0.0, hadamard_readout_strength=0.0)),
+        ("anti_had_int_m025", dict(**base_kw, hadamard_interior_strength=-0.25, hadamard_readout_strength=0.0)),
+        ("anti_had_read_m025", dict(**base_kw, hadamard_interior_strength=0.0, hadamard_readout_strength=-0.25)),
+        ("anti_had_both_m012", dict(**base_kw, hadamard_interior_strength=-0.12, hadamard_readout_strength=-0.12)),
+        ("anti_had_both_m025", dict(**base_kw, hadamard_interior_strength=-0.25, hadamard_readout_strength=-0.25)),
+        ("anti_had_both_m060", dict(**base_kw, hadamard_interior_strength=-0.60, hadamard_readout_strength=-0.60)),
+        ("FAIL_CTRL_collapse_m300", dict(**base_kw, hadamard_interior_strength=-3.00, hadamard_readout_strength=-3.00)),
+    ]
+
+    print(f"[P06] Anti-Overwhitening Hadamard Dose-Response | preset={preset} steps={steps} seed={seed}")
+    results: List[Dict[str, Any]] = []
+    for name, okw in arms_cfg:
+        r = _train_single_lm_arm(
+            arm_name=name,
+            dataset=dataset,
+            profile=profile,
+            preset=preset,
+            steps=steps,
+            warmup_steps=warmup,
+            seq_len=seq_len,
+            mbs=mbs,
+            gacc=gacc,
+            amp_dtype=amp_dt,
+            seed=seed,
+            optim_kwargs=okw,
+            track_weight_emas=True,
+            eval_batches=eval_batches,
+            eval_interval=eval_interval,
+            log_interval=eval_interval,
+        )
+        results.append(r)
+
+    rows = []
+    for r in results:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        rows.append(
+            {
+                "arm": r["arm"],
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "pc1_share": r["pc1_share"],
+                "int_had_defect": r["int_had_defect"],
+                "read_had_defect": r["read_had_defect"],
+                "nonfinite": r["nonfinite"],
+            }
+        )
+    md = "### P06 — Anti-Overwhitening Hadamard Dose-Response & Ablation\n\n" + format_markdown_table(rows)
+    print(md)
+    return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
+
+
+def run_multiscale_wide_stack_sweep(
+    params: Dict[str, Any],
+    profile: GPUProfile,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Scale-up test (45M / 800 steps) of Wide Multi-Scale EMA, Critical-Line Zeta(-1/2) Weighting & Anti-Hadamard Stack."""
+    dataset_name = str(params.get("dataset", "wikitext103" if profile.tier != "cpu" else "synthetic"))
+    dataset = prepare_byte_dataset(
+        dataset_name,
+        cache_dir=cache_dir,
+        max_train_bytes=int(params.get("max_train_bytes", 32_000_000)),
+        max_val_bytes=int(params.get("max_val_bytes", 1_000_000)),
+    )
+    preset = str(params.get("preset", "small_45m" if profile.tier != "cpu" else "tiny_cpu"))
+    steps = int(params.get("steps", 800 if profile.tier != "cpu" else 16))
+    warmup = int(params.get("warmup_steps", max(1, steps // 10)))
+    seed = int(params.get("seed", 42))
+    eval_interval = int(params.get("eval_interval", max(1, steps // 4)))
+    eval_batches = int(params.get("eval_batches", 16 if profile.tier != "cpu" else 4))
+    seq_len, mbs, gacc, amp_dt = _resolve_batch_geometry(profile, params)
+    muon_dtype = "bf16" if (profile.supports_bf16 and torch.cuda.is_available()) else "fp32"
+
+    base_kw = dict(
+        use_muon=True,
+        lr=3e-3,
+        adamw_lr=6e-4,
+        matrix_wd=0.01,
+        readout_wd=0.1,
+        ns_steps=8,
+        normuon_beta2=0.95,
+        compute_dtype=muon_dtype,
+    )
+    arms_cfg: List[Tuple[str, Dict[str, Any]]] = [
+        ("normuon_ns8_baseline", dict(**base_kw, schedule="single_beta", target_mean_tau=19.5)),
+        ("normuon_dyadic_4ema_19p5", dict(**base_kw, schedule="dyadic_4ema", target_mean_tau=19.5)),
+        ("normuon_wide_dyadic_40", dict(**base_kw, schedule="wide_dyadic_4ema", target_mean_tau=40.0)),
+        ("normuon_wide_zeta_half_40", dict(**base_kw, schedule="wide_zeta_half_4ema", target_mean_tau=40.0)),
+        (
+            "normuon_stack_zeta_anti_had",
+            dict(
+                **base_kw,
+                schedule="wide_zeta_half_4ema",
+                target_mean_tau=40.0,
+                hadamard_interior_strength=-0.25,
+                hadamard_readout_strength=-0.25,
+                hadamard_interval=4,
+            ),
+        ),
+    ]
+
+    print(f"[P07] 45M Wide Multi-Scale & Stack Sweep | preset={preset} steps={steps} bs={mbs}x{gacc}@S={seq_len}")
+    results: List[Dict[str, Any]] = []
+    for name, okw in arms_cfg:
+        r = _train_single_lm_arm(
+            arm_name=name,
+            dataset=dataset,
+            profile=profile,
+            preset=preset,
+            steps=steps,
+            warmup_steps=warmup,
+            seq_len=seq_len,
+            mbs=mbs,
+            gacc=gacc,
+            amp_dtype=amp_dt,
+            seed=seed,
+            optim_kwargs=okw,
+            track_weight_emas=True,
+            eval_batches=eval_batches,
+            eval_interval=eval_interval,
+            log_interval=eval_interval,
+        )
+        results.append(r)
+
+    rows = []
+    for r in results:
+        ema_bpb = r.get("ema_evals", {}).get("dyadic_phema", {}).get("val_bpb", float("nan"))
+        mid_bpb = next((h["val_bpb"] for h in r["history"] if h["step"] == steps // 2), float("nan"))
+        rows.append(
+            {
+                "arm": r["arm"],
+                "mid_bpb": round(float(mid_bpb), 5) if not math.isnan(mid_bpb) else None,
+                "val_bpb_raw": r["val_bpb"],
+                "val_bpb_phema": round(float(ema_bpb), 5) if not math.isnan(ema_bpb) else None,
+                "erank": r["last_block_erank"],
+                "pc1_share": r["pc1_share"],
+                "tok_per_s": r["tok_per_s"],
+                "nonfinite": r["nonfinite"],
+            }
+        )
+    md = f"### P07 — {preset} ({steps} steps) Wide Multi-Scale EMA, Zeta(-1/2) & Anti-Hadamard Stack\n\n" + format_markdown_table(rows)
+    print(md)
+    return {"passed": True, "summary_rows": rows, "arms": results, "markdown_table": md}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Queue Dispatch, HF Resume & CLI Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1229,6 +1519,12 @@ def run_queue(
                 payload = run_logprime_multiscale_lm_sweep(params, profile, cache_dir=cache_dir)
             elif kind == "seesaw_and_rope_crucible":
                 payload = run_seesaw_and_rope_crucible(params, profile, cache_dir=cache_dir)
+            elif kind == "sleep_polar_vs_qr_audit":
+                payload = run_sleep_polar_vs_qr_audit(params, profile)
+            elif kind == "hadamard_anti_overwhitening_dose":
+                payload = run_hadamard_anti_overwhitening_dose(params, profile, cache_dir=cache_dir)
+            elif kind == "multiscale_wide_stack_sweep":
+                payload = run_multiscale_wide_stack_sweep(params, profile, cache_dir=cache_dir)
             else:
                 raise ValueError(f"Unknown task type {kind!r}")
             if not payload.get("passed", True):

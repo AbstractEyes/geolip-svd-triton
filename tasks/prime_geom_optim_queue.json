@@ -1,6 +1,6 @@
 {
-  "wave": "wave_01_prime_geom_optim_crucible",
-  "description": "Wave 1 — Prime-Geometry & 2026-Proof-Inspired ML Optimization Crucible (Behrend anti-collision, Hadamard-covolume spectral guard, Log-Prime multi-scale momentum & weight EMA, Seesaw orthogonal twisting, and matched-bandwidth RoPE showdown — all with non-prime and failing controls).",
+  "wave": "wave_02_signal_exploitation_and_45m_scale",
+  "description": "Wave 1 (P01-P04, auto-skipped when status=ok) + Wave 2 (P05 Polar vs QR & Hadamard sleep admission gate; P06 anti-overwhitening Hadamard dose-response + ablation + collapse cliff; P07 45M wide multi-scale EMA, critical-line zeta(-1/2) weighting & anti-Hadamard stack).",
   "tasks": [
     {
       "task_id": "P01_behrend_and_hadamard_gates",
@@ -53,6 +53,46 @@
         "lm_steps": 400,
         "max_train_bytes": 16000000,
         "max_val_bytes": 1000000
+      }
+    },
+    {
+      "task_id": "P05_sleep_polar_vs_qr_and_hadamard_gate",
+      "type": "sleep_polar_vs_qr_audit",
+      "params": {
+        "sleep_cycles": 100,
+        "d_emb": 128,
+        "k_anc": 16,
+        "corrupt_frac": 0.2
+      }
+    },
+    {
+      "task_id": "P06_hadamard_anti_overwhitening_dose",
+      "type": "hadamard_anti_overwhitening_dose",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "nano_15m",
+        "steps": 600,
+        "warmup_steps": 60,
+        "eval_interval": 150,
+        "eval_batches": 16,
+        "max_train_bytes": 16000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
+      }
+    },
+    {
+      "task_id": "P07_multiscale_wide_stack_45m",
+      "type": "multiscale_wide_stack_sweep",
+      "params": {
+        "dataset": "wikitext103",
+        "preset": "small_45m",
+        "steps": 800,
+        "warmup_steps": 80,
+        "eval_interval": 200,
+        "eval_batches": 16,
+        "max_train_bytes": 32000000,
+        "max_val_bytes": 1000000,
+        "seed": 42
       }
     }
   ]

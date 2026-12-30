@@ -656,6 +656,18 @@ def build_multiscale_timescales(
         raw_taus = [math.log(2.0), math.log(5.0), math.log(19.0), math.log(257.0)]
         tau_cut = 1.25 * max(raw_taus)
         raw_w = [max(0.0, (1.0 / t) - (1.0 / tau_cut)) for t in raw_taus]
+    elif schedule == "wide_dyadic_4ema":
+        # 64x span: 1 : 4 : 16 : 64 with uniform weights
+        raw_taus = [1.0, 4.0, 16.0, 64.0]
+        raw_w = [0.25, 0.25, 0.25, 0.25]
+    elif schedule == "wide_zeta_half_4ema":
+        # 64x span weighted by critical-line power law w_k ~ tau_k^(-1/2)
+        raw_taus = [1.0, 4.0, 16.0, 64.0]
+        raw_w = [t ** (-0.5) for t in raw_taus]
+    elif schedule == "wide_golden_4ema":
+        phi = 0.5 * (1.0 + math.sqrt(5.0))
+        raw_taus = [1.0, phi ** 2, phi ** 5, phi ** 8]
+        raw_w = [0.25, 0.25, 0.25, 0.25]
     else:
         raise ValueError(f"Unknown multiscale schedule {schedule!r}")
 
